@@ -11,6 +11,7 @@ pub const FCM_SENDS_FAILED_TOTAL: &str = "push_fcm_sends_failed_total";
 pub const NEW_POST_FANOUT_RETRIES_TOTAL: &str = "push_new_post_fanout_retries_total";
 pub const INTERNAL_DM_REQUESTS_TOTAL: &str = "push_internal_dm_requests_total";
 pub const TOKENS_PRUNED_TOTAL: &str = "push_tokens_pruned_total";
+pub const ACCOUNT_PURGES_TOTAL: &str = "push_account_purges_total";
 pub const COALESCED_SENDS_TOTAL: &str = "push_coalesced_sends_total";
 pub const COALESCE_OLDEST_DUE_AGE_SECONDS: &str = "push_coalesce_oldest_due_age_seconds";
 pub const THROTTLED_RECIPIENTS_TOTAL: &str = "push_throttled_recipients_total";
@@ -65,6 +66,10 @@ pub fn init() -> PrometheusHandle {
     metrics::describe_counter!(
         TOKENS_PRUNED_TOTAL,
         "FCM tokens removed by the service, counted by reason"
+    );
+    metrics::describe_counter!(
+        ACCOUNT_PURGES_TOTAL,
+        "Accounts whose stored push data was purged after a NIP-62 vanish request"
     );
     metrics::describe_counter!(
         COALESCED_SENDS_TOTAL,
@@ -170,6 +175,10 @@ pub fn tokens_pruned(reason: &'static str, count: u64) {
     metrics::counter!(TOKENS_PRUNED_TOTAL, "reason" => reason).increment(count);
 }
 
+pub fn account_purged() {
+    metrics::counter!(ACCOUNT_PURGES_TOTAL).increment(1);
+}
+
 pub fn coalesced_send(notification_type: &'static str) {
     metrics::counter!(COALESCED_SENDS_TOTAL, "type" => notification_type).increment(1);
 }
@@ -248,6 +257,7 @@ mod tests {
             new_post_fanout_retry("delivery", "scheduled");
             internal_dm_request("unauthorized");
             tokens_pruned("invalid", 1);
+            account_purged();
             coalesced_send("like");
             coalesce_oldest_due_age(12.0);
             throttled_recipient("repost");
@@ -294,6 +304,10 @@ mod tests {
         );
         assert!(
             rendered.contains(r#"push_tokens_pruned_total{reason="invalid"} 1"#),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("push_account_purges_total 1"),
             "{rendered}"
         );
         assert!(

@@ -118,10 +118,17 @@ impl NotificationType {
 /// Redis key prefix for user preferences
 const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
+/// Version stamp that orders a pubkey's preference events; written and read
+/// atomically with the list it orders.
+const PREFERENCE_VERSION_KEY_PREFIX: &str = "user_preference_version:";
 
 /// Build the Redis key for a user's preferences
 pub fn build_preferences_key(pubkey: &str) -> String {
     format!("{}{}", PREFERENCES_KEY_PREFIX, pubkey)
+}
+
+fn build_preference_version_key(pubkey: &str) -> String {
+    format!("{}{}", PREFERENCE_VERSION_KEY_PREFIX, pubkey)
 }
 
 fn build_campaign_consent_key(pubkey: &str) -> String {
@@ -183,7 +190,7 @@ pub(crate) async fn apply_preference_event(
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
     REPLACE
-        .key(format!("user_preference_version:{owner}"))
+        .key(build_preference_version_key(&owner))
         .key(build_preferences_key(&owner))
         .key(build_campaign_consent_key(&owner))
         .arg(format!("{:020}", event.created_at.as_secs()))
@@ -281,19 +288,27 @@ pub async fn set_user_preferences(
     Ok(())
 }
 
-/// Delete user preferences from Redis for explicit cleanup operations.
-pub async fn delete_user_preferences(pool: &RedisPool, pubkey: &str) -> Result<()> {
-    use redis::AsyncCommands;
-
+/// Deletes an account's stored preference state: the kind list, the version
+/// stamp that orders its preference events, and the campaign consent flag.
+///
+/// Part of the account-deletion purge; also used by tests for cleanup.
+/// Returns the number of keys removed.
+pub async fn delete_user_preferences(pool: &RedisPool, pubkey: &str) -> Result<u64> {
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-    let key = build_preferences_key(pubkey);
 
-    let _: () = conn.del(&key).await.map_err(ServiceError::Redis)?;
+    let deleted: Vec<i64> = redis::pipe()
+        .atomic()
+        .del(build_preferences_key(pubkey))
+        .del(build_preference_version_key(pubkey))
+        .del(build_campaign_consent_key(pubkey))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
 
-    Ok(())
+    Ok(deleted.iter().sum::<i64>().max(0) as u64)
 }
 
 #[cfg(test)]

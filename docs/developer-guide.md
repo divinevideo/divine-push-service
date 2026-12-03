@@ -37,6 +37,7 @@ sequenceDiagram
 | 3079 | Client → Relay → Service | Register FCM push token (NIP-44 encrypted) |
 | 3080 | Client → Relay → Service | Deregister push token (NIP-44 encrypted) |
 | 3083 | Client → Relay → Service | Update notification preferences (optional) |
+| 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges everything it stores about the signer — see [Account deletion](#account-deletion) |
 | 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions. Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
@@ -406,7 +407,10 @@ a partial failure without resending recipients that already succeeded.
 
 Control events keep a coarse per-event claim because each mutates one
 event-scoped record. Notify lists (kind 30000, `d=notify`) are idempotent through
-their atomic replacement script and take no claim.
+their atomic replacement script and take no claim. Vanish requests (kind 62)
+also claim inside their own handler: the claim is taken before the purge and
+released when the purge fails, so a replay retries an incomplete purge while a
+completed one stays suppressed (see [Account deletion](#account-deletion)).
 
 ## User Preferences
 
@@ -422,6 +426,38 @@ These values are notification preference categories, not necessarily trigger eve
 false when absent. Campaign delivery also requires the device UTC offset sent
 in its encrypted kind-3079 registration and defers during 21:00–06:59 local
 time.
+
+## Account deletion
+
+Deleting a Divine account publishes a NIP-62 request to vanish (kind 62). The
+event is signed by the account's own key, and that signature is the
+authorization: `handle_account_deletion` purges, through `src/account_purge.rs`,
+every account-scoped key the service holds for the signer:
+
+- every registered device token and its entries in the shared per-device hashes
+- notification preferences, the preference version stamp and campaign consent
+- delivery budgets and visit generations for both delivery classes
+- visit state, presence, per-session records and work-generation markers
+- bell subscriptions, including the account's membership in every
+  `notify_watchers:{creator}` set
+- like/repost coalescing state: emission window, throttle, pending groups and
+  per-event dispositions
+- per-recipient delivery claims (`dedup:{event-id}:{recipient}` and the
+  video-coordinate variants that name the account as recipient)
+
+Deliberately kept: the bare `dedup:{event-id}` processing claims (event-scoped
+replay suppression that names no account), the `device_registration_order:*`
+fences (replay ordering for the removed tokens, expired by the replay horizon),
+and Live Activity state (the worker stops at `windowEndsAt` and every key
+expires at that window's horizon).
+
+The purge claims the event before it runs and releases the claim when it fails,
+so a replay always retries an incomplete purge while a completed one stays
+suppressed — including when the same key re-registers afterwards. Like every
+control event, a vanish older than the seven-day replay horizon is ignored, so
+a deletion published more than seven days before the service sees it is not
+honored; such an account's tokens then age out through the inactivity sweep
+and its activity state expires after the 90-day window.
 
 ## New-post subscriptions ("bells")
 
@@ -622,6 +658,10 @@ do not come back when the same user re-registers, because the historical
 notify-list replay that would rebuild them runs only at startup. Deregistration
 cleanup therefore belongs with rebuild-on-registration, and both are tracked in
 the fan-out follow-up rather than done by halves here.
+
+Account deletion is different and has no such trap: a NIP-62 vanish request
+removes the subscriptions outright — there is no re-registration to rebuild
+for (see [Account deletion](#account-deletion)).
 
 ## Redis Keys
 

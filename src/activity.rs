@@ -7,11 +7,19 @@ use uuid::Uuid;
 
 use crate::{
     error::{Result, ServiceError},
-    redis_store::RedisPool,
+    redis_store::{self, RedisPool},
 };
 
 pub const STATE_PREFIX: &str = "notification_activity:";
 pub const ACTIVE_PREFIX: &str = "notification_active:";
+/// One app session's last applied sequence and visit:
+/// `{prefix}{pubkey}:{session-id}`.
+pub const SESSION_KEY_PREFIX: &str = "notification_activity_session:";
+/// Expiring admission index of an account's retained sessions.
+const SESSIONS_INDEX_PREFIX: &str = "notification_activity_sessions:";
+/// Visit generation a notification was first attempted under, per account and
+/// work identity: `{prefix}{pubkey}:{identity-hash}`.
+const WORK_GENERATION_PREFIX: &str = "notification_work_generation:";
 pub const PRESENCE_TTL_SECS: u64 = 180;
 const SESSION_TTL_SECS: u64 = 604800;
 /// Bound retained sessions while allowing multiple devices and process restarts.
@@ -103,14 +111,15 @@ pub async fn record_activity(
     "#,
     )
     .key(format!(
-        "notification_activity_session:{owner}:{}",
+        "{}{owner}:{}",
+        SESSION_KEY_PREFIX,
         update.session_id
     ))
     .key(format!("{ACTIVE_PREFIX}{owner}"))
     .key(format!("{STATE_PREFIX}{owner}"))
     .key(format!("user_tokens:{owner}"))
     .key("notification_visit_sequence")
-    .key(format!("notification_activity_sessions:{owner}"))
+    .key(format!("{SESSIONS_INDEX_PREFIX}{owner}"))
     .arg(update.session_id.to_string())
     .arg(update.sequence)
     .arg(match update.state {
@@ -188,7 +197,7 @@ pub async fn generation_for_work(
     "#,
     )
     .key(format!(
-        "notification_work_generation:{}:{}",
+        "{WORK_GENERATION_PREFIX}{}:{}",
         recipient.to_hex(),
         blake3::hash(identity.as_bytes()).to_hex()
     ))
@@ -218,4 +227,35 @@ pub async fn is_active(pool: &RedisPool, recipient: &PublicKey) -> Result<bool> 
     .invoke_async(&mut *conn)
     .await
     .map_err(ServiceError::Redis)
+}
+
+/// Deletes an account's visit and presence state, its per-session records, and
+/// the work-generation markers bound under it.
+///
+/// Part of the account-deletion purge. The visit counter itself
+/// (`notification_visit_sequence`) holds no account identifiers and is shared
+/// by every account, so it survives. Returns the number of keys removed.
+pub async fn delete_account_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    let deleted: Vec<i64> = redis::pipe()
+        .atomic()
+        .del(format!("{STATE_PREFIX}{owner}"))
+        .del(format!("{ACTIVE_PREFIX}{owner}"))
+        .del(format!("{SESSIONS_INDEX_PREFIX}{owner}"))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    let direct = deleted.iter().sum::<i64>().max(0) as u64;
+
+    let sessions =
+        redis_store::delete_keys_matching(pool, &format!("{SESSION_KEY_PREFIX}{owner}:*")).await?;
+    let work_generations =
+        redis_store::delete_keys_matching(pool, &format!("{WORK_GENERATION_PREFIX}{owner}:*"))
+            .await?;
+
+    Ok(direct + sessions + work_generations)
 }

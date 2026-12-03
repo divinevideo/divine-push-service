@@ -23,6 +23,8 @@ use tracing::{debug, error, info, warn};
 const KIND_REGISTRATION: u16 = 3079;
 const KIND_DEREGISTRATION: u16 = 3080;
 const KIND_PREFERENCES_UPDATE: u16 = 3083;
+/// NIP-62 request to vanish: the account-deletion signal the handler purges on.
+const KIND_ACCOUNT_DELETE: u16 = 62;
 
 /// NIP-51 people list carrying new-post ("bell") subscriptions.
 const KIND_NOTIFY_LIST: u16 = 30000;
@@ -110,6 +112,9 @@ fn notification_event_kinds(configured_kinds: &[u64]) -> Vec<Kind> {
         Kind::from(KIND_REGISTRATION),
         Kind::from(KIND_DEREGISTRATION),
         Kind::from(KIND_PREFERENCES_UPDATE),
+        // A vanish is a relay-addressed control event, not a notification
+        // trigger; the handler routes it by kind alone.
+        Kind::from(KIND_ACCOUNT_DELETE),
     ];
 
     for configured_kind in configured_kinds {
@@ -238,11 +243,16 @@ impl NostrListener {
         );
         let since_timestamp = Timestamp::now() - process_window_duration;
 
-        // Build filter for control kinds only (registration/deregistration/preferences)
+        // Build filter for control kinds only
+        // (registration/deregistration/preferences/vanish)
         let control_kinds = vec![
             Kind::from(KIND_REGISTRATION),
             Kind::from(KIND_DEREGISTRATION),
             Kind::from(KIND_PREFERENCES_UPDATE),
+            // A deletion published while the service was down must still
+            // purge on the next startup replay; the processed-event claim
+            // keeps an already-applied vanish from re-purging.
+            Kind::from(KIND_ACCOUNT_DELETE),
         ];
 
         let filter = Filter::new().kinds(control_kinds).since(since_timestamp);

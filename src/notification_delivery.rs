@@ -120,6 +120,9 @@ pub enum DeliveryClass {
     DirectMessage,
 }
 
+/// Per-class key prefixes. Each class owns its own budget and generation
+/// hashes and shares the other class's under the shared hourly/daily caps:
+/// `(own budget, own generations, other budget, other generations)`.
 impl DeliveryClass {
     fn budget_prefixes(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
@@ -137,6 +140,32 @@ impl DeliveryClass {
             ),
         }
     }
+}
+
+/// Deletes an account's reserved delivery identities and visit generations for
+/// both delivery classes, ending its interruption-policy history.
+///
+/// Part of the account-deletion purge. Returns the number of keys removed.
+pub async fn delete_delivery_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
+    let owner = recipient.to_hex();
+    let keys: Vec<String> = DeliveryClass::Nonurgent
+        .budget_prefixes()
+        .into_iter()
+        .map(|prefix| format!("{prefix}:{owner}"))
+        .collect();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+
+    let deleted: i64 = redis::pipe()
+        .atomic()
+        .del(&keys)
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    Ok(deleted.max(0) as u64)
 }
 
 /// Atomically authorize one account interruption. Generation-aware queued work

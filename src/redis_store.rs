@@ -38,6 +38,10 @@ const USER_TOKENS_PREFIX: &str = "user_tokens:";
 /// the cursor loop still reaches every key.
 const USER_TOKENS_SCAN_COUNT: usize = 1000;
 
+/// Keys Redis returns per `SCAN` page in the account-purge walks below. Same
+/// shape as `USER_TOKENS_SCAN_COUNT`: a per-call work bound, not a total cap.
+const PURGE_SCAN_COUNT: usize = 1000;
+
 /// Build key for user tokens set
 fn build_user_tokens_key(pubkey: &PublicKey) -> String {
     format!("{}{}", USER_TOKENS_PREFIX, pubkey.to_hex())
@@ -568,6 +572,49 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
     }
 }
 
+/// Removes every device token registered for an account, including each
+/// token's entries in the shared per-device hashes.
+///
+/// Part of the account-deletion purge (`account_purge`), not a device event:
+/// unlike a kind 3080 deregistration this does not touch the
+/// `device_registration_order:*` fences. Those fences keep a delayed or
+/// replayed device event fenced after the purge, and they expire on their own
+/// within the replay horizon.
+pub async fn remove_account_tokens(pool: &RedisPool, pubkey: &PublicKey) -> Result<usize> {
+    let user_tokens_key = build_user_tokens_key(pubkey);
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let tokens: Vec<String> = redis::cmd("SMEMBERS")
+        .arg(&user_tokens_key)
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    if tokens.is_empty() {
+        return Ok(0);
+    }
+
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .zrem(STALE_TOKENS_ZSET, &tokens)
+        .hdel(TOKEN_TO_PUBKEY_HASH, &tokens)
+        .hdel(TOKEN_TIMEZONE_OFFSETS_HASH, &tokens)
+        .hdel(TOKEN_TIMEZONE_NAMES_HASH, &tokens)
+        .hdel(TOKEN_CAMPAIGN_TARGET_TYPES_HASH, &tokens)
+        .hdel(TOKEN_RELEASE_METADATA_HASH, &tokens)
+        .hdel(TOKEN_DM_ROUTING_OWNERS_HASH, &tokens)
+        .del(&user_tokens_key);
+
+    let _result = pipe
+        .query_async::<Value>(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(tokens.len())
+}
+
 /// Records that a push reached these tokens, so the sweep below measures
 /// inactivity rather than time since registration.
 ///
@@ -867,6 +914,32 @@ pub async fn try_claim_event(
     Ok(result.is_some())
 }
 
+/// Releases a coarse event claim so the event can be processed again.
+///
+/// Only removes the claim when it still holds the plain `1` value
+/// `try_claim_event` writes, so a caller cannot release a claim that some
+/// other mechanism has since replaced with different contents.
+pub async fn release_event_claim(pool: &RedisPool, event_id: &EventId) -> Result<()> {
+    const RELEASE_SCRIPT: &str = r#"
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+          return redis.call('DEL', KEYS[1])
+        end
+        return 0
+    "#;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let _released: i64 = redis::Script::new(RELEASE_SCRIPT)
+        .key(format!("dedup:{}", event_id.to_hex()))
+        .arg("1")
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(())
+}
+
 /// Ownership token for a per-recipient event claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipientEventClaim {
@@ -924,6 +997,23 @@ pub async fn release_recipient_event_claim(
         .await
         .map_err(ServiceError::Redis)?;
     Ok(released == 1)
+}
+
+/// Deletes the per-recipient delivery claims that name `recipient`.
+///
+/// Part of the account-deletion purge. Claim keys carry the recipient as their
+/// final colon-separated segment: `dedup:{event-id}:{recipient}`, plus the
+/// video-coordinate shapes `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}`
+/// and its legacy `{kind}:{owner}:{d-tag}:{recipient}` predecessor. The bare
+/// `dedup:{event-id}` processing claims have no recipient segment and are
+/// left alone — they are replay suppression for the events themselves and
+/// name no account. The glob's `:` separator before the recipient is what
+/// excludes them, so no key parsing is needed here.
+pub async fn delete_recipient_delivery_claims(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+) -> Result<u64> {
+    delete_keys_matching(pool, &format!("dedup:*:{}", recipient.to_hex())).await
 }
 
 fn unix_time_millis() -> Result<u64> {
@@ -1070,6 +1160,95 @@ pub async fn retry_fanout_job(
         .await
         .map_err(ServiceError::Redis)?;
     Ok(())
+}
+
+// =============================================================================
+// Key-space walks (account purge support)
+// =============================================================================
+
+/// Deletes every key matching `pattern`, walking the keyspace with bounded
+/// `SCAN` pages instead of `KEYS`.
+///
+/// `SCAN` covers every key that exists for the whole walk, but it is not
+/// atomic: a matching key created mid-walk can be missed. The account-deletion
+/// purge uses this after it has already torn down the account's registered
+/// tokens, so the delivery paths that could still create such a key have
+/// nothing left to deliver to and any straggler expires on its own TTL.
+///
+/// One pooled connection serves the whole walk, and each page is deleted
+/// before the next cursor is requested, so a long keyspace never accumulates
+/// in memory.
+pub async fn delete_keys_matching(pool: &RedisPool, pattern: &str) -> Result<u64> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let mut cursor: u64 = 0;
+    let mut deleted: u64 = 0;
+    loop {
+        let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(PURGE_SCAN_COUNT)
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+
+        if !keys.is_empty() {
+            let removed: i64 = redis::cmd("DEL")
+                .arg(&keys)
+                .query_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            deleted += removed as u64;
+        }
+
+        if next_cursor == 0 {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    Ok(deleted)
+}
+
+/// Collects every key matching `pattern` without deleting anything.
+///
+/// Used where the caller needs the matched keys themselves — the coalescing
+/// purge derives each group's `coalesce:due`/`coalesce:leases` member and HLL
+/// key from the group key. The match is one account's key shape, so the
+/// returned set stays small even though the walk covers the database.
+pub async fn scan_keys_matching(pool: &RedisPool, pattern: &str) -> Result<Vec<String>> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let mut cursor: u64 = 0;
+    let mut matched: Vec<String> = Vec::new();
+    loop {
+        let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(PURGE_SCAN_COUNT)
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+
+        matched.extend(keys);
+
+        if next_cursor == 0 {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    Ok(matched)
 }
 
 // =============================================================================
@@ -1266,6 +1445,60 @@ pub async fn replace_notify_subscriptions(
         .map_err(ServiceError::Redis)?;
 
     Ok(applied == 1)
+}
+
+/// Removes an account's bell subscriptions and every reverse-index entry.
+///
+/// Part of the account-deletion purge. `notify_subs:{subscriber}` is the only
+/// record of which `notify_watchers:{creator}` sets hold this subscriber (see
+/// `replace_notify_subscriptions`), so it is read before anything is deleted;
+/// deleting it first would strand the memberships and the account would keep
+/// receiving pushes for creators it no longer follows — or, once its tokens
+/// are gone, leave those memberships behind for nothing.
+///
+/// Returns the number of keys and reverse-index memberships actually removed.
+pub async fn remove_notify_subscriptions(
+    pool: &RedisPool,
+    subscriber: &PublicKey,
+) -> Result<u64> {
+    let subs_key = build_notify_subs_key(subscriber);
+    let ts_key = build_notify_subs_ts_key(subscriber);
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let creators: Vec<String> = redis::cmd("SMEMBERS")
+        .arg(&subs_key)
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+    for creator_hex in &creators {
+        match PublicKey::from_hex(creator_hex) {
+            Ok(creator) => {
+                pipe.srem(build_notify_watchers_key(&creator), subscriber.to_hex());
+                pipe.del(build_notify_rate_key(subscriber, &creator));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    subscriber = %subscriber.to_hex(),
+                    creator = %creator_hex,
+                    error = %e,
+                    "Skipping unparseable creator while purging a subscriber's bell list"
+                );
+            }
+        }
+    }
+    pipe.del(&subs_key).del(&ts_key);
+
+    let results: Vec<i64> = pipe
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(results.iter().sum::<i64>().max(0) as u64)
 }
 
 /// Read every subscriber watching `creator` in one `SMEMBERS`.

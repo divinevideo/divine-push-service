@@ -174,6 +174,7 @@ results influence work.
 - **3079**: Register push token (encrypted)
 - **3080**: Deregister push token (encrypted)
 - **3083**: Update notification preferences
+- **62**: NIP-62 request to vanish — the account-deletion signal; purges every account-scoped key the service holds for the signer (see `src/account_purge.rs`)
 - **30000**: NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions (public, unencrypted)
 
 ### Redis Keys

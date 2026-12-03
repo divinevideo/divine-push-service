@@ -23,6 +23,8 @@ Avoid always-on connections (battery), deliver timely alerts, and enable secure 
 - `3079`: Push token registration
 - `3080`: Push token deregistration
 - `3083`: Notification preferences (optional)
+- `62`: NIP-62 request to vanish (account deletion); see
+  [Account deletion](#account-deletion-nip-62-request-to-vanish)
 
 All event content fields MUST contain NIP-44 ciphertext strings. The decrypted payload structure is defined below.
 
@@ -272,6 +274,54 @@ SHOULD surface that rather than implying the subscription is private.
 
 Notifications generated this way SHOULD be rate-limited per (subscriber, author);
 a prolific author otherwise trains users into disabling notifications entirely.
+
+### Account deletion (NIP-62 request to vanish)
+
+When a user deletes their account, the client publishes a
+[NIP-62](https://github.com/nostr-protocol/nips/blob/master/62.md) request to vanish:
+
+```json
+{
+  "kind": 62,
+  "pubkey": "<deleted-account-pubkey>",
+  "tags": [
+    ["relay", "ALL_RELAYS"]
+  ],
+  "content": "<optional reason>"
+}
+```
+
+The event is signed by the account being deleted, so that signature is the only
+authorization a push service needs. On a conforming request the service removes
+everything it stores about that pubkey:
+
+- registered device tokens and their per-device metadata;
+- notification preferences, the preference version stamp and campaign consent;
+- delivery budgets, visit generations and interruption-policy state;
+- bell subscriptions, both the account's own list and its entries in every
+  author's subscriber index;
+- pending like/repost summaries and the per-event delivery claims that name
+  the account as a recipient.
+
+Two things are kept on purpose: the per-event processing claims (`dedup:<event
+id>`, which name no account and expire within the replay horizon) and the
+per-token ordering fences (they keep a replayed device event fenced after the
+purge and expire the same way). Live Activity state is not purged: the worker
+stops updating at `windowEndsAt` and every record expires at that window's
+horizon.
+
+**Rules:**
+
+- The tag list MUST include at least one `relay` value, per NIP-62. A kind 62
+  without one is ignored.
+- The request is honored when it arrives through the service's relay
+  subscription, whatever relay the tag names: the client chose to publish it
+  there.
+- Like every control event, a request older than the seven-day replay horizon
+  is ignored.
+- A completed purge claims the event id for `processed_event_ttl_secs`, so a
+  replayed request cannot purge data an account re-registered after deleting.
+  A failed purge releases its claim so the next replay retries it.
 
 ## Notification Triggers
 

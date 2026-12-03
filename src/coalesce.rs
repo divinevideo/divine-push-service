@@ -49,6 +49,10 @@ pub const LEASES_KEY: &str = "coalesce:leases";
 pub const THROTTLE_PREFIX: &str = "coalesce:throttle:";
 pub const EMITTED_PREFIX: &str = "coalesce:emitted:";
 const ACTIVITY_DIGEST: &str = "activityDigest";
+/// The group-id type segment the ingest script writes for account digests
+/// (`gid = 'activity:' .. owner .. ':…'`). Distinct from the hash's `type`
+/// field, which stores [`ACTIVITY_DIGEST`].
+const ACCOUNT_DIGEST_GROUP_TYPE: &str = "activity";
 /// Exact identities retained per category in one digest. At saturation the
 /// count remains a proven lower bound instead of growing Redis without limit.
 const MAX_ACTIONS_PER_CATEGORY: u64 = 1024;
@@ -920,6 +924,72 @@ pub async fn oldest_due_age_seconds(pool: &RedisPool) -> Result<u64> {
         .first()
         .map(|(_, score)| now.saturating_sub(*score))
         .unwrap_or(0))
+}
+
+/// Deletes an account's like/repost coalescing state.
+///
+/// Part of the account-deletion purge. Removes the recipient's emission window
+/// and throttle bucket, every pending group it owns (with its actor counter,
+/// due and lease membership), and the per-event dispositions that name it as
+/// the recipient.
+///
+/// Deleting a group a flush currently holds is safe: the flush reads the
+/// missing hash, completes as `missing_group` without writing, and the lease
+/// member removed here keeps reconciliation from re-adding anything. Returns
+/// the number of keys and queue memberships removed.
+pub async fn purge_recipient_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
+    let owner = recipient.to_hex();
+    let mut deleted =
+        redis_store::delete_keys_matching(pool, &format!("{EMITTED_PREFIX}{owner}")).await?;
+    deleted +=
+        redis_store::delete_keys_matching(pool, &format!("{THROTTLE_PREFIX}{owner}")).await?;
+
+    // Group ids put the owner in the second segment, right after the type. One
+    // anchored pattern per type keeps the glob from matching a group whose
+    // target's `d` tag merely happens to equal this pubkey: `*` spans `:`, so
+    // only the exact `{type}:{owner}:` prefix is accepted.
+    let mut group_ids: Vec<String> = Vec::new();
+    for group_type in [
+        ACCOUNT_DIGEST_GROUP_TYPE,
+        NotificationType::Like.display_name(),
+        NotificationType::Repost.display_name(),
+    ] {
+        for key in
+            redis_store::scan_keys_matching(pool, &format!("{GROUP_PREFIX}{group_type}:{owner}:*"))
+                .await?
+        {
+            if let Some(group_id) = key.strip_prefix(GROUP_PREFIX) {
+                group_ids.push(group_id.to_string());
+            }
+        }
+    }
+
+    if !group_ids.is_empty() {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for group_id in &group_ids {
+            pipe.del(format!("{GROUP_PREFIX}{group_id}"));
+            pipe.del(format!("{HLL_PREFIX}{group_id}"));
+        }
+        pipe.zrem(DUE_KEY, &group_ids);
+        pipe.zrem(LEASES_KEY, &group_ids);
+        let results: Vec<i64> = pipe
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        deleted += results.iter().sum::<i64>().max(0) as u64;
+    }
+
+    // Dispositions key the event first and the recipient last, so the suffix
+    // glob cannot match another recipient's disposition.
+    deleted +=
+        redis_store::delete_keys_matching(pool, &format!("{DISP_PREFIX}*:{owner}")).await?;
+
+    Ok(deleted)
 }
 
 /// Read one group's buffered state plus its distinct-actor count.
