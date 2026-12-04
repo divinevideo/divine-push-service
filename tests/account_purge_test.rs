@@ -793,6 +793,9 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", third.to_hex()),
             format!("dedup:{}", fourth.to_hex()),
+            // This test admits purges under a 10_000 budget; leave the shared
+            // counter clean for whichever gate test runs next.
+            "account_purge:rate".to_string(),
         ],
     )
     .await;
@@ -1044,6 +1047,10 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
+    // This test runs the gate twice and consumes the shared hourly budget;
+    // hold the lock so its admissions cannot land inside the budget test's
+    // window and skew which gate the limit denies.
+    let _gate_lock = GATE_LOCK.lock().await;
     let account = Keys::generate().public_key();
     let hex = account.to_hex();
 
@@ -1128,6 +1135,7 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
             format!("account_purge:done:{hex}"),
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", second.to_hex()),
+            "account_purge:rate".to_string(),
         ],
     )
     .await;
