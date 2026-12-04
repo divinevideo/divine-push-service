@@ -148,8 +148,12 @@ impl DeliveryClass {
 /// Part of the account-deletion purge. Returns the number of keys removed.
 pub async fn delete_delivery_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
     let owner = recipient.to_hex();
-    let keys: Vec<String> = DeliveryClass::Nonurgent
-        .budget_prefixes()
+    // The nonurgent class's prefixes already name both classes: its own budget
+    // and generations plus the direct-message class's, so deleting all four
+    // keys clears both delivery classes' state.
+    let (budget, generations, other_budget, other_generations) =
+        DeliveryClass::Nonurgent.budget_prefixes();
+    let keys: Vec<String> = [budget, generations, other_budget, other_generations]
         .into_iter()
         .map(|prefix| format!("{prefix}:{owner}"))
         .collect();
