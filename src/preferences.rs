@@ -165,13 +165,15 @@ pub(crate) async fn apply_preference_event(
     prefs: &UserPreferences,
     campaigns_enabled: bool,
 ) -> Result<bool> {
-    // A completed deletion outranks a preference snapshot published before
+    // A recorded deletion outranks a preference snapshot published before
     // it: a delayed delivery or relay replay landing after the purge would
     // otherwise rebuild the preference state the purge removed, and the
-    // completed vanish's claim suppresses the only purge replay. A snapshot
-    // published *after* the recorded completion can only come from the
-    // signer being alive again — it applies and retires the tombstone,
-    // restoring the account for every other path.
+    // completed vanish's claim suppresses the only purge replay. The record
+    // exists from the moment a purge starts, so a snapshot racing a running
+    // purge is fenced too. A snapshot published *after* the recorded instant
+    // can only come from the signer being alive again — it applies, and it
+    // is the account's restore; the record deliberately stays, so the
+    // account's replayed pre-deletion history stays dropped.
     if crate::redis_store::gate_account_write(
         pool,
         &event.pubkey,

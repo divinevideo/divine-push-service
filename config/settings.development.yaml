@@ -32,6 +32,11 @@ service:
   # restart, so a burst of fake deletions cannot stall notification processing
   # while real ones eventually complete. Raise for a planned mass-deletion run.
   account_purge_max_per_hour: 60
+  # Page size for the vanish fetch over the deletion window. The fetch pages
+  # backward with an `until` cursor, so a relay that caps a REQ to its newest
+  # events cannot hide older vanish requests, and this bounds the memory and
+  # queue cost of a flood of kind-62 events.
+  account_deletion_history_limit: 500
   processed_event_ttl_secs: 604800  # 7 days
   video_coordinate_dedup_ttl_secs: 31536000  # 1 year
   new_post_rate_limit_secs: 3600  # One new-post push per (subscriber, creator) per hour

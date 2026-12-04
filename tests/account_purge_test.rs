@@ -340,11 +340,27 @@ async fn purge_removes_every_account_scoped_family() {
         blake3::hash(fcm_b.as_bytes()).to_hex()
     ));
 
+    // A cached public profile for the deleted account, fetched while parsing
+    // someone else's mentions: a per-pubkey key like the rest.
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: () = redis::cmd("SETEX")
+        .arg(format!("profile_cache:{}", deleted.to_hex()))
+        .arg(3600)
+        .arg(r#"{"name":"gone"}"#)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
     let summary = account_purge::purge_account(&pool, &deleted).await.unwrap();
     assert_eq!(summary.tokens, 1, "one seeded token must be deregistered");
     assert!(
         summary.live_activities >= 2,
         "both live activities must be accounted for: {summary:?}"
+    );
+    assert_eq!(
+        summary.profile_cache, 1,
+        "the mention-parser's cached profile must be deleted"
     );
 
     let hex = deleted.to_hex();
@@ -373,6 +389,7 @@ async fn purge_removes_every_account_scoped_family() {
         format!("dedup:{event_id_hex}:{hex}"),
         format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()),
         format!("live_activity_owner:{hex}"),
+        format!("profile_cache:{hex}"),
     ] {
         assert!(
             !exists(&pool, &key).await,
@@ -668,9 +685,30 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         "an abandoned purge must be retryable by a replay"
     );
 
-    // Completing the purge writes the claim, the done marker and the durable
-    // tombstone stamped with the completion time, and clears the lock, all
-    // at once.
+    // Taking the gate writes the deletion record before the purge runs, so a
+    // pre-deletion write racing the purge on another replica is fenced: it
+    // would otherwise land between the purge's walk and its completion and
+    // survive with no TTL. A post-deletion write still applies — the signer
+    // is alive again.
+    assert_eq!(
+        redis_store::gate_account_write(&pool, &account, completed_at - 250)
+            .await
+            .unwrap(),
+        redis_store::AccountWriteGate::DeletedAccount,
+        "a pre-deletion write is fenced while the purge runs"
+    );
+    assert_eq!(
+        redis_store::gate_account_write(&pool, &account, completed_at + 50)
+            .await
+            .unwrap(),
+        redis_store::AccountWriteGate::Apply,
+        "a post-deletion write is a live signer's and applies"
+    );
+
+    // Completing the purge writes the done marker, raises the deletion
+    // record to the finish time, clears the lock, and writes the event's
+    // completion claim last — so a partial failure can never claim the event
+    // without the rest of the record.
     account_purge::purge_account(&pool, &account).await.unwrap();
     redis_store::complete_account_purge(
         &pool,
@@ -688,6 +726,13 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         "a completed purge must record its completion time for the notify-list guard"
     );
     assert!(!exists(&pool, &format!("account_purge:inprogress:{hex}")).await);
+    assert_eq!(
+        redis_store::gate_account_write(&pool, &account, completed_at - 100)
+            .await
+            .unwrap(),
+        redis_store::AccountWriteGate::DeletedAccount,
+        "a pre-deletion write stays fenced after the purge completes"
+    );
 
     assert_eq!(
         gate(&pool, &account, &first, completed_at - 200).await,
@@ -783,6 +828,7 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
 
     let limit = 3u64;
     let mut outcomes = Vec::new();
+    let mut accounts = Vec::new();
     for seed in 31..35u64 {
         let account = Keys::generate().public_key();
         outcomes.push(
@@ -803,6 +849,7 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
         redis_store::abandon_account_purge(&pool, &test_event_id(seed), &account)
             .await
             .unwrap();
+        accounts.push(account);
     }
 
     assert_eq!(
@@ -816,12 +863,54 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
         "the first `limit` purges of the hour run and the rest defer"
     );
 
+    // Only admitted purges consume budget: a sustained flood of denied
+    // events is one O(1) gate script each, and counting them would let the
+    // flood itself saturate the window and starve real deletions.
+    let mut conn = pool.get().await.expect("redis connection");
+    let counted: i64 = redis::cmd("GET")
+        .arg("account_purge:rate")
+        .query_async(&mut *conn)
+        .await
+        .unwrap_or(0);
+    drop(conn);
+    assert_eq!(
+        counted, limit as i64,
+        "denied attempts must not consume the hourly budget"
+    );
+
+    // Budget freed for the next window admits a fresh account immediately —
+    // the flood above left nothing behind.
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
         .arg("account_purge:rate")
         .query_async(&mut *conn)
         .await;
     drop(conn);
+    let survivor = Keys::generate().public_key();
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &test_event_id(35),
+            &survivor,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            limit,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+        "a real deletion must not be starved by a flood of denied attempts"
+    );
+    redis_store::abandon_account_purge(&pool, &test_event_id(35), &survivor)
+        .await
+        .unwrap();
+
+    let mut cleanup_keys = vec!["account_purge:rate".to_string()];
+    for account in accounts.iter().chain(std::iter::once(&survivor)) {
+        cleanup_keys.push(redis_store::account_purge_tombstone_key(account));
+    }
+    del(&pool, &cleanup_keys).await;
 }
 
 /// Ending an account's Live Activities keeps the tombstones, so a replayed

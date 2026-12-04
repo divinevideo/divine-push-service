@@ -212,8 +212,24 @@ impl MentionParserService {
         if !missing_pubkeys.is_empty() {
             match self.fetch_from_relays(&missing_pubkeys).await {
                 Ok(fetched) => {
-                    // Cache fetched profiles
+                    // Cache fetched profiles, but not for deleted accounts:
+                    // the profile itself is public relay data and is still
+                    // returned for this parse, yet the cache is a per-pubkey
+                    // key the purge removes, and caching a deleted account
+                    // again would let the next fetch recreate it while the
+                    // account's relay history keeps replaying.
                     for (pubkey, profile) in &fetched {
+                        let deleted = crate::redis_store::deletion_recorded(
+                            &self.redis_pool,
+                            pubkey,
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if deleted {
+                            debug!(pubkey = %pubkey, "Skipping profile cache for deleted account");
+                            profiles.insert(pubkey.clone(), profile.clone());
+                            continue;
+                        }
                         if let Ok(json) = serde_json::to_string(profile) {
                             let cache_key = format!("profile_cache:{}", pubkey);
                             let _: Result<(), redis::RedisError> = redis::cmd("SETEX")

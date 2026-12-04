@@ -470,8 +470,9 @@ Deliberately kept, with the reason:
 - the deletion tombstone itself, `account_purge:tombstone:{blake3(pubkey)}`:
   relay history replays forever, so the record that keeps replays and late
   pre-deletion writes from rebuilding the account's state can never expire.
-  It is keyed on a preimage-resistant hash and holds only a completion
-  timestamp, so the one record the account asked to have forgotten retains
+  It is keyed on a preimage-resistant hash and holds only a timestamp — the
+  vanish's publication instant when the purge starts, the finish time when it
+  completes — so the one record the account asked to have forgotten retains
   no identifier anyone without the pubkey can use; its indefinite retention
   is a deliberate design point for the owner to sign off on;
 - the `live_activity_token_owner` bindings of activities that ended *before*
@@ -493,41 +494,57 @@ Deliberately kept, with the reason:
 
 The purge itself runs under the per-account in-progress lock taken by
 `redis_store::gate_account_purge`, and the seven-day `dedup:{event-id}`
-completion claim is written only after the purge succeeds. A crash mid-purge,
-a purge error, or a failure while recording the completion all leave the event
-unclaimed, so the next replay retries the idempotent purge; only a purge that
-finished ever suppresses the event — including against an account that
-re-registered after deleting. A completed purge also records a durable
-tombstone (`account_purge:tombstone:{blake3(pubkey)}`) stamped with the purge's
-completion time: any vanish event older than that — a different event id
-fetched after the account re-registered — is claimed and skipped instead of
-deleting the re-registered data, and only a genuinely newer vanish (a real
-second deletion) purges again. The same gate throttles repeat vanishes: after
-a completed purge, another vanish for the account is claimed and skipped for as
-long as the done marker lives and the account holds no re-registered tokens,
-and a global fixed-window counter (`account_purge:rate`,
-`service.account_purge_max_per_hour`) bounds how many purges may start per
-hour across all accounts, so neither repeated event ids from one signer nor a
-flood of vanish events from unlimited fresh keys can keep forcing the purge's
-keyspace walks. A rate-denied event stays unclaimed and is retried by the
-live loop's hourly vanish refetch, by the next relay reconnect, and by every
-restart. The lock expires on its own if a replica dies mid-purge.
+completion claim is written only after the purge succeeds — last, inside the
+completion script, so a partial failure can never claim the event without the
+protection the rest of the record provides. A crash mid-purge, a purge error,
+or a failure while recording the completion all leave the event unclaimed, so
+the next replay retries the idempotent purge; only a purge that finished ever
+suppresses the event. Taking the gate also writes the durable deletion record
+(`account_purge:tombstone:{blake3(pubkey)}`) *before* the purge runs, stamped
+with the vanish's publication instant minus a second — so the event's own
+replay after a failed purge is not subsumed by its own record — and completing
+the purge raises the record to the Redis-time finish. The record is never
+cleared, and it is what keeps every deletion guarantee honest at once: a
+vanish event whose `created_at` is not newer than the record asks for a
+deletion that already happened, so it is claimed and skipped — even after the
+account re-registered, so an old event fetched late cannot purge the
+re-registered data — while a genuinely newer vanish (a real second deletion)
+purges again.
 
-The tombstone also fences the *writes* a deleted account's history still
+The same gate throttles repeat vanishes: after a completed purge, another
+vanish for the account is claimed and skipped only while the done marker lives
+*and every probed account-scoped family is empty* — tokens, preferences,
+campaign consent, bells and their reverse index, Live Activities — because an
+account that re-registered without a device token (a Live Activity card, a
+preference snapshot, a bell list) still has state a genuinely newer vanish
+must purge. The scan-swept families carry their own TTLs, so a skip cannot
+strand unbounded state. A global fixed-window counter
+(`account_purge:rate`, `service.account_purge_max_per_hour`) bounds how many
+purges may be admitted per hour across all accounts, counting only admitted
+ones — a denial costs one O(1) gate script and cannot consume budget, so a
+sustained flood of fake vanishes cannot starve real deletions. A rate-denied
+event stays unclaimed and is retried by the live loop's hourly vanish refetch,
+by the next relay reconnect, and by every restart. The lock expires on its own
+if a replica dies mid-purge.
+
+The deletion record also fences the *writes* a deleted account's history still
 carries: `redis_store::gate_account_write` consults it in the registration,
 preference-update, and Live Activity paths, so a kind-3079 or kind-3083 event
-published at or before the completion time — a delayed delivery or relay
-replay arriving after the purge — is dropped whole instead of recreating the
-token, preference, or card state the purge removed. A write published after
-the completion time can only be signed by a live signer: it applies and
-retires the tombstone, restoring the account for every other path, notify
-lists included. (For Live Activities the bounded re-scan in
-`live_activity::store::purge_owner` additionally closes the upsert race with
-a purge already in flight.) What remains is the purge's own duration: a write
-landing mid-walk passes the gate — the tombstone does not exist yet — and
-lives no longer than its own expiry.
+published at or before the recorded instant — a delayed delivery, a relay
+replay, or a write racing the purge on another replica — is dropped whole
+instead of recreating the token, preference, or card state the purge removed.
+Because the record exists from the moment the purge starts, the cross-replica
+race is closed at both ends: a pre-deletion write landing while the purge runs
+is dropped rather than surviving the purge's walk with no TTL. A write
+published after the recorded instant can only be signed by a live signer: it
+applies, because it postdates the deletion — that is the restore — and the
+record deliberately stays, so the account's replayed pre-deletion history
+keeps being dropped and a stale distinct vanish keeps being subsumed. (For Live
+Activities the atomic finalize loop in `live_activity::store::purge_owner`
+additionally keeps a late-arriving card's set membership from being deleted
+out from under it.)
 
-The tombstone never expires, because relay history replays forever and a
+The record never expires, because relay history replays forever and a
 bounded record would let a replay rebuild the deleted account's bells after
 expiry; it is keyed on `blake3(pubkey)` rather than the raw pubkey, the same
 convention the device ordering fences use, so the one record the account
@@ -535,22 +552,26 @@ asked to have forgotten holds no identifier that anyone without the pubkey
 can use. Its indefinite retention is a deliberate design point for the owner
 to sign off on.
 
-The tombstone is also what keeps the deletion from being undone by replay:
+The record is also what keeps the deletion from being undone by replay:
 notify lists are re-derived from relay history on every startup and refetched
 live on reconnects, so the notify-list replacement consults it and drops any
-list published at or before the subscriber's purge-completion time, and
-skips any creator whose account is deleted — removing a stale
+list published at or before the recorded deletion instant, and skips any
+creator whose account is deleted — removing a stale
 `notify_watchers:{deleted-pubkey}` membership rather than merely declining to
 re-add it — so no replay can rebuild or keep that set. A list published
-after the completion time can only be signed by a live signer, so it applies
-and retires the tombstone: a same-key account that re-registers after
-deleting is restored — bells and all — by its first post-deletion list. At
+after the recorded instant can only be signed by a live signer, so it applies
+and the account's bells work again: a same-key account that re-registers
+after deleting is restored, through its own new list, without its pre-deletion
+history coming back with it. At
 startup the notify-list replay runs *before* the vanish fetch, so on a fresh
-Redis — where the tombstone cannot pre-exist, because the wipe took it too —
+Redis — where the record cannot pre-exist, because the wipe took it too —
 the replayed lists land first and the purge removes them last. The purge's
 notify leg also sweeps stray `notify_rate:{subscriber}:*` markers by
 pattern, since a marker for a creator unbelled before the deletion is not
-reachable through the bell list.
+reachable through the bell list, and removes the mention-parser's cached
+`profile_cache:{pubkey}` copy of the account's public profile, whose cache
+writes are skipped while a deletion record stands so a replay cannot
+recreate it.
 
 Fetching honors the deletion guarantee across outages: kind 62 is fetched over
 its own, longer window (`service.account_deletion_window_days`, 30 days by
@@ -559,7 +580,12 @@ after every relay reconnect, and the handler exempts vanish requests from the
 seven-day replay horizon. The live loop also re-fetches the window on an
 hourly timer while the connection is healthy, so a rate-denied vanish —
 deliberately left unclaimed so the retry is cheap — cannot wait out the
-window on an otherwise stable connection. A deletion published during a relay
+window on an otherwise stable connection. The fetch pages backward through
+the window with a bounded page size (`service.account_deletion_history_limit`)
+and an `until` cursor, because a relay may answer a REQ with only its newest
+stored events — one unbounded query could silently omit every older vanish,
+and the hourly refetch would keep repeating the same newest page forever.
+A deletion published during a relay
 outage longer than the one-hour live lookback is therefore recovered at the
 next reconnect, and one published while the service was down is recovered at
 the next restart for as long as the configured window reaches. Beyond that
@@ -607,6 +633,11 @@ Two properties are load-bearing:
   set, so `is_notify_list` carves it out of the `is_event_too_old` check. The
   historical query is likewise unbounded by `since` and pages backward with
   `until`, using `notify_list_history_limit` as the per-page size valve.
+  Because NIP-01's `until` is inclusive, a page boundary re-offers the
+  previous page's oldest event; a page that yields nothing new steps the
+  cursor back a second and keeps paging rather than stopping, so a relay
+  that answers with only its newest events cannot strand same-second peers
+  below the boundary.
   Without historical replay, a restart against a fresh Redis silently drops
   every bell until each user republishes.
 - **Notify lists are idempotent without an event claim.**
@@ -674,17 +705,20 @@ event — it does nothing about two different list events from the same subscrib
 landing concurrently. Within a single replica the handler loop is sequential, so
 this is purely a cross-replica concern.
 
-One more guard lives in the same script: the account-deletion tombstone. A
-completed purge leaves `account_purge:tombstone:{blake3(pubkey)}` stamped
-with its completion time, and the apply drops any list published at or before
-that time — the purge removed the subscriber's bells, and replayed history
+One more guard lives in the same script: the account-deletion record. A
+purge writes `account_purge:tombstone:{blake3(pubkey)}` — when it starts, and
+again with its completion time when it finishes — and the apply drops any
+list published at or before the recorded instant — the purge removed the
+subscriber's bells, and replayed history
 would otherwise rebuild them on every startup — plus it refuses to re-add any
 deleted account as a creator, removing any stale `notify_watchers:{deleted}`
 membership rather than merely declining to write a new one, so no replay can
-rebuild or keep that set. A list published after the completion
-time applies and retires the tombstone, which is how a same-key account that
-re-registered after deleting is restored. The startup ordering that keeps this
-true on a fresh Redis, and the reason the tombstone must be durable, are in
+rebuild or keep that set. A list published after the recorded
+instant applies — that is how a same-key account that
+re-registered after deleting works again — and the record deliberately stays,
+so the account's replayed pre-deletion lists keep being dropped. The startup
+ordering that keeps this
+true on a fresh Redis, and the reason the record must be durable, are in
 [Account deletion](#account-deletion).
 
 The script writes `notify_watchers:*` keys that are not declared in `KEYS`, so it
@@ -805,12 +839,13 @@ The canonical registration and removal rules live in the push specification's
 | `dedup:{event_id}:{recipient}` | String | Per-recipient content-delivery claim with TTL. Acquired before FCM, retained after any successful or ambiguous delivery, and released after confirmed retryable failure |
 | `dedup:34236:{type}:{owner}:{d-tag}:{recipient}` | String | Per-recipient video delivery decision, retained for the configured coordinate TTL (one year by default). `{type}` is the notification type (`newPost`, `mention`), so a bell and a mention for the same video coordinate keep independent records. A delivered mention writes both records, since naming the video already tells the recipient it exists; a delivered or rate-limited bell writes its own |
 | `account_purge:inprogress:{pubkey}` | String | Short-lived lock held while one replica purges a vanished account; the value is the vanish event id. Expires on its own if the replica dies mid-purge, so a replay retries. Serializes concurrent purges of one account |
-| `account_purge:done:{pubkey}` | String | Completed-purge marker, TTL `processed_event_ttl_secs`. While it lives and the account holds no re-registered tokens, further unique vanish events for the account are claimed and skipped, bounding the keyspace walks one signer can force |
-| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable record of a completed purge, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier. Stamped with its Redis-time completion: the vanish gate claims and skips vanish events older than it (a distinct stale event can never purge re-registered data), the notify-list replacement drops lists published before it, skips deleted creators and clears it on the first post-deletion list, and the registration, preference, and Live Activity paths drop writes published before it while restoring the account on any later write |
-| `account_purge:rate` | String | Global fixed-window counter of purges started this hour, TTL one hour; the limit is `service.account_purge_max_per_hour`. Denied vanish events stay unclaimed and retry on the next fetch |
+| `account_purge:done:{pubkey}` | String | Completed-purge marker, TTL `processed_event_ttl_secs`. While it lives and every probed account-scoped family (tokens, preferences, consent, bells and their reverse index, Live Activities) is empty, further unique vanish events for the account are claimed and skipped, bounding the keyspace walks one signer can force; a re-registration through any family makes a newer vanish a real purge |
+| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written when a purge starts (stamped with the vanish's publication instant minus a second, so the event's own retry after a failed purge is not subsumed) and raised to the Redis-time completion when it finishes. The vanish gate claims and skips vanish events older than it (a distinct stale event can never purge re-registered data, even after a restore), the notify-list replacement drops lists published before it and skips deleted creators, and the registration, preference, and Live Activity paths drop writes published before it from the moment the purge starts; a write published after it applies because it postdates the deletion — that is the restore |
+| `account_purge:rate` | String | Global fixed-window counter of purges admitted this hour, TTL one hour; the limit is `service.account_purge_max_per_hour`. Only admitted purges consume budget, so a flood of denials cannot starve real deletions; denied vanish events stay unclaimed and retry on the next fetch |
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
+| `profile_cache:{pubkey}` | String | Mention-parser's cached copy of the account's public kind-0 profile (JSON), TTL from settings. Written on mention-parse cache misses and skipped while a deletion record stands; removed by the account purge |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
 | `notify_subs_ts:{subscriber}` | String | `created_at:event_id` of the last applied notify list. Guards against out-of-order relay delivery of a replaceable event, and carries the id so a `created_at` tie resolves by NIP-01's lowest-id rule. Exact-id replays apply idempotently for repair. A bare integer written by an earlier build is read as a timestamp with no known id, which only makes the guard more conservative. |
 | `notify_watchers:{creator}` | Set | Subscribers watching this creator. The hot read path walks this set with paged `SSCAN` reads. |

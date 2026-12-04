@@ -28,7 +28,10 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ACTIVITY_PREFIX: &str = "live_activity:";
-const OWNER_PREFIX: &str = "live_activity_owner:";
+/// Key prefix for the set of an owner's live activity ids; also read by the
+/// account-purge gate to tell an account that re-registered through a Live
+/// Activity (no device tokens) from one with nothing left to purge.
+pub const OWNER_PREFIX: &str = "live_activity_owner:";
 const DEVICE_PREFIX: &str = "live_activity_device:";
 const JOBS_ZSET: &str = "live_activity_jobs";
 const TOKEN_OWNER_PREFIX: &str = "live_activity_token_owner:";
@@ -775,14 +778,17 @@ static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
 /// owner's pubkey and expires at its activity's horizon, a few hours after
 /// the vanished account's last post at most.
 ///
-/// The walk is bounded by the per-owner cap, and it re-scans the owner set
-/// once before deleting it, because the registration path is not atomic with
-/// the purge: the account-write gate drops any registration published before
-/// the completed purge — delayed deliveries and relay replays included — but
-/// one landing *while* the purge runs passes that gate, and deleting the
-/// owner set with such an id unprocessed would orphan its hash, its stored
-/// FCM token, and its job entry. A registration that survives all of that
-/// still lives no longer than its activity's own window.
+/// The walk is bounded by the per-owner cap, and it finishes and removes the
+/// owner's ids in batches through an atomic finalize script that deletes the
+/// owner set only once it is empty, because the registration path is not
+/// atomic with the purge: the account-write gate drops any registration
+/// published before the deletion record from the moment the purge starts —
+/// delayed deliveries and relay replays included — but one landing *while*
+/// the purge runs for a signer who re-registered postdates that record and
+/// can still race; a membership deleted out from under such an id would
+/// orphan its hash, its stored FCM token, and its job entry. A registration
+/// that survives all of that still lives no longer than its activity's own
+/// window.
 ///
 /// Returns how many activities the owner set named plus the token bindings
 /// and owner keys removed.
@@ -837,35 +843,60 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
             .await
             .map_err(ServiceError::Redis)?
     };
-    let mut removed = finish_batch(pool, &ids, owner).await?;
 
-    // Bounded re-scan. An upsert racing the purge can add an id after the
-    // first read, and deleting the owner set below would orphan that card's
-    // hash, its stored FCM token, and its job entry — with no set membership
-    // left for a retry purge to find. The account-write gate drops the
-    // account's registrations once the purge has completed, so the exposure
-    // is the purge's own duration; one more pass closes it for anything
-    // that arrived before this second read.
-    let late_ids: Vec<String> = {
-        let mut conn = conn(pool).await?;
-        redis::cmd("SMEMBERS")
-            .arg(format!("{OWNER_PREFIX}{owner}"))
-            .query_async(&mut *conn)
-            .await
-            .map_err(ServiceError::Redis)?
-    };
-    if !late_ids.is_empty() {
-        removed += finish_batch(pool, &late_ids, owner).await?;
-    }
+    // Finish every batch and remove it from the owner set atomically, then
+    // re-check: an upsert racing the purge can add an id after a read, and an
+    // unconditional `DEL` of the owner set would erase that membership,
+    // orphaning the card's hash, its stored FCM token, and its job entry —
+    // with nothing left for a retry purge to find. The finalize script
+    // removes exactly the finished ids, deletes the set only when it is
+    // empty, and returns what is left; the loop finishes any late arrival
+    // and finalizes again. The account-write gate blocks the account's
+    // registrations from the moment the purge starts, so late arrivals are
+    // post-deletion writes — a live signer's — and a genuinely new card
+    // simply re-creates the set with its own SADD afterwards.
+    static FINALIZE_OWNER_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r#"
+            for i = 2, #ARGV do
+              redis.call('SREM', KEYS[1], ARGV[i])
+            end
+            local left = redis.call('SMEMBERS', KEYS[1])
+            if #left == 0 then
+              redis.call('DEL', KEYS[1])
+            end
+            return left
+            "#,
+        )
+    });
 
-    {
+    let mut pending = ids;
+    let mut removed = 0u64;
+    const PURGE_PASSES: usize = 4;
+    for pass in 0..PURGE_PASSES {
+        if pending.is_empty() {
+            break;
+        }
+        removed += finish_batch(pool, &pending, owner).await?;
         let mut conn = conn(pool).await?;
-        let owner_removed: i64 = redis::cmd("DEL")
-            .arg(format!("{OWNER_PREFIX}{owner}"))
-            .query_async(&mut *conn)
+        let mut invocation = FINALIZE_OWNER_SCRIPT.prepare_invoke();
+        invocation.key(format!("{OWNER_PREFIX}{owner}"));
+        for id in &pending {
+            invocation.arg(id);
+        }
+        let left: Vec<String> = invocation
+            .invoke_async(&mut *conn)
             .await
             .map_err(ServiceError::Redis)?;
-        removed += owner_removed.max(0) as u64;
+        drop(conn);
+        if !left.is_empty() && pass + 1 == PURGE_PASSES {
+            tracing::warn!(
+                owner,
+                remaining = left.len(),
+                "Live Activity purge left ids it could not remove; a live signer is racing the purge"
+            );
+        }
+        pending = left;
     }
 
     Ok(removed)

@@ -863,11 +863,13 @@ async fn a_replayed_pre_deletion_list_cannot_rebuild_a_deleted_accounts_bells() 
         .await;
 }
 
-/// A list published after the purge-completion time can only be signed by a live
-/// signer: it applies, and it retires the deletion record so the account's
-/// bells work again — the same-key re-registration healing path.
+/// A list published after the recorded deletion can only be signed by a live
+/// signer: it applies, and the account's bells work again — the same-key
+/// re-registration healing path. The deletion record deliberately stays, so
+/// the account's replayed pre-deletion lists keep being dropped and a stale
+/// distinct vanish stays subsumed instead of purging the re-created state.
 #[tokio::test]
-async fn a_post_deletion_list_restores_the_account_and_retires_the_tombstone() {
+async fn a_post_deletion_list_restores_the_account_without_its_history() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
@@ -897,8 +899,31 @@ async fn a_post_deletion_list_restores_the_account_and_retires_the_tombstone() {
         "the restored account's bells must reach the reverse index"
     );
     assert!(
-        !tombstone_exists(&pool, &subscriber).await,
-        "restoring the account must retire the deletion record"
+        tombstone_exists(&pool, &subscriber).await,
+        "the deletion record stays after a restore, guarding the account's replayed history"
+    );
+
+    // A replayed pre-deletion list still lands after the restore: it must
+    // stay dropped, or relay history would rebuild whatever it named.
+    let replayed = redis_store::replace_notify_subscriptions(
+        &pool,
+        &subscriber,
+        &[],
+        900,
+        &test_event_id(2),
+    )
+    .await
+    .expect("replace should succeed");
+    assert!(
+        !replayed,
+        "a pre-deletion list stays dropped even after the account is restored"
+    );
+    assert_eq!(
+        redis_store::get_notify_watchers(&pool, &creator)
+            .await
+            .expect("watchers lookup"),
+        vec![subscriber],
+        "a dropped replay must not undo the restored bells"
     );
 
     cleanup(&pool, &keys_for(&subscriber, &[creator])).await;

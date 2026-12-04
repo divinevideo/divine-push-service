@@ -75,35 +75,39 @@
 //! The purge is a sequence of idempotent deletions, not one transaction. It
 //! removes the account's tokens first so no delivery path can route to the
 //! account while the rest of the purge runs, and the keyspace walks it uses
-//! can miss a key created mid-walk. The tombstone the completion records
-//! closes the *late* arrivals, which is the replay class the walks cannot:
+//! can miss a key created mid-walk. The deletion record closes that class
+//! from the moment the purge *starts*: `gate_account_purge` writes it before
+//! the purge runs (stamped with the vanish's publication instant), so
 //! `redis_store::gate_account_write` drops every registration, preference
 //! update, and Live Activity write published at or before the recorded
-//! completion time — a delayed delivery or relay replay would otherwise
-//! rebuild the token, preference, or card state the purge removed, and the
-//! completed vanish's claim suppresses the only purge replay. What remains
-//! is the purge's own duration: a write landing *mid-purge* passes the
-//! gate (the tombstone does not exist yet) and may survive its walk, so it
-//! lives no longer than the write's own expiry — and for Live Activities
-//! the bounded re-scan in `live_activity::store::purge_owner` closes the
-//! window before the owner set is deleted.
+//! instant — a delayed delivery or relay replay would otherwise rebuild the
+//! token, preference, or card state the purge removed, and the completed
+//! vanish's claim suppresses the only purge replay. A write that postdates
+//! the record is a live signer's and applies. What remains is a write
+//! landing in the instant between its own gate pass and the record's
+//! arrival, which no earlier than its own expiry survives — and for Live
+//! Activities the atomic finalize loop in
+//! `live_activity::store::purge_owner` keeps such a card's membership from
+//! being deleted out from under it.
 //!
 //! The handler runs the purge under the per-account in-progress lock of
 //! `redis_store::gate_account_purge`, which bounds how often one signer can
 //! force the keyspace walks, rejects vanish events older than the recorded
-//! deletion, and enforces a global hourly budget against a flood of fresh
-//! keys; it releases itself if a replica dies mid-purge. Completing the
-//! purge also records a durable tombstone
+//! deletion, probes the account-scoped families before letting the done
+//! marker skip a fresh vanish, and enforces a global hourly budget —
+//! counting only admitted purges — against a flood of fresh keys; it
+//! releases itself if a replica dies mid-purge. The durable deletion record
 //! (`account_purge:tombstone:{blake3(pubkey)}`, keyed on a
 //! preimage-resistant hash because it never expires and must not retain the
-//! raw pubkey the account asked to forget) stamped with the purge's
-//! completion time: the notify-list replacement consults it so relay
-//! replays cannot rebuild the deleted account's bells, the vanish gate
-//! consults it so a stale distinct vanish cannot purge a re-registered
-//! account, the write gate consults it to drop late pre-deletion writes,
-//! and a same-key account that re-registers is restored by any write
-//! published after the completion time. See `gate_account_purge` and
-//! `handle_account_deletion` for the full claim lifecycle.
+//! raw pubkey the account asked to forget) is written when the purge starts
+//! and stamped with the purge's completion when it finishes, and it is never
+//! cleared: the notify-list replacement consults it so relay replays cannot
+//! rebuild the deleted account's bells, the vanish gate consults it so a
+//! stale distinct vanish cannot purge a re-registered account, the write gate
+//! consults it to drop late pre-deletion writes, and a same-key account that
+//! re-registers works again through any write published after the record —
+//! its replayed pre-deletion history stays dropped. See `gate_account_purge`
+//! and `handle_account_deletion` for the full claim lifecycle.
 
 use crate::activity;
 use crate::coalesce;
@@ -134,6 +138,8 @@ pub struct PurgeSummary {
     pub coalescing: u64,
     /// Per-recipient delivery claims deleted.
     pub delivery_claims: u64,
+    /// Mention-parser profile cache entries deleted.
+    pub profile_cache: u64,
 }
 
 /// Removes every account-scoped key the push service holds for `pubkey`.
@@ -154,6 +160,7 @@ pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<Purge
     let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey).await?;
     let coalescing = coalesce::purge_recipient_state(pool, pubkey).await?;
     let delivery_claims = redis_store::delete_recipient_delivery_claims(pool, pubkey).await?;
+    let profile_cache = delete_profile_cache(pool, pubkey).await?;
 
     Ok(PurgeSummary {
         tokens,
@@ -164,5 +171,33 @@ pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<Purge
         subscriptions,
         coalescing,
         delivery_claims,
+        profile_cache,
     })
+}
+
+/// Delete the mention-parser's cached profile for `pubkey`.
+///
+/// The cache holds the account's public kind-0 metadata — name and picture,
+/// fetched from relays while parsing someone else's mentions — under a
+/// per-pubkey key, so the purge removes it like any other account-scoped
+/// key. The cache write itself is skipped while a deletion record stands
+/// (see [`crate::services::mention_parser`]), so this cannot be recreated by
+/// a replay; only a profile published after the deletion, cached for a
+/// live signer, is fetched again.
+async fn delete_profile_cache(pool: &RedisPool, pubkey: &PublicKey) -> Result<u64> {
+    let mut conn = match pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            return Err(crate::error::ServiceError::Internal(format!(
+                "Failed to get Redis connection: {}",
+                e
+            )))
+        }
+    };
+    let deleted: i64 = redis::cmd("DEL")
+        .arg(format!("profile_cache:{}", pubkey.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .map_err(crate::error::ServiceError::Redis)?;
+    Ok(deleted.max(0) as u64)
 }

@@ -333,13 +333,25 @@ pub struct ServiceSettings {
     /// Each purge walks the keyspace several times on the single-threaded
     /// handler loop. The per-account gate bounds repeated vanishes from one
     /// signer, but not a flood of vanish events from unlimited fresh keys;
-    /// this global fixed-window limit does. A denied event is left
-    /// unclaimed, and the listener's hourly vanish refetch, every relay
-    /// reconnect, and every restart re-fetch the same vanish window, so a
-    /// legitimate event retried under a flood still completes once budget
-    /// frees up. Raise it for a planned mass-deletion run.
+    /// this global fixed-window limit does. Only admitted purges are
+    /// counted, so a flood of denials cannot saturate the window and starve
+    /// real deletions. A denied event is left unclaimed, and the listener's
+    /// hourly vanish refetch, every relay reconnect, and every restart
+    /// re-fetch the same vanish window, so a legitimate event retried under
+    /// a flood still completes once budget frees up. Raise it for a planned
+    /// mass-deletion run.
     #[serde(default = "default_account_purge_max_per_hour")]
     pub account_purge_max_per_hour: u64,
+    /// Page size for vanish requests pulled during the deletion-window fetch.
+    ///
+    /// The fetch pages backward through the window with `until` and this
+    /// page size, mirroring the notify-list replay: a relay may cap a REQ
+    /// to its newest N events, so one unbounded query over a 30-day window
+    /// can silently omit every older vanish, and the hourly refetch would
+    /// keep repeating the same newest page forever. This is also the safety
+    /// valve on memory and queue depth against a flood of kind-62 events.
+    #[serde(default = "default_account_deletion_history_limit")]
+    pub account_deletion_history_limit: usize,
     #[serde(default = "default_processed_event_ttl")]
     pub processed_event_ttl_secs: u64,
     /// Retention for successful per-recipient video-coordinate deliveries.
@@ -455,6 +467,10 @@ fn default_account_deletion_window_days() -> i64 {
 
 fn default_account_purge_max_per_hour() -> u64 {
     60
+}
+
+fn default_account_deletion_history_limit() -> usize {
+    500
 }
 
 fn default_processed_event_ttl() -> u64 {
@@ -761,7 +777,7 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 25] = [
+        let must_be_positive: [(&str, u64, &str); 26] = [
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -786,6 +802,11 @@ impl Settings {
                 "service.account_purge_max_per_hour",
                 self.service.account_purge_max_per_hour,
                 "no vanish could ever be purged, even the legitimate ones",
+            ),
+            (
+                "service.account_deletion_history_limit",
+                self.service.account_deletion_history_limit as u64,
+                "each vanish fetch asks for a page of zero events",
             ),
             (
                 "service.video_coordinate_dedup_ttl_secs",
@@ -1078,7 +1099,7 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 25] = [
+        let cases: [ZeroCase; 26] = [
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1093,6 +1114,9 @@ mod tests {
             }),
             ("service.account_purge_max_per_hour", |s| {
                 s.service.account_purge_max_per_hour = 0
+            }),
+            ("service.account_deletion_history_limit", |s| {
+                s.service.account_deletion_history_limit = 0
             }),
             ("service.video_coordinate_dedup_ttl_secs", |s| {
                 s.service.video_coordinate_dedup_ttl_secs = 0

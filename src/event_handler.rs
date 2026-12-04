@@ -335,16 +335,19 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
         }
     };
 
-    // A completed deletion outranks anything the account published before it:
+    // A recorded deletion outranks anything the account published before it:
     // a delayed delivery or relay replay of a pre-deletion registration would
     // otherwise rebuild the token state the purge removed, and the completed
     // vanish's claim suppresses the only purge replay, so the recreation
-    // would survive. A registration published *after* the recorded completion
-    // can only come from the signer being alive again — it applies and
-    // retires the tombstone, restoring the account for every other path.
-    // The Live Activity route is gated here too: its card writes carry the
-    // device's FCM token independent of `user_tokens`, so the purge has to
-    // fence them as well.
+    // would survive. The record exists from the moment a purge starts, so a
+    // registration racing a running purge is fenced too. A registration
+    // published *after* the recorded instant can only come from the signer
+    // being alive again — it applies, and it is the account's restore; the
+    // record deliberately stays, so the account's replayed pre-deletion
+    // history stays dropped and stale vanishes stay subsumed. The Live
+    // Activity route is gated here too: its card writes carry the device's
+    // FCM token independent of `user_tokens`, so the purge has to fence them
+    // as well.
     if redis_store::gate_account_write(
         &state.redis_pool,
         &event.pubkey,
@@ -545,18 +548,25 @@ const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
 /// Claim lifecycle: the purge runs under the short per-account in-progress
 /// lock that `redis_store::gate_account_purge` takes, and the seven-day
 /// `dedup:{event.id}` completion claim is written only after the purge
-/// succeeds. A crash mid-purge, a purge error, or a failure while recording
+/// succeeds — last, inside the completion script, so a partial failure can
+/// never claim the event without the protection the rest of the record
+/// provides. A crash mid-purge, a purge error, or a failure while recording
 /// the completion all leave the event unclaimed, so the next replay retries
 /// the idempotent purge; only a purge that finished ever suppresses the
-/// event. A completed purge also leaves a durable tombstone stamped with its
-/// completion time: older vanish events — a different id fetched after the
+/// event. Taking the gate also writes the durable deletion record, stamped
+/// with the vanish's publication instant, before the purge runs — so
+/// pre-deletion writes racing the purge on another replica are dropped
+/// rather than landing between the purge's walk and its completion — and
+/// completing the purge raises the record to the finish time. The record is
+/// never cleared: older vanish events — a different id fetched after the
 /// account re-registered — are claimed and skipped instead of purging the
-/// re-registered data, and the notify-list replacement consults the same
-/// tombstone so relay replays cannot rebuild the deleted account's bells.
-/// The gate additionally throttles repeat vanishes for an account that holds
-/// no tokens and rate-limits purges globally, so neither repeated event ids
-/// nor a flood of fresh keys can keep forcing keyspace walks — see
-/// `gate_account_purge` for the exact rules.
+/// re-registered data, the notify-list replacement consults it so relay
+/// replays cannot rebuild the deleted account's bells, and a same-key
+/// account that re-registers works again through any write published after
+/// the record. The gate additionally skips repeat vanishes only for an
+/// account whose probed families are all empty, and rate-limits purges
+/// globally counting only admitted ones — see `gate_account_purge` for the
+/// exact rules.
 async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_ACCOUNT_DELETE);
 
@@ -614,14 +624,14 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
         redis_store::AccountPurgeGate::SubsumedVanish => {
             debug!(
                 event_id = %event.id, pubkey = %event.pubkey,
-                "Skipping vanish request older than the completed deletion"
+                "Skipping vanish request older than the recorded deletion"
             );
             return Ok(());
         }
         redis_store::AccountPurgeGate::RecentlyPurged => {
             debug!(
                 event_id = %event.id, pubkey = %event.pubkey,
-                "Skipping repeat vanish; the recent purge left no re-registered tokens"
+                "Skipping repeat vanish; the recent purge left nothing to purge"
             );
             return Ok(());
         }
@@ -3594,6 +3604,7 @@ mod tests {
             return;
         };
         let user = Keys::generate();
+        let service = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("vanish-stale-{}", user_hex);
         let expected_preferences = UserPreferences { kinds: vec![16] };
@@ -3602,11 +3613,12 @@ mod tests {
             .await
             .unwrap();
 
-        let state = test_app_state(
+        let mut state = test_app_state(
             crate::config::Settings::new().unwrap(),
             pool.clone(),
             FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
         );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
         let now = Timestamp::now().as_secs();
         let first = vanish_event_created_at(&user, true, Timestamp::from(now - 200));
         route_event(&state, &first, EventContext::Live, CancellationToken::new())
@@ -3620,13 +3632,32 @@ mod tests {
             "the first vanish purges the account"
         );
 
-        // The same key signing up again, then a *different* vanish event
-        // published before the re-registration but fetched only now: no
-        // dedup claim names it, so only the tombstone's recorded completion
-        // time can tell it apart from a real second deletion.
-        add_awake_test_token(&pool, &user.public_key(), &token)
+        // The same key signing up again — through the real registration
+        // path, so the test fails if a restore ever retires the deletion
+        // record — then a *different* vanish event published before the
+        // re-registration but fetched only now: no dedup claim names it, so
+        // only the never-cleared deletion record can tell it apart from a
+        // real second deletion.
+        let restored_at = Timestamp::now().as_secs() + 5;
+        let re_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(restored_at),
+        );
+        route_event(&state, &re_registration, EventContext::Live, CancellationToken::new())
             .await
             .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a registration published after the deletion restores the account"
+        );
         preferences::set_user_preferences(&pool, &user_hex, &expected_preferences)
             .await
             .unwrap();
@@ -3643,7 +3674,7 @@ mod tests {
                 .await
                 .unwrap(),
             vec![token.clone()],
-            "a vanish older than the completed deletion must not purge a re-registered account"
+            "a vanish older than the recorded deletion must not purge a re-registered account"
         );
         assert_eq!(
             preferences::get_user_preferences(
@@ -3666,7 +3697,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty(),
-            "a vanish newer than the completed deletion purges the re-registered account"
+            "a vanish newer than the recorded deletion purges the re-registered account"
         );
         assert!(
             !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
@@ -3747,9 +3778,9 @@ mod tests {
             "a deleted creator is dropped from the forward set, so a later list re-adds it as a normal addition once it returns"
         );
 
-        // A list published after the purge's completion time can only come
-        // from the signer being alive again: it applies and retires the
-        // tombstone.
+        // A list published after the recorded deletion can only come from the
+        // signer being alive again: it applies, and the deletion record
+        // deliberately stays so the account's replayed history stays dropped.
         let restored_list = notify_list_event_at(
             &user,
             &[creator.public_key()],
@@ -3763,9 +3794,9 @@ mod tests {
             "a post-deletion list restores the account's bells"
         );
         assert!(
-            !key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
+            key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
                 .await,
-            "restoring the account clears the deletion record"
+            "the deletion record stays after a restore, guarding the account's replayed history"
         );
 
         redis_store::remove_notify_subscriptions(&pool, &user.public_key())
@@ -3874,8 +3905,9 @@ mod tests {
         );
 
         // A registration published after the deletion can only be signed by
-        // a live signer: it applies, restores the account, and retires the
-        // tombstone.
+        // a live signer: it applies, restoring the account — and the
+        // deletion record deliberately stays, so the account's replayed
+        // pre-deletion history keeps being dropped.
         let re_registration = encrypted_registration_event_at(
             &user,
             &service,
@@ -3896,14 +3928,75 @@ mod tests {
             "a registration published after the deletion restores the account"
         );
         assert!(
-            !key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
+            key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
                 .await,
-            "restoring the account retires the deletion record"
+            "the deletion record stays after a restore, guarding the account's replayed history"
         );
 
         redis_store::remove_token(&pool, &user.public_key(), &token)
             .await
             .unwrap();
+    }
+
+    /// A re-registration that carries no device token — a preference update,
+    /// a Live Activity card, a bell list — still leaves the account with
+    /// state worth purging, so a genuinely newer vanish must not be skipped
+    /// as an empty repeat: the done marker may only short-circuit an account
+    /// whose probed families are all empty.
+    #[tokio::test]
+    async fn a_second_deletion_after_a_non_token_restore_still_purges() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        let first = vanish_event_created_at(&user, true, Timestamp::from(now - 200));
+        route_event(&state, &first, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        // The account comes back without a device token: a post-deletion
+        // preference snapshot applies and restores it.
+        let restore = preference_event_at(&user, &service, vec![7, 16], Timestamp::from(now + 10));
+        route_event(&state, &restore, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "a post-deletion preference update restores the account"
+        );
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the restored account holds no device tokens"
+        );
+
+        // A genuinely newer vanish must purge the restored state; the done
+        // marker alone may not treat the account as empty.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
+        route_event(&state, &second, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "a second deletion after a non-token restore must purge the restored state"
+        );
+        assert!(
+            !key_exists(&pool, &format!("campaign_consent:{user_hex}")).await,
+            "the second purge removes the restored consent state"
+        );
     }
 
     /// The Live Activity route of the same gate: a pre-deletion card

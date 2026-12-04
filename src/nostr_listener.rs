@@ -339,6 +339,14 @@ impl NostrListener {
     /// timer, so a rate-denied vanish — left unclaimed by the gate — cannot
     /// outwait the window on an otherwise healthy connection.
     ///
+    /// The fetch pages backward through the window with a bounded limit and
+    /// an `until` cursor, mirroring [`NostrListener::process_historical_notify_lists`]:
+    /// a relay may answer a REQ with only its newest stored events, so one
+    /// unbounded query could silently omit every older vanish — and the
+    /// hourly refetch would keep repeating the same newest page, never
+    /// reaching the deletion. The page size is also the memory and queue
+    /// bound against a flood of kind-62 events.
+    ///
     /// At startup this runs *after* the notify-list replay, so the purge lands
     /// after any bell state the replay rebuilds; see
     /// [`NostrListener::process_historical_events`].
@@ -355,57 +363,111 @@ impl NostrListener {
             self.state.settings.service.account_deletion_window_days.max(0) as u64 * 24 * 60 * 60,
         );
         let since_timestamp = Timestamp::now() - deletion_window_duration;
+        let limit = self.state.settings.service.account_deletion_history_limit;
 
-        let filter = Filter::new()
-            .kind(Kind::from(KIND_ACCOUNT_DELETE))
-            .since(since_timestamp);
+        let mut until = None;
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
 
-        info!(since = %since_timestamp, "Querying historical vanish requests...");
+        info!(since = %since_timestamp, limit, "Querying historical vanish requests...");
 
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => {
-                info!("Cancelled before the historical vanish query");
-                return Ok(());
-            }
-            fetch_result = self.state.nostr_client.fetch_events(filter, Duration::from_secs(60)) => {
-                match fetch_result {
-                    Ok(vanish_events) => {
-                        info!(count = vanish_events.len(), "Processing historical vanish requests...");
+        loop {
+            let filter = Filter::new()
+                .kind(Kind::from(KIND_ACCOUNT_DELETE))
+                .since(since_timestamp)
+                .limit(limit);
+            let filter = match until {
+                Some(until) => filter.until(until),
+                None => filter,
+            };
 
-                        for event in vanish_events {
-                            crate::metrics::event_received();
-
-                            if event.pubkey == *service_pubkey {
-                                continue;
-                            }
-
-                            tokio::select! {
-                                biased;
-                                _ = token.cancelled() => {
-                                    info!("Cancelled during the historical vanish replay");
-                                    return Ok(());
-                                }
-                                send_res = event_tx.send((Box::new(event), EventContext::Historical)) => {
-                                    if let Err(e) = send_res {
-                                        error!("Failed to send historical vanish request: {}", e);
-                                        return Err(ServiceError::Internal(
-                                            "Event handler channel closed".to_string(),
-                                        ));
-                                    }
-                                }
-                            }
+            let vanish_events = tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    info!("Cancelled before the historical vanish query");
+                    return Ok(());
+                }
+                fetch_result = self.state.nostr_client.fetch_events(filter, Duration::from_secs(60)) => {
+                    match fetch_result {
+                        Ok(events) => events,
+                        Err(e) => {
+                            error!("Failed to query historical vanish requests: {}", e);
+                            warn!("Proceeding without historical vanish requests");
+                            return Ok(());
                         }
-
-                        info!("Finished processing historical vanish requests");
                     }
-                    Err(e) => {
-                        error!("Failed to query historical vanish requests: {}", e);
-                        warn!("Proceeding without historical vanish requests");
+                }
+            };
+
+            let count = vanish_events.len();
+            if count == 0 {
+                break;
+            }
+
+            let mut oldest = None;
+            let mut new_count = 0usize;
+            for event in vanish_events {
+                crate::metrics::event_received();
+
+                oldest = match oldest {
+                    Some(current) if current <= event.created_at => Some(current),
+                    _ => Some(event.created_at),
+                };
+
+                if !seen.insert(event.id) {
+                    continue;
+                }
+                new_count += 1;
+                total += 1;
+
+                if event.pubkey == *service_pubkey {
+                    continue;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        info!("Cancelled during the historical vanish replay");
+                        return Ok(());
+                    }
+                    send_res = event_tx.send((Box::new(event), EventContext::Historical)) => {
+                        if let Err(e) = send_res {
+                            error!("Failed to send historical vanish request: {}", e);
+                            return Err(ServiceError::Internal(
+                                "Event handler channel closed".to_string(),
+                            ));
+                        }
                     }
                 }
             }
+
+            if count < limit {
+                break;
+            }
+
+            if new_count == 0 {
+                // NIP-01's `until` is inclusive, so a page boundary re-offers
+                // the previous page's oldest event; step the cursor back a
+                // second and keep going, or a relay that answers with only
+                // its newest events strands everything below the boundary.
+                let stepped = oldest.map(|t| Timestamp::from(t.as_secs().saturating_sub(1)));
+                if stepped.is_none_or(|t| t < since_timestamp) {
+                    warn!(
+                        count,
+                        limit,
+                        until = ?until,
+                        "Historical vanish pagination made no progress; older vanish requests may be missing"
+                    );
+                    break;
+                }
+                until = stepped;
+                continue;
+            }
+
+            until = oldest;
         }
+
+        info!(count = total, "Finished processing historical vanish requests");
 
         Ok(())
     }
@@ -497,13 +559,19 @@ impl NostrListener {
             }
 
             if new_count == 0 {
+                // NIP-01's `until` is inclusive, so a page boundary re-offers
+                // the previous page's oldest event; step the cursor back a
+                // second and keep going rather than stopping, or a relay
+                // that answers with its newest events can strand same-second
+                // peers below the boundary.
                 warn!(
                     count,
                     limit,
                     until = ?until,
-                    "Historical notify-list pagination made no progress; some subscriptions may be missing"
+                    "Historical notify-list page held no new events; stepping the cursor back"
                 );
-                break;
+                until = oldest.map(|t| Timestamp::from(t.as_secs().saturating_sub(1)));
+                continue;
             }
 
             until = oldest;
@@ -1696,15 +1764,22 @@ mod tests {
         };
 
         // The deleted account's own bell list, another user's list naming the
-        // deleted account as a creator, and the vanish request itself.
+        // deleted account as a creator, and two vanish requests published at
+        // different instants: the fetch pages with a page size of one, so a
+        // relay that answers a REQ with only its newest stored event cannot
+        // hide the older deletion.
         let own_list = bell(&user, &creator.public_key(), Timestamp::now() - 120);
         let other = Keys::generate();
         let naming_list = bell(&other, &user.public_key(), Timestamp::now() - 90);
-        let vanish = EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account")
-            .tag(Tag::parse(["relay", "ALL_RELAYS"]).unwrap())
-            .custom_created_at(Timestamp::now())
-            .sign_with_keys(&user)
-            .unwrap();
+        let vanish = |at: Timestamp| {
+            EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account")
+                .tag(Tag::parse(["relay", "ALL_RELAYS"]).unwrap())
+                .custom_created_at(at)
+                .sign_with_keys(&user)
+                .unwrap()
+        };
+        let older_vanish = vanish(Timestamp::now() - 60);
+        let newer_vanish = vanish(Timestamp::now());
 
         // `MemoryDatabase::default()` is only an id tracker; the relay needs a
         // full store for REQ to see the seeded events.
@@ -1712,7 +1787,7 @@ mod tests {
             events: true,
             max_events: None,
         });
-        for event in [&own_list, &naming_list, &vanish] {
+        for event in [&own_list, &naming_list, &older_vanish, &newer_vanish] {
             database.save_event(event).await.expect("seed relay event");
         }
 
@@ -1732,6 +1807,14 @@ mod tests {
 
         let mut settings = crate::config::Settings::new().expect("default settings");
         settings.nostr.relay_url = relay_url.to_string();
+        // A page size of one forces the vanish fetch to page backward: with
+        // two seeded vanish requests, the first page returns only the newest
+        // one, and only the `until` cursor reaches the older deletion.
+        settings.service.account_deletion_history_limit = 1;
+        // The vanish gate's global hourly budget is shared Redis state; this
+        // test routes real vanish events and must not race the rest of the
+        // suite for it.
+        settings.service.account_purge_max_per_hour = 100_000;
         let state = Arc::new(crate::state::AppState {
             settings,
             redis_pool: pool,
@@ -1757,21 +1840,34 @@ mod tests {
         relay.shutdown();
 
         let mut saw_list = false;
-        let mut saw_vanish = false;
+        let mut vanish_count = 0usize;
+        let mut saw_older_vanish = false;
         while let Some((event, _context)) = event_rx.recv().await {
             match event.kind.as_u16() {
                 KIND_NOTIFY_LIST => {
                     saw_list = true;
                     assert!(
-                        !saw_vanish,
+                        vanish_count == 0,
                         "a notify list was replayed after the vanish fetch"
                     );
                 }
-                KIND_ACCOUNT_DELETE => saw_vanish = true,
+                KIND_ACCOUNT_DELETE => {
+                    vanish_count += 1;
+                    if event.created_at == older_vanish.created_at {
+                        saw_older_vanish = true;
+                    }
+                }
                 _ => {}
             }
         }
         assert!(saw_list, "the notify-list replay must have run");
-        assert!(saw_vanish, "the vanish fetch must have run");
+        assert_eq!(
+            vanish_count, 2,
+            "the vanish fetch must have run and reached every page"
+        );
+        assert!(
+            saw_older_vanish,
+            "the vanish fetch must page past the relay's newest events; a relay that caps a REQ to its newest N would otherwise hide the older deletion"
+        );
     }
 }

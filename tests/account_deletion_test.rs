@@ -52,6 +52,13 @@ async fn a_vanish_request_removes_the_accounts_push_state() {
     settings.service.delivery.min_interval_secs = 0;
     settings.service.delivery.absence_cap = 100;
 
+    // The vanish gate's global hourly budget lives in one shared Redis key, so
+    // repeated runs of the suite — and other test binaries routing real
+    // vanishes — could otherwise leave the window saturated and make this
+    // test's vanish rate-limited. Reset it around the run; on a build without
+    // the purge gate these deletes are no-ops.
+    reset_shared_gate_keys(&pool).await;
+
     let state = Arc::new(AppState {
         settings,
         redis_pool: pool.clone(),
@@ -87,6 +94,7 @@ async fn a_vanish_request_removes_the_accounts_push_state() {
         .tag(Tag::public_key(service.public_key()))
         .sign_with_keys(&user)
         .expect("test registration signs");
+    let registration_id = registration.id;
 
     event_tx
         .send((Box::new(registration), EventContext::Live))
@@ -116,6 +124,7 @@ async fn a_vanish_request_removes_the_accounts_push_state() {
         .tag(Tag::parse(["relay", "ALL_RELAYS"]).expect("relay tag parses"))
         .sign_with_keys(&user)
         .expect("test vanish signs");
+    let vanish_id = vanish.id;
 
     event_tx
         .send((Box::new(vanish), EventContext::Live))
@@ -143,4 +152,43 @@ async fn a_vanish_request_removes_the_accounts_push_state() {
         .await
         .expect("handler join")
         .expect("handler run");
+
+    // Leave nothing behind: the gate's shared budget key, the account's
+    // per-key records, and the events' claims. On a build without the
+    // purge gate every key deleted here simply never existed.
+    cleanup_gate_records(&pool, &user, &registration_id, &vanish_id).await;
+}
+
+/// Reset the vanish gate's shared, persistent bookkeeping so repeated suite
+/// runs cannot exhaust the hourly budget and rate-limit this test's vanish.
+async fn reset_shared_gate_keys(pool: &redis_store::RedisPool) {
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg("account_purge:rate")
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// Remove the per-account purge records this test's run produced (or, on a
+/// build without the purge, the no-op keys).
+async fn cleanup_gate_records(
+    pool: &redis_store::RedisPool,
+    user: &Keys,
+    registration_id: &EventId,
+    vanish_id: &EventId,
+) {
+    let user_hex = user.public_key().to_hex();
+    let tombstone_key = format!(
+        "account_purge:tombstone:{}",
+        blake3::hash(user_hex.as_bytes()).to_hex()
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg("account_purge:rate")
+        .arg(format!("account_purge:done:{user_hex}"))
+        .arg(tombstone_key)
+        .arg(format!("dedup:{}", vanish_id.to_hex()))
+        .arg(format!("dedup:{}", registration_id.to_hex()))
+        .query_async(&mut *conn)
+        .await;
 }
