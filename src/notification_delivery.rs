@@ -162,9 +162,12 @@ pub async fn delete_delivery_state(pool: &RedisPool, recipient: &PublicKey) -> R
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?;
 
-    let deleted: i64 = redis::pipe()
-        .atomic()
-        .del(&keys)
+    // One `DEL` over all four keys is already atomic, so this is a plain
+    // command rather than a pipeline: redis answers an atomic pipeline with
+    // the `EXEC` array even for a single command, which does not convert to a
+    // numeric count.
+    let deleted: i64 = redis::cmd("DEL")
+        .arg(&keys)
         .query_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
