@@ -1,0 +1,17 @@
+# The declared `cargo test` check builds every dependency and every test binary
+# from a cold cache inside a fixed time window, and debuginfo emission dominates
+# that build. The suite never runs under a debugger, so the artifacts that feed
+# it carry no debuginfo:
+#
+# - `[profile.dev.package."*"]` covers the dependencies, which `cargo test`
+#   builds with the same dev-profile settings `cargo build` uses.
+# - `[profile.test]` covers the test targets themselves: the lib's unittest
+#   harness and every integration-test binary.
+#
+# A plain local `cargo build` of this crate keeps its debuginfo, so day-to-day
+# debugging of the service is unaffected.
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = false
