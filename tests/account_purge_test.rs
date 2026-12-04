@@ -604,6 +604,20 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     let third = test_event_id(23);
     let fourth = test_event_id(24);
     let fifth = test_event_id(25);
+    // The seeds are deterministic, so a run that died mid-test leaves its
+    // claims behind; clear them first or the leftover looks like a completed
+    // purge of this fresh account.
+    del(
+        &pool,
+        &[
+            format!("dedup:{}", first.to_hex()),
+            format!("dedup:{}", second.to_hex()),
+            format!("dedup:{}", third.to_hex()),
+            format!("dedup:{}", fourth.to_hex()),
+            format!("dedup:{}", fifth.to_hex()),
+        ],
+    )
+    .await;
     // Event times around the completion of the first purge below: the
     // tombstone records the Redis server time that purge finished, so
     // `third` (before it) is subsumed and `fourth`/`fifth` (after it) are
@@ -670,7 +684,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     assert!(exists(&pool, &format!("dedup:{}", first.to_hex())).await);
     assert!(exists(&pool, &format!("account_purge:done:{hex}")).await);
     assert!(
-        exists(&pool, &format!("account_purge:tombstone:{hex}")).await,
+        exists(&pool, &redis_store::account_purge_tombstone_key(&account)).await,
         "a completed purge must record its completion time for the notify-list guard"
     );
     assert!(!exists(&pool, &format!("account_purge:inprogress:{hex}")).await);
@@ -730,7 +744,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
             format!("user_tokens:{hex}"),
             format!("account_purge:inprogress:{hex}"),
             format!("account_purge:done:{hex}"),
-            format!("account_purge:tombstone:{hex}"),
+            redis_store::account_purge_tombstone_key(&account),
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", third.to_hex()),
             format!("dedup:{}", fourth.to_hex()),
@@ -872,4 +886,61 @@ async fn a_replayed_active_registration_cannot_restart_a_purged_activity() {
         ],
     )
     .await;
+}
+
+/// The purge also covers stray new-post rate markers: the notify purge script
+/// can only name creators still on the forward set, but a marker left from a
+/// creator the subscriber unbelled before the deletion would otherwise ride
+/// out its own TTL as one more per-pubkey key the deletion missed.
+#[tokio::test]
+async fn the_purge_sweeps_stray_new_post_rate_markers() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let user = Keys::generate().public_key();
+    let hex = user.to_hex();
+    let belled = Keys::generate().public_key();
+    let unbelled = Keys::generate().public_key();
+
+    let applied = redis_store::replace_notify_subscriptions(
+        &pool,
+        &user,
+        &[belled],
+        now_secs() - 100,
+        &test_event_id(4),
+    )
+    .await
+    .unwrap();
+    assert!(applied);
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: () = redis::pipe()
+        .atomic()
+        .set(
+            format!("notify_rate:{hex}:{}", belled.to_hex()),
+            "active",
+        )
+        .set(
+            format!("notify_rate:{hex}:{}", unbelled.to_hex()),
+            "active",
+        )
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    account_purge::purge_account(&pool, &user).await.unwrap();
+
+    assert!(
+        !exists(&pool, &format!("notify_rate:{hex}:{}", belled.to_hex())).await,
+        "the purge removes rate markers for creators on the bell list"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_rate:{hex}:{}", unbelled.to_hex())).await,
+        "the purge removes stray rate markers for creators unbelled before the deletion"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_subs:{hex}")).await,
+        "the purge removes the bell list itself"
+    );
 }

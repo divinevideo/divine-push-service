@@ -334,10 +334,10 @@ pub struct ServiceSettings {
     /// handler loop. The per-account gate bounds repeated vanishes from one
     /// signer, but not a flood of vanish events from unlimited fresh keys;
     /// this global fixed-window limit does. A denied event is left
-    /// unclaimed, and the hourly reconnect fetch and every restart refetch
-    /// the same vanish window, so a legitimate event retried under a flood
-    /// still completes once budget frees up. Raise it for a planned
-    /// mass-deletion run.
+    /// unclaimed, and the listener's hourly vanish refetch, every relay
+    /// reconnect, and every restart re-fetch the same vanish window, so a
+    /// legitimate event retried under a flood still completes once budget
+    /// frees up. Raise it for a planned mass-deletion run.
     #[serde(default = "default_account_purge_max_per_hour")]
     pub account_purge_max_per_hour: u64,
     #[serde(default = "default_processed_event_ttl")]

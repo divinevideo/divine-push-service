@@ -174,7 +174,7 @@ results influence work.
 - **3079**: Register push token (encrypted)
 - **3080**: Deregister push token (encrypted)
 - **3083**: Update notification preferences
-- **62**: NIP-62 request to vanish — the account-deletion signal; purges every account-scoped key the service holds for the signer (see `src/account_purge.rs`)
+- **62**: NIP-62 request to vanish — the account-deletion signal; purges the account's stored state, with the deliberately-kept exceptions documented in `src/account_purge.rs`
 - **30000**: NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions (public, unencrypted)
 
 ### Redis Keys
@@ -192,7 +192,7 @@ results influence work.
 - `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` - Per-recipient video delivery, so a NIP-33 edit does not re-notify. Scoped by notification type so a bell does not suppress a later mention on the same video. The scoping is one-directional: a delivered mention also writes the `newPost` record, because naming the video already tells the recipient it exists
 - `account_purge:inprogress:{pubkey}` - Short-lived lock held while one replica runs the account purge; the value is the vanish event id, and expiry is the crash story that keeps an interrupted purge replayable
 - `account_purge:done:{pubkey}` - Completed-purge marker; while it lives and the account holds no re-registered tokens, further unique vanish events are claimed and skipped, bounding the keyspace walks one signer can force
-- `account_purge:tombstone:{pubkey}` - Durable record of a completed purge, stamped with its Redis-time completion: rejects vanish events older than the purge (a distinct stale event can never purge re-registered data), and the notify-list replacement drops lists published before it, skips deleted creators and clears it on the first post-deletion list
+- `account_purge:tombstone:{blake3(pubkey)}` - Durable record of a completed purge, keyed on a preimage-resistant hash (never expires, holds no raw identifier). Stamped with its Redis-time completion: rejects vanish events older than the purge (a distinct stale event can never purge re-registered data), the notify-list replacement drops lists published before it, skips deleted creators and clears it on the first post-deletion list, and the registration, preference and Live Activity paths drop writes published before it while restoring the account on any later write
 - `account_purge:rate` - Global fixed-window counter of purges started this hour; the limit is `service.account_purge_max_per_hour` and a denied vanish stays unclaimed for the next fetch
 - `fanout:enqueued:{event_id}` - Initial durable new-post fan-out enqueue marker
 - `new_post_fanout_jobs` - Sorted set of durable cursor-page jobs, scored by availability or lease expiry

@@ -28,9 +28,9 @@ service:
   # fetched at startup and again after every relay reconnect.
   account_deletion_window_days: 30
   # Global cap on purges started per hour. A denied vanish stays unclaimed and
-  # is retried by the next reconnect or restart fetch, so a burst of fake
-  # deletions cannot stall notification processing while real ones eventually
-  # complete. Raise for a planned mass-deletion run.
+  # is retried by the hourly vanish refetch, every relay reconnect, and every
+  # restart, so a burst of fake deletions cannot stall notification processing
+  # while real ones eventually complete. Raise for a planned mass-deletion run.
   account_purge_max_per_hour: 60
   processed_event_ttl_secs: 604800  # 7 days
   video_coordinate_dedup_ttl_secs: 31536000  # 1 year

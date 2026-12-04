@@ -936,16 +936,93 @@ pub async fn try_claim_event(
     Ok(result.is_some())
 }
 
-/// Releases a coarse event claim so the event can be processed again.
+/// Prefix of the short per-account purge lock. The value is the event id of
+/// the vanish request currently purging the account.
+const ACCOUNT_PURGE_INPROGRESS_PREFIX: &str = "account_purge:inprogress:";
+/// Prefix of the per-account completed-purge marker.
+const ACCOUNT_PURGE_DONE_PREFIX: &str = "account_purge:done:";
+/// Prefix of the durable account-deletion tombstone. The key is
+/// `account_purge:tombstone:{blake3(pubkey)}` — see
+/// [`account_purge_tombstone_key`] — and the value is the Redis server time
+/// the last purge of this account completed. The tombstone never expires: it
+/// is the deletion record that the notify-list replacement consults to keep
+/// relay replays from rebuilding a deleted account's bells, that the vanish
+/// gate consults to reject vanish events older than the completed deletion,
+/// and that the registration, preference, and Live Activity paths consult to
+/// drop writes published before the account was deleted. A same-key account
+/// that re-registers clears it with any write published after the completion
+/// time.
+const ACCOUNT_PURGE_TOMBSTONE_PREFIX: &str = "account_purge:tombstone:";
+/// Global fixed-window counter bounding how many purges may start per hour
+/// across every replica. The window is one hour; the limit is
+/// `service.account_purge_max_per_hour`.
+const ACCOUNT_PURGE_RATE_KEY: &str = "account_purge:rate";
+
+/// The account-deletion tombstone key for a pubkey.
 ///
-/// Only removes the claim when it still holds the plain `1` value
-/// `try_claim_event` writes, so a caller cannot release a claim that some
-/// other mechanism has since replaced with different contents.
-pub async fn release_event_claim(pool: &RedisPool, event_id: &EventId) -> Result<()> {
-    const RELEASE_SCRIPT: &str = r#"
-        if redis.call('GET', KEYS[1]) == ARGV[1] then
-          return redis.call('DEL', KEYS[1])
+/// Keyed on `blake3(pubkey)`, not the raw pubkey: the tombstone is the one
+/// deletion record that must never expire — relay history replays forever, so
+/// a bounded tombstone would let a replay rebuild the deleted account's
+/// subscriptions after expiry — and a key the account asked to forget must
+/// not retain the raw identifier indefinitely. The preimage-resistant hash
+/// keeps the record unlinkable without already knowing the pubkey, the same
+/// convention the device ordering fences use.
+pub fn account_purge_tombstone_key(pubkey: &PublicKey) -> String {
+    format!(
+        "{}{}",
+        ACCOUNT_PURGE_TOMBSTONE_PREFIX,
+        blake3::hash(pubkey.to_hex().as_bytes()).to_hex()
+    )
+}
+
+/// What [`gate_account_write`] decided about an incoming account-scoped
+/// write — a device registration, a preference update, a Live Activity
+/// registration, anything that could rebuild a deleted account's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountWriteGate {
+    /// Apply the write. Either no completed deletion covers this account,
+    /// or the write postdates the recorded completion — a signer publishing
+    /// after their recorded deletion can only be alive again, so the
+    /// tombstone was cleared and the account is restored.
+    Apply,
+    /// Drop the write: it was published at or before the recorded completion
+    /// time, so it is pre-deletion state arriving late — a delayed delivery
+    /// or a relay replay — and applying it would rebuild exactly what the
+    /// purge removed. Its own replay is dropped the same way.
+    DeletedAccount,
+}
+
+/// Gate one account-scoped write against the account-deletion tombstone.
+///
+/// The purge removes the account's tokens, preferences, and subscriptions,
+/// but relay replays and late deliveries can still carry events *published
+/// before the deletion*: a kind-3079 registration or kind-3083 preference
+/// update processed after the purge would otherwise recreate that state,
+/// and the completed vanish's claim suppresses the only purge replay, so
+/// the recreation would survive. The event's own signature dates it, so the
+/// comparison is `created_at` against the recorded completion time — an
+/// event at or before it is pre-deletion state and is dropped whole; an
+/// event after it proves the signer is alive again, clears the tombstone
+/// (restoring the account for every other path, notify lists included), and
+/// applies.
+///
+/// This is a read-then-maybe-clear, not a check-then-apply: the clear is
+/// safe to run before the caller's apply because it only ever removes a
+/// record whose protection the signer has already postdated, and a crash
+/// between the two leaves the write replayable through this same gate.
+pub async fn gate_account_write(
+    pool: &RedisPool,
+    pubkey: &PublicKey,
+    created_at: u64,
+) -> Result<AccountWriteGate> {
+    const WRITE_GATE_SCRIPT: &str = r#"
+        local deleted_at = redis.call('GET', KEYS[1])
+        if not deleted_at then return 0 end
+        deleted_at = tonumber(deleted_at)
+        if deleted_at and tonumber(ARGV[1]) <= deleted_at then
+          return 1
         end
+        redis.call('DEL', KEYS[1])
         return 0
     "#;
     let mut conn = pool
@@ -953,32 +1030,21 @@ pub async fn release_event_claim(pool: &RedisPool, event_id: &EventId) -> Result
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let _released: i64 = redis::Script::new(RELEASE_SCRIPT)
-        .key(format!("dedup:{}", event_id.to_hex()))
-        .arg("1")
+    let decision: i64 = redis::Script::new(WRITE_GATE_SCRIPT)
+        .key(account_purge_tombstone_key(pubkey))
+        .arg(created_at)
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
-    Ok(())
-}
 
-/// Prefix of the short per-account purge lock. The value is the event id of
-/// the vanish request currently purging the account.
-const ACCOUNT_PURGE_INPROGRESS_PREFIX: &str = "account_purge:inprogress:";
-/// Prefix of the per-account completed-purge marker.
-const ACCOUNT_PURGE_DONE_PREFIX: &str = "account_purge:done:";
-/// Prefix of the durable account-deletion tombstone. The value is the Redis
-/// server time the last purge of this account completed. It never expires:
-/// it is the deletion record that the notify-list replacement consults to
-/// keep relay replays from rebuilding a deleted account's bells, and that
-/// the vanish gate consults to reject vanish events older than the completed
-/// deletion. A same-key account that re-registers clears it with its first
-/// post-deletion notify list.
-const ACCOUNT_PURGE_TOMBSTONE_PREFIX: &str = "account_purge:tombstone:";
-/// Global fixed-window counter bounding how many purges may start per hour
-/// across every replica. The window is one hour; the limit is
-/// `service.account_purge_max_per_hour`.
-const ACCOUNT_PURGE_RATE_KEY: &str = "account_purge:rate";
+    match decision {
+        0 => Ok(AccountWriteGate::Apply),
+        1 => Ok(AccountWriteGate::DeletedAccount),
+        other => Err(ServiceError::Internal(format!(
+            "account write gate returned unknown code {other}"
+        ))),
+    }
+}
 
 /// What [`gate_account_purge`] decided a vanish request should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1035,7 +1101,7 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   are idempotent, so a duplicate is only wasted keyspace work — and its
 ///   crash story is expiry: a lock left by a crashed replica releases
 ///   itself, and a replay retries once it has.
-/// - `account_purge:tombstone:{pubkey}` holds the completion time — Redis
+/// - `account_purge:tombstone:{blake3(pubkey)}` holds the completion time — Redis
 ///   server time — of the last completed purge. A vanish event whose
 ///   `created_at` is not newer than that asks for a deletion that already
 ///   happened, so it is claimed and skipped — even after the account
@@ -1054,8 +1120,9 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   per-account rules do not bound a signer with unlimited fresh pubkeys:
 ///   without it, one attacker can force unbounded keyspace walks and stall
 ///   the single-threaded handler. A denied event is left unclaimed, so the
-///   hourly reconnect fetch retries it once the window rolls over; the
-///   thirty-day fetch window gives it ample retries.
+///   next fetch — the listener's hourly refetch, a relay reconnect, or a
+///   restart — retries it; the thirty-day fetch window gives it ample
+///   retries.
 pub async fn gate_account_purge(
     pool: &RedisPool,
     event_id: &EventId,
@@ -1096,7 +1163,7 @@ pub async fn gate_account_purge(
         .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
         .key(format!("{}{}", ACCOUNT_PURGE_DONE_PREFIX, pubkey.to_hex()))
         .key(build_user_tokens_key(pubkey))
-        .key(format!("{}{}", ACCOUNT_PURGE_TOMBSTONE_PREFIX, pubkey.to_hex()))
+        .key(account_purge_tombstone_key(pubkey))
         .key(ACCOUNT_PURGE_RATE_KEY)
         .arg(lock_secs)
         .arg(claim_secs)
@@ -1112,9 +1179,11 @@ pub async fn gate_account_purge(
 }
 
 /// Records a completed purge: writes the event's completion claim, the
-/// per-account done marker, the durable deletion tombstone stamped with the
-/// Redis server time the purge finished, and clears the in-progress lock
-/// this replica holds, all in one script.
+/// per-account done marker, the durable deletion tombstone
+/// (`account_purge:tombstone:{blake3(pubkey)}`, see
+/// [`account_purge_tombstone_key`]) stamped with the Redis server time the
+/// purge finished, and clears the in-progress lock this replica holds, all
+/// in one script.
 ///
 /// The tombstone's completion time is what subsumes later-arriving older
 /// vanish events and what the notify-list replacement guards replayed lists
@@ -1150,7 +1219,7 @@ pub async fn complete_account_purge(
         .key(format!("dedup:{}", event_id.to_hex()))
         .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
         .key(format!("{}{}", ACCOUNT_PURGE_DONE_PREFIX, pubkey.to_hex()))
-        .key(format!("{}{}", ACCOUNT_PURGE_TOMBSTONE_PREFIX, pubkey.to_hex()))
+        .key(account_purge_tombstone_key(pubkey))
         .arg(claim_secs)
         .arg(done_secs)
         .arg(event_id.to_hex())
@@ -1558,7 +1627,7 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 /// they were before.
 ///
 /// The script also consults the account-deletion tombstone
-/// (`account_purge:tombstone:{pubkey}`, written when a vanish purge
+/// (`account_purge:tombstone:{blake3(pubkey)}`, written when a vanish purge
 /// completes; see `complete_account_purge`):
 ///
 /// - A list published at or before the subscriber's purge-completion time is
@@ -1574,12 +1643,16 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 ///   account that re-registers after deleting is restored by its first new
 ///   list, exactly as a fresh account would be.
 /// - A creator named on anyone's list is skipped while a tombstone stands
-///   for it — and removed from the forward set — so no replay can rebuild
-///   `notify_watchers:{deleted-pubkey}`. When a deleted creator returns (its
-///   own new list clears its tombstone), the next list naming it re-adds it
-///   as an ordinary addition. This costs one `EXISTS` per creator per apply
-///   inside the script, the same order the unconditional re-assertion
-///   already costs.
+///   for it, and any reverse-index membership that predates the tombstone is
+///   removed rather than merely left unwritten — a cross-replica purge racing
+///   this apply, or any stale entry, must not leave
+///   `notify_watchers:{deleted-pubkey}` surviving — and the creator is
+///   dropped from the forward set, so a resurrection re-adds it as an
+///   ordinary addition once its tombstone is gone. This costs one `EXISTS`
+///   per creator per apply inside the script, the same order the
+///   unconditional re-assertion already costs; the creator's tombstone key
+///   arrives precomputed from the caller because Lua cannot hash and the
+///   key never carries the raw pubkey.
 ///
 /// The atomicity is load-bearing because production runs more than one replica.
 /// `try_claim_event` only prevents two replicas handling the *same* event; two
@@ -1625,13 +1698,13 @@ pub async fn replace_notify_subscriptions(
     const REPLACE_SCRIPT: &str = r#"
         local incoming_at = tonumber(ARGV[1])
         local incoming_id = ARGV[4]
-        local tombstone_prefix = ARGV[5]
 
         -- The deletion tombstone: the durable record that this signer's
-        -- account was purged. A list published at or before the deletion
-        -- instant must not rebuild what the purge removed, however often the
-        -- relays replay it; a list published after it can only come from the
-        -- signer being alive again, so it applies and the tombstone goes.
+        -- account was purged. A list published at or before the recorded
+        -- completion time must not rebuild what the purge removed, however
+        -- often the relays replay it; a list published after it can only come
+        -- from the signer being alive again, so it applies and the tombstone
+        -- goes.
         local deleted_at = redis.call('GET', KEYS[3])
         if deleted_at then
           deleted_at = tonumber(deleted_at)
@@ -1673,7 +1746,7 @@ pub async fn replace_notify_subscriptions(
         local subscriber = ARGV[3]
 
         local incoming = {}
-        for i = 6, #ARGV do
+        for i = 5, #ARGV, 2 do
           incoming[ARGV[i]] = true
         end
 
@@ -1703,10 +1776,20 @@ pub async fn replace_notify_subscriptions(
         -- would rebuild `notify_watchers:{deleted}` from any replay, so the
         -- creator is kept out of the reverse index and dropped from the
         -- forward set while the tombstone stands; once the creator returns
-        -- the next list naming it re-adds it as an ordinary addition.
-        for i = 6, #ARGV do
+        -- the next list naming it re-adds it as an ordinary addition. The
+        -- reverse entry is removed too, not just left unwritten: a
+        -- membership that predates the tombstone — a cross-replica purge
+        -- racing this apply, or a Redis partial loss — must not survive
+        -- either, or `notify_watchers:{deleted-pubkey}` would persist while
+        -- every replay claims no list can rebuild it.
+        --
+        -- Creators arrive interleaved with the preimage of their own
+        -- tombstone key (`creator`, `blake3(creator)`): Lua cannot hash, and
+        -- the tombstone key never carries the raw pubkey.
+        for i = 5, #ARGV, 2 do
           local creator = ARGV[i]
-          if redis.call('EXISTS', tombstone_prefix .. creator) == 1 then
+          if redis.call('EXISTS', ARGV[i+1]) == 1 then
+            redis.call('SREM', prefix .. creator, subscriber)
             redis.call('SREM', KEYS[1], creator)
           else
             redis.call('SADD', KEYS[1], creator)
@@ -1736,18 +1819,13 @@ pub async fn replace_notify_subscriptions(
     invocation
         .key(build_notify_subs_key(subscriber))
         .key(build_notify_subs_ts_key(subscriber))
-        .key(format!(
-            "{}{}",
-            ACCOUNT_PURGE_TOMBSTONE_PREFIX,
-            subscriber.to_hex()
-        ))
+        .key(account_purge_tombstone_key(subscriber))
         .arg(created_at)
         .arg(NOTIFY_WATCHERS_PREFIX)
         .arg(subscriber.to_hex())
-        .arg(event_id.to_hex())
-        .arg(ACCOUNT_PURGE_TOMBSTONE_PREFIX);
+        .arg(event_id.to_hex());
     for creator in creators {
-        invocation.arg(creator.to_hex());
+        invocation.arg(creator.to_hex()).arg(account_purge_tombstone_key(creator));
     }
 
     let applied: i64 = invocation
@@ -1772,6 +1850,11 @@ pub async fn replace_notify_subscriptions(
 /// deleted as well: the account will never publish again, so no new-post
 /// delivery reads that set, while the members are other accounts' bell
 /// choices rather than this account's data.
+///
+/// New-post rate markers are swept by pattern afterwards: the script can
+/// only name creators still on the forward set, and a marker left from a
+/// creator the subscriber unbelled before the purge would otherwise ride out
+/// its own TTL as one more per-pubkey key the purge missed.
 ///
 /// The read and the removal are one Lua script: a kind-30000 replacement
 /// landing between a plain `SMEMBERS` and a pipeline could add creators
@@ -1816,8 +1899,30 @@ pub async fn remove_notify_subscriptions(
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
+    drop(conn);
 
-    Ok(removed.max(0) as u64)
+    // Strays from creators unbelled before the purge, on top of the
+    // in-script removals above.
+    let stray_rate_markers = scan_keys_matching(
+        pool,
+        &format!("notify_rate:{}:*", subscriber.to_hex()),
+    )
+    .await?;
+    let mut swept = 0u64;
+    if !stray_rate_markers.is_empty() {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let deleted: i64 = redis::cmd("DEL")
+            .arg(stray_rate_markers)
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        swept = deleted.max(0) as u64;
+    }
+
+    Ok((removed.max(0) as u64) + swept)
 }
 
 /// Read every subscriber watching `creator` in one `SMEMBERS`.

@@ -35,6 +35,16 @@ const NOTIFY_LIST_SUBSCRIPTION_ID: &str = "divine-notify-lists";
 /// Successful event IDs remain claimed for seven days in the runtime config,
 /// so this one-hour overlap recovers gaps without redelivering pushes.
 const LIVE_EVENT_LOOKBACK: Duration = Duration::from_secs(60 * 60);
+/// How often the live loop re-fetches the account-deletion window while the
+/// relay connection stays healthy.
+///
+/// A rate-denied vanish is deliberately left unclaimed so a retry is cheap,
+/// and the startup and reconnect refetches only cover a restarting or
+/// flapping connection: a stable one would otherwise leave the deletion
+/// waiting until the fetch window itself has passed. The refetch is the same
+/// bounded fetch as [`NostrListener::fetch_account_deletions`] — one filter
+/// over the `account_deletion_window_days` window.
+const ACCOUNT_DELETION_REFETCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Give a relay time to clear a rate-limit window before replaying an hour of
 /// traffic. An immediate retry is likely to receive the same rejection.
 const RATE_LIMIT_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
@@ -325,7 +335,9 @@ impl NostrListener {
     /// live-subscription recovery (see [`SubscriptionRecovery`]), because a
     /// vanish published while the subscription was down — during a relay
     /// outage longer than [`LIVE_EVENT_LOOKBACK`] — would otherwise never be
-    /// seen at all.
+    /// seen at all, and on the live loop's [`ACCOUNT_DELETION_REFETCH_INTERVAL`]
+    /// timer, so a rate-denied vanish — left unclaimed by the gate — cannot
+    /// outwait the window on an otherwise healthy connection.
     ///
     /// At startup this runs *after* the notify-list replay, so the purge lands
     /// after any bell state the replay rebuilds; see
@@ -690,6 +702,10 @@ async fn run_live_loop(
     let mut closed_recovery: Option<ClosedRecovery> = None;
     let mut closed_recovery_attempts = VecDeque::new();
     let mut silence_deadline = Instant::now() + silence_timeout;
+    // A stable connection is the case the reconnect refetch does not cover:
+    // the deadline keeps a rate-denied vanish — left unclaimed by design —
+    // from waiting out the fetch window.
+    let mut vanish_refetch_deadline = Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
 
     loop {
         tokio::select! {
@@ -719,6 +735,19 @@ async fn run_live_loop(
                     .await?;
                 recovery_attempted = true;
                 silence_deadline = Instant::now() + silence_timeout;
+                vanish_refetch_deadline = Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
+            }
+
+            _ = tokio::time::sleep_until(vanish_refetch_deadline) => {
+                // While the connection is healthy this is the only replay a
+                // rate-denied or mid-flight-missed vanish ever gets; the
+                // refetch is the same bounded fetch over the
+                // account-deletion window as startup and recovery use.
+                info!("Re-fetching the account-deletion window on the hourly timer");
+                recovery
+                    .refetch_account_deletions(&event_tx, &token)
+                    .await?;
+                vanish_refetch_deadline = Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
             }
 
             res = notifications.recv() => {
@@ -834,6 +863,8 @@ async fn run_live_loop(
                                             flow_resumed: false,
                                         });
                                         silence_deadline = Instant::now() + silence_timeout;
+                                        vanish_refetch_deadline =
+                                            Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
                                         continue;
                                     }
                                 }

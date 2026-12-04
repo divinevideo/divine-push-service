@@ -320,7 +320,10 @@ the same way), the Live Activity tombstones (replay protection, expiring with
 the activity's window), the activity-token bindings of activities that ended
 before the purge (the purge cannot name them, and deleting a binding at end
 time would free a still-secret token for another signer; they expire with the
-activity's window), and orphaned per-device metadata entries that name the
+activity's window), the deletion record itself — hashed, timestamp-only, never
+expiring, because relay history replays forever and a bounded record would let
+a replay rebuild the deleted account's subscriptions after expiry — and
+orphaned per-device metadata entries that name the
 account but hold no set membership — every writer keeps the membership and the
 metadata together atomically, so a purge cannot create one, and they cannot
 route a push.
@@ -338,7 +341,10 @@ route a push.
   the purge is idempotent, so an outage is the only way a deletion can be
   permanently missed. The same window SHOULD be fetched again when the relay
   subscription recovers, so a vanish published during a relay outage longer
-  than the live lookback is still honored.
+  than the live lookback is still honored, and it SHOULD be re-fetched
+  periodically while the subscription is healthy, so a vanish deferred by a
+  rate limit (or missed while the connection was quiet) cannot outwait the
+  fetch window.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
   that did not complete, while a completed purge stays suppressed — including
@@ -348,12 +354,23 @@ route a push.
   happened and is claimed and skipped, so a stale event fetched after a
   re-registration cannot purge the re-registered data. Only a genuinely newer
   vanish — a real second deletion — purges again.
+- The tombstone MUST also gate the account's other write paths — device token
+  registrations, preference updates, Live Activity registrations — or the
+  deletion is undone by history from the other side: a registration or
+  preference event *published before the deletion but processed after the
+  purge* would otherwise recreate the account's token or preference state,
+  and the completed vanish's claim suppresses the only purge replay. A write
+  published at or before the recorded completion time is pre-deletion state
+  arriving late and MUST be dropped; a write published after it can only be
+  signed by a live signer, so it applies, retires the tombstone, and restores
+  the account.
 - The tombstone is also what keeps the deletion from being undone by replay:
   notify lists are re-derived from relay history on every startup and
   refetched live on reconnects, so the notify-list apply MUST refuse a list
   published at or before the subscriber's purge-completion time and MUST NOT
-  re-add a deleted account to any subscriber index, or the replay simply
-  rebuilds what the purge removed. A list published after the completion time
+  keep a deleted account in any subscriber index — stale memberships that
+  predate the tombstone included — or the replay simply rebuilds what the
+  purge removed. A list published after the completion time
   can only be signed by a live signer: it applies and retires the tombstone,
   restoring a same-key account that re-registered after deleting. Where a
   service replays notify lists from history at startup, that replay SHOULD

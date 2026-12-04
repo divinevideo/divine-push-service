@@ -775,14 +775,60 @@ static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
 /// owner's pubkey and expires at its activity's horizon, a few hours after
 /// the vanished account's last post at most.
 ///
-/// The walk is bounded by the per-owner cap, and a Live Activity registration
-/// that a relay replays *after* the purge can still create fresh state for
-/// the signer; like every other replay residual it lives no longer than the
-/// activity's own window.
+/// The walk is bounded by the per-owner cap, and it re-scans the owner set
+/// once before deleting it, because the registration path is not atomic with
+/// the purge: the account-write gate drops any registration published before
+/// the completed purge — delayed deliveries and relay replays included — but
+/// one landing *while* the purge runs passes that gate, and deleting the
+/// owner set with such an id unprocessed would orphan its hash, its stored
+/// FCM token, and its job entry. A registration that survives all of that
+/// still lives no longer than its activity's own window.
 ///
 /// Returns how many activities the owner set named plus the token bindings
 /// and owner keys removed.
 pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
+    // Finish every activity in `ids`: read each binding key before finishing
+    // (the tombstone drops `activity_token`, and the key cannot be derived
+    // from the id), finish the activities, then delete the bindings — the
+    // first owner of a token holds it, so the guard keeps a foreign binding
+    // intact.
+    async fn finish_batch(pool: &RedisPool, ids: &[String], owner: &str) -> Result<u64> {
+        let mut binding_keys = Vec::with_capacity(ids.len());
+        {
+            let mut conn = conn(pool).await?;
+            for id in ids {
+                let token: Option<String> = redis::cmd("HGET")
+                    .arg(format!("{ACTIVITY_PREFIX}{id}"))
+                    .arg("activity_token")
+                    .query_async(&mut *conn)
+                    .await
+                    .map_err(ServiceError::Redis)?;
+                if let Some(token) = token {
+                    binding_keys.push(format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token)));
+                }
+            }
+        }
+
+        for id in ids {
+            finish(pool, id).await?;
+        }
+
+        let mut removed = ids.len() as u64;
+        if !binding_keys.is_empty() {
+            let mut conn = conn(pool).await?;
+            for key in &binding_keys {
+                let deleted: i64 = DELETE_BINDING_IF_OWNER
+                    .key(key)
+                    .arg(owner)
+                    .invoke_async(&mut *conn)
+                    .await
+                    .map_err(ServiceError::Redis)?;
+                removed += deleted.max(0) as u64;
+            }
+        }
+        Ok(removed)
+    }
+
     let ids: Vec<String> = {
         let mut conn = conn(pool).await?;
         redis::cmd("SMEMBERS")
@@ -791,41 +837,29 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
             .await
             .map_err(ServiceError::Redis)?
     };
+    let mut removed = finish_batch(pool, &ids, owner).await?;
 
-    // Read each binding key before finishing: the tombstone drops
-    // `activity_token`, and the key cannot be derived from the id.
-    let mut binding_keys = Vec::with_capacity(ids.len());
-    {
+    // Bounded re-scan. An upsert racing the purge can add an id after the
+    // first read, and deleting the owner set below would orphan that card's
+    // hash, its stored FCM token, and its job entry — with no set membership
+    // left for a retry purge to find. The account-write gate drops the
+    // account's registrations once the purge has completed, so the exposure
+    // is the purge's own duration; one more pass closes it for anything
+    // that arrived before this second read.
+    let late_ids: Vec<String> = {
         let mut conn = conn(pool).await?;
-        for id in &ids {
-            let token: Option<String> = redis::cmd("HGET")
-                .arg(format!("{ACTIVITY_PREFIX}{id}"))
-                .arg("activity_token")
-                .query_async(&mut *conn)
-                .await
-                .map_err(ServiceError::Redis)?;
-            if let Some(token) = token {
-                binding_keys.push(format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token)));
-            }
-        }
+        redis::cmd("SMEMBERS")
+            .arg(format!("{OWNER_PREFIX}{owner}"))
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?
+    };
+    if !late_ids.is_empty() {
+        removed += finish_batch(pool, &late_ids, owner).await?;
     }
 
-    for id in &ids {
-        finish(pool, id).await?;
-    }
-
-    let mut removed = ids.len() as u64;
     {
         let mut conn = conn(pool).await?;
-        for key in &binding_keys {
-            let deleted: i64 = DELETE_BINDING_IF_OWNER
-                .key(key)
-                .arg(owner)
-                .invoke_async(&mut *conn)
-                .await
-                .map_err(ServiceError::Redis)?;
-            removed += deleted.max(0) as u64;
-        }
         let owner_removed: i64 = redis::cmd("DEL")
             .arg(format!("{OWNER_PREFIX}{owner}"))
             .query_async(&mut *conn)

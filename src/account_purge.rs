@@ -45,6 +45,15 @@
 //!   `windowEndsAt` + 30 minutes, so a replayed `active` registration cannot
 //!   restart a card for the deleted account; everything token-bearing in
 //!   that module is removed at once.
+//! - The account-deletion tombstone itself:
+//!   `account_purge:tombstone:{blake3(pubkey)}`. Relay history replays
+//!   forever, so the record that keeps replays from rebuilding the account's
+//!   state — and late pre-deletion writes from recreating it — can never
+//!   expire. It is keyed on a preimage-resistant hash and holds only a
+//!   completion timestamp, so the one record the account asked to have
+//!   forgotten retains no identifier anyone without the pubkey can use; its
+//!   indefinite retention is a deliberate design point for the owner to
+//!   sign off on.
 //! - The `live_activity_token_owner` bindings of activities that ended before
 //!   the purge. Ending erases the id from the owner set and the token from
 //!   the hash, so the purge's walk over the account's records cannot name
@@ -66,19 +75,34 @@
 //! The purge is a sequence of idempotent deletions, not one transaction. It
 //! removes the account's tokens first so no delivery path can route to the
 //! account while the rest of the purge runs, and the keyspace walks it uses
-//! can miss a key created mid-walk — with tokens gone, nothing can create one
-//! for this account except a replay that would have expired anyway. The
-//! handler runs it under the per-account in-progress lock of
+//! can miss a key created mid-walk. The tombstone the completion records
+//! closes the *late* arrivals, which is the replay class the walks cannot:
+//! `redis_store::gate_account_write` drops every registration, preference
+//! update, and Live Activity write published at or before the recorded
+//! completion time — a delayed delivery or relay replay would otherwise
+//! rebuild the token, preference, or card state the purge removed, and the
+//! completed vanish's claim suppresses the only purge replay. What remains
+//! is the purge's own duration: a write landing *mid-purge* passes the
+//! gate (the tombstone does not exist yet) and may survive its walk, so it
+//! lives no longer than the write's own expiry — and for Live Activities
+//! the bounded re-scan in `live_activity::store::purge_owner` closes the
+//! window before the owner set is deleted.
+//!
+//! The handler runs the purge under the per-account in-progress lock of
 //! `redis_store::gate_account_purge`, which bounds how often one signer can
 //! force the keyspace walks, rejects vanish events older than the recorded
 //! deletion, and enforces a global hourly budget against a flood of fresh
-//! keys; it releases itself if a replica dies mid-purge. Completing the purge
-//! also records a durable tombstone (`account_purge:tombstone:{pubkey}`)
-//! stamped with the purge's completion time: the notify-list replacement
-//! consults it so relay replays cannot rebuild the deleted account's bells,
-//! the gate consults it so a stale distinct vanish cannot purge a
-//! re-registered account, and a same-key account that re-registers is
-//! restored by its first post-deletion list. See `gate_account_purge` and
+//! keys; it releases itself if a replica dies mid-purge. Completing the
+//! purge also records a durable tombstone
+//! (`account_purge:tombstone:{blake3(pubkey)}`, keyed on a
+//! preimage-resistant hash because it never expires and must not retain the
+//! raw pubkey the account asked to forget) stamped with the purge's
+//! completion time: the notify-list replacement consults it so relay
+//! replays cannot rebuild the deleted account's bells, the vanish gate
+//! consults it so a stale distinct vanish cannot purge a re-registered
+//! account, the write gate consults it to drop late pre-deletion writes,
+//! and a same-key account that re-registers is restored by any write
+//! published after the completion time. See `gate_account_purge` and
 //! `handle_account_deletion` for the full claim lifecycle.
 
 use crate::activity;

@@ -165,6 +165,28 @@ pub(crate) async fn apply_preference_event(
     prefs: &UserPreferences,
     campaigns_enabled: bool,
 ) -> Result<bool> {
+    // A completed deletion outranks a preference snapshot published before
+    // it: a delayed delivery or relay replay landing after the purge would
+    // otherwise rebuild the preference state the purge removed, and the
+    // completed vanish's claim suppresses the only purge replay. A snapshot
+    // published *after* the recorded completion can only come from the
+    // signer being alive again — it applies and retires the tombstone,
+    // restoring the account for every other path.
+    if crate::redis_store::gate_account_write(
+        pool,
+        &event.pubkey,
+        event.created_at.as_secs(),
+    )
+    .await?
+        == crate::redis_store::AccountWriteGate::DeletedAccount
+    {
+        tracing::debug!(
+            event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+            "Dropping preference update published before the account's recorded deletion"
+        );
+        return Ok(false);
+    }
+
     // The first 20 characters sort as an unsigned timestamp without Lua's
     // f64 rounding. Among events at the same second the lower event id wins.
     static REPLACE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {

@@ -779,11 +779,11 @@ async fn test_watcher_pages_walk_to_full_coverage() {
 }
 
 /// Seed the durable account-deletion tombstone the purge leaves behind,
-/// carrying the purge-completion time it stamps.
+/// stamped with the purge-completion time.
 async fn seed_tombstone(pool: &redis_store::RedisPool, pubkey: &PublicKey, deleted_at: u64) {
     let mut conn = pool.get().await.expect("redis connection");
     let _: String = redis::cmd("SET")
-        .arg(format!("account_purge:tombstone:{}", pubkey.to_hex()))
+        .arg(redis_store::account_purge_tombstone_key(pubkey))
         .arg(deleted_at)
         .query_async(&mut *conn)
         .await
@@ -791,13 +791,7 @@ async fn seed_tombstone(pool: &redis_store::RedisPool, pubkey: &PublicKey, delet
 }
 
 async fn tombstone_exists(pool: &redis_store::RedisPool, pubkey: &PublicKey) -> bool {
-    let mut conn = pool.get().await.expect("redis connection");
-    let exists: i64 = redis::cmd("EXISTS")
-        .arg(format!("account_purge:tombstone:{}", pubkey.to_hex()))
-        .query_async(&mut *conn)
-        .await
-        .expect("tombstone existence");
-    exists == 1
+    key_exists(pool, &redis_store::account_purge_tombstone_key(pubkey)).await
 }
 
 async fn key_exists(pool: &redis_store::RedisPool, key: &str) -> bool {
@@ -864,7 +858,7 @@ async fn a_replayed_pre_deletion_list_cannot_rebuild_a_deleted_accounts_bells() 
     cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(format!("account_purge:tombstone:{}", subscriber.to_hex()))
+        .arg(redis_store::account_purge_tombstone_key(&subscriber))
         .query_async(&mut *conn)
         .await;
 }
@@ -927,6 +921,18 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
 
     seed_tombstone(&pool, &deleted_creator, 1000).await;
 
+    // A stale reverse-index membership that predates the tombstone — the
+    // cross-replica purge/apply race, or a Redis partial loss. The apply must
+    // clear it, not merely decline to re-add it.
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: () = redis::cmd("SADD")
+        .arg(format!("notify_watchers:{}", deleted_creator.to_hex()))
+        .arg(subscriber.to_hex())
+        .query_async(&mut *conn)
+        .await
+        .expect("seed stale reverse membership");
+    drop(conn);
+
     let applied = redis_store::replace_notify_subscriptions(
         &pool,
         &subscriber,
@@ -944,7 +950,7 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
             &format!("notify_watchers:{}", deleted_creator.to_hex())
         )
         .await,
-        "no replay may recreate a deleted account's own watcher set"
+        "no replay may keep a deleted account's watcher set, stale membership included"
     );
     assert_eq!(
         redis_store::get_notify_watchers(&pool, &live_creator)
@@ -969,10 +975,7 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
     cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(format!(
-            "account_purge:tombstone:{}",
-            deleted_creator.to_hex()
-        ))
+        .arg(redis_store::account_purge_tombstone_key(&deleted_creator))
         .query_async(&mut *conn)
         .await;
 }

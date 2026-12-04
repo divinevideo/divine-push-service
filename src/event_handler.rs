@@ -335,6 +335,31 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
         }
     };
 
+    // A completed deletion outranks anything the account published before it:
+    // a delayed delivery or relay replay of a pre-deletion registration would
+    // otherwise rebuild the token state the purge removed, and the completed
+    // vanish's claim suppresses the only purge replay, so the recreation
+    // would survive. A registration published *after* the recorded completion
+    // can only come from the signer being alive again — it applies and
+    // retires the tombstone, restoring the account for every other path.
+    // The Live Activity route is gated here too: its card writes carry the
+    // device's FCM token independent of `user_tokens`, so the purge has to
+    // fence them as well.
+    if redis_store::gate_account_write(
+        &state.redis_pool,
+        &event.pubkey,
+        event.created_at.as_secs(),
+    )
+    .await?
+        == redis_store::AccountWriteGate::DeletedAccount
+    {
+        debug!(
+            event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+            "Dropping registration published before the account's recorded deletion"
+        );
+        return Ok(());
+    }
+
     // Decrypt the NIP-44 content
     let (token_payload, route) =
         match crypto_service.decrypt_registration_payload(&event.content, &event.pubkey) {
@@ -601,9 +626,10 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
             return Ok(());
         }
         redis_store::AccountPurgeGate::RateLimited => {
-            // Deliberately unclaimed: the hourly reconnect fetch and every
-            // restart refetch the same thirty-day vanish window, so a
-            // denied event retries as soon as budget frees up.
+            // Deliberately unclaimed: the listener's hourly vanish refetch,
+            // every relay reconnect, and every restart all re-fetch the same
+            // thirty-day vanish window, so a denied event retries as soon as
+            // budget frees up.
             debug!(
                 event_id = %event.id, pubkey = %event.pubkey,
                 "Deferring vanish request; the hourly purge budget is exhausted"
@@ -3666,7 +3692,7 @@ mod tests {
         // The durable deletion record a completed purge leaves behind.
         let mut conn = pool.get().await.unwrap();
         let _: String = redis::cmd("SET")
-            .arg(format!("account_purge:tombstone:{user_hex}"))
+            .arg(redis_store::account_purge_tombstone_key(&user.public_key()))
             .arg(now)
             .query_async(&mut *conn)
             .await
@@ -3737,7 +3763,8 @@ mod tests {
             "a post-deletion list restores the account's bells"
         );
         assert!(
-            !key_exists(&pool, &format!("account_purge:tombstone:{user_hex}")).await,
+            !key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
+                .await,
             "restoring the account clears the deletion record"
         );
 
@@ -3747,6 +3774,181 @@ mod tests {
         redis_store::remove_notify_subscriptions(&pool, &other.public_key())
             .await
             .unwrap();
+    }
+
+    /// A delayed or replayed control event published *before* the deletion but
+    /// processed *after* the purge must not rebuild the account: the purge
+    /// removed the state, and the completed vanish's claim suppresses the
+    /// only purge replay, so an ungated write would survive. The write gate
+    /// drops everything published at or before the recorded completion time;
+    /// a write published after it is a live signer's and restores.
+    #[tokio::test]
+    async fn delayed_control_events_cannot_rebuild_a_purged_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("delayed-control-{}", user_hex);
+        let now = Timestamp::now().as_secs();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+
+        // The account registers a device, then deletes the account.
+        let registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 400),
+        );
+        route_event(&state, &registration, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()]
+        );
+
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now - 300));
+        route_event(&state, &vanish, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the vanish purges the account"
+        );
+
+        // A registration published before the deletion, delivered late.
+        let delayed_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 200),
+        );
+        route_event(&state, &delayed_registration, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a registration published before the deletion must not recreate the token"
+        );
+
+        // A preference snapshot published before the deletion, delivered
+        // late.
+        let delayed_preferences = preference_event_at(
+            &user,
+            &service,
+            vec![7, 16],
+            Timestamp::from(now - 200),
+        );
+        route_event(&state, &delayed_preferences, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "a preference update published before the deletion must not recreate preferences"
+        );
+        assert!(
+            !key_exists(&pool, &format!("campaign_consent:{user_hex}")).await,
+            "a delayed preference update must not recreate campaign consent"
+        );
+
+        // A registration published after the deletion can only be signed by
+        // a live signer: it applies, restores the account, and retires the
+        // tombstone.
+        let re_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now + 50),
+        );
+        route_event(&state, &re_registration, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a registration published after the deletion restores the account"
+        );
+        assert!(
+            !key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
+                .await,
+            "restoring the account retires the deletion record"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+    }
+
+    /// The Live Activity route of the same gate: a pre-deletion card
+    /// registration delivered after the purge must not start a new card,
+    /// because the card carries the device's FCM token independently of
+    /// `user_tokens`.
+    #[tokio::test]
+    async fn a_pre_deletion_live_activity_registration_cannot_rebuild_a_purged_card() {
+        let f = LaFixture::new(true).await;
+        let now = Timestamp::now().as_secs();
+        let first_card = random_hex64();
+        let second_card = random_hex64();
+
+        let register = f.la_event(&first_card, "active", now - 400);
+        handle_registration(&f.state, &register).await.unwrap();
+        assert_eq!(
+            f.activity(&first_card).await.get("state").map(String::as_str),
+            Some("active"),
+            "the pre-deletion registration starts the card"
+        );
+
+        let vanish = vanish_event_created_at(&f.user, true, Timestamp::from(now - 300));
+        route_event(&f.state, &vanish, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        // A different post coordinate, so the per-card tombstone cannot be
+        // the guard here; only the write gate fences it.
+        let delayed = f.la_event(&second_card, "active", now - 200);
+        handle_registration(&f.state, &delayed).await.unwrap();
+        assert!(
+            f.activity(&second_card).await.is_empty(),
+            "a card registration published before the deletion must not start a new card"
+        );
+
+        // The same registration published after the deletion restores the
+        // signer's ability to use Live Activities.
+        let re_registration = f.la_event(&second_card, "active", now + 50);
+        handle_registration(&f.state, &re_registration).await.unwrap();
+        assert_eq!(
+            f.activity(&second_card).await.get("state").map(String::as_str),
+            Some("active"),
+            "a card registration published after the deletion applies"
+        );
+        f.assert_device_not_registered().await;
     }
 
     #[tokio::test]
@@ -3790,51 +3992,26 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn release_event_claim_removes_only_the_coarse_claim_value() {
-        let Some(pool) = test_redis_pool().await else {
-            return;
-        };
-        let event_id = unique_event_id("vanish-release-claim");
-
-        assert!(
-            redis_store::try_claim_event(&pool, &event_id, 60).await.unwrap(),
-            "the claim should be free"
-        );
-        redis_store::release_event_claim(&pool, &event_id).await.unwrap();
-        assert!(
-            !key_exists(&pool, &format!("dedup:{}", event_id.to_hex())).await,
-            "releasing a failed purge's claim lets a replay retry it"
-        );
-
-        // Only the coarse claim value is released; anything else on that key
-        // stays.
-        let mut conn = pool.get().await.unwrap();
-        let _: () = redis::cmd("SET")
-            .arg(format!("dedup:{}", event_id.to_hex()))
-            .arg("owned-elsewhere")
-            .query_async(&mut *conn)
-            .await
-            .unwrap();
-        drop(conn);
-        redis_store::release_event_claim(&pool, &event_id).await.unwrap();
-        assert!(
-            key_exists(&pool, &format!("dedup:{}", event_id.to_hex())).await,
-            "a claim with foreign contents is not released"
-        );
-        let mut conn = pool.get().await.unwrap();
-        let _: () = redis::cmd("DEL")
-            .arg(format!("dedup:{}", event_id.to_hex()))
-            .query_async(&mut *conn)
-            .await
-            .unwrap();
-        drop(conn);
-    }
-
     fn encrypted_registration_event(
         user_keys: &Keys,
         service_keys: &Keys,
         payload: serde_json::Value,
+    ) -> Event {
+        encrypted_registration_event_at(
+            user_keys,
+            service_keys,
+            payload,
+            next_device_control_timestamp(),
+        )
+    }
+
+    /// A registration event with an explicit `created_at`, for tests that
+    /// need a write published before or after a given instant.
+    fn encrypted_registration_event_at(
+        user_keys: &Keys,
+        service_keys: &Keys,
+        payload: serde_json::Value,
+        created_at: Timestamp,
     ) -> Event {
         let payload = payload.to_string();
         let encrypted = nostr_sdk::nips::nip44::encrypt(
@@ -3846,10 +4023,34 @@ mod tests {
         .expect("test token should encrypt");
 
         EventBuilder::new(Kind::from(KIND_REGISTRATION), encrypted)
-            .custom_created_at(next_device_control_timestamp())
+            .custom_created_at(created_at)
             .tag(Tag::public_key(service_keys.public_key()))
             .sign_with_keys(user_keys)
             .expect("test registration should sign")
+    }
+
+    /// A signed, NIP-44-encrypted kind-3083 preference snapshot with an
+    /// explicit `created_at`.
+    fn preference_event_at(
+        user_keys: &Keys,
+        service_keys: &Keys,
+        kinds: Vec<u16>,
+        created_at: Timestamp,
+    ) -> Event {
+        let payload = serde_json::json!({ "kinds": kinds, "campaignsEnabled": false });
+        let ciphertext = nostr_sdk::nips::nip44::encrypt(
+            user_keys.secret_key(),
+            &service_keys.public_key(),
+            payload.to_string(),
+            nostr_sdk::nips::nip44::Version::V2,
+        )
+        .expect("test preferences should encrypt");
+
+        EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), ciphertext)
+            .custom_created_at(created_at)
+            .tag(Tag::public_key(service_keys.public_key()))
+            .sign_with_keys(user_keys)
+            .expect("test preference update should sign")
     }
 
     #[tokio::test]
