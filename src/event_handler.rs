@@ -445,6 +445,14 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
         ) => {
             debug!(event_id = %event.id, "Ignored superseded device registration");
         }
+        // The registration lost the race with a purge: the deletion record
+        // appeared between the handler's early gate and this script.
+        Ok(redis_store::DeviceControlOutcome::DeletedAccount) => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+                "Dropping registration raced by the account's deletion record"
+            );
+        }
         Err(e) => {
             return Err(e);
         }
@@ -521,6 +529,13 @@ async fn handle_deregistration(state: &AppState, event: &Event) -> Result<()> {
         }
         redis_store::DeviceControlOutcome::InvalidTimestamp => {
             warn!(event_id = %event.id, pubkey = %event.pubkey, "Rejected device deregistration outside accepted time window");
+        }
+        // The deletion-record check inside the control script is
+        // register-only — a deregistration removes state and can never
+        // rebuild a deleted account's — so this arm is unreachable for
+        // deregistrations and exists only to satisfy the match.
+        redis_store::DeviceControlOutcome::DeletedAccount => {
+            debug!(event_id = %event.id, "Ignored deregistration against a deleted account");
         }
     }
 
@@ -657,7 +672,6 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
                 &state.redis_pool,
                 &event.id,
                 &event.pubkey,
-                claim_ttl,
                 claim_ttl,
             )
             .await
@@ -3941,8 +3955,8 @@ mod tests {
     /// A re-registration that carries no device token — a preference update,
     /// a Live Activity card, a bell list — still leaves the account with
     /// state worth purging, so a genuinely newer vanish must not be skipped
-    /// as an empty repeat: the done marker may only short-circuit an account
-    /// whose probed families are all empty.
+    /// as an empty repeat: the pre-admission probe may only short-circuit an
+    /// account whose probed families are all empty.
     #[tokio::test]
     async fn a_second_deletion_after_a_non_token_restore_still_purges() {
         let Some(pool) = test_redis_pool().await else {
@@ -3983,8 +3997,8 @@ mod tests {
             "the restored account holds no device tokens"
         );
 
-        // A genuinely newer vanish must purge the restored state; the done
-        // marker alone may not treat the account as empty.
+        // A genuinely newer vanish must purge the restored state; the
+        // empty-account probe alone may not treat the account as empty.
         let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
         route_event(&state, &second, EventContext::Live, CancellationToken::new())
             .await
@@ -3997,6 +4011,110 @@ mod tests {
             !key_exists(&pool, &format!("campaign_consent:{user_hex}")).await,
             "the second purge removes the restored consent state"
         );
+    }
+
+    /// A kind-62 dated into the allowed future skew must not leave the
+    /// deletion record in the future: post-deletion writes published *now*
+    /// are a live signer's restores and must apply, and a genuinely newer
+    /// vanish published inside that window must not be subsumed. The record
+    /// clamps the vanish's instant to the current Redis time.
+    #[tokio::test]
+    async fn a_future_dated_vanish_cannot_leave_the_deletion_record_in_the_future() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let token = format!("future-dated-{}", user.public_key().to_hex());
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let service = Keys::generate();
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // The vanish is dated two hundred seconds into the future — inside
+        // the five-minute skew the handler allows. Taking the gate clamps
+        // the record to the current Redis time instead of trusting the
+        // stamp.
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now + 200));
+        route_event(&state, &vanish, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the future-dated vanish purges"
+        );
+
+        let record_key = redis_store::account_purge_tombstone_key(&user.public_key());
+        let mut conn = pool.get().await.expect("redis connection");
+        let recorded: Option<u64> = redis::cmd("GET")
+            .arg(&record_key)
+            .query_async(&mut *conn)
+            .await
+            .expect("read the deletion record");
+        drop(conn);
+        let recorded = recorded.expect("the purge recorded the deletion");
+        assert!(
+            recorded <= now + 5,
+            "the record must be clamped near the real time, not the vanish's future stamp: {recorded}"
+        );
+
+        // A live signer's restore published now postdates the clamped record
+        // and must apply; an unclamped record would drop it until the clock
+        // caught up with the vanished event's stamp.
+        let re_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now + 10),
+        );
+        route_event(&state, &re_registration, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a post-deletion registration published inside the vanished event's future window must apply"
+        );
+
+        // A genuinely newer vanish in that window — published after the
+        // vanished event's real instant but before its future stamp — must
+        // not be subsumed by the record.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 50));
+        route_event(&state, &second, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a newer vanish inside the first event's future window must still purge"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(record_key)
+            .query_async(&mut *conn)
+            .await;
     }
 
     /// The Live Activity route of the same gate: a pre-deletion card
@@ -4042,6 +4160,213 @@ mod tests {
             "a card registration published after the deletion applies"
         );
         f.assert_device_not_registered().await;
+    }
+
+    /// The write scripts carry the deletion-record check themselves: a write
+    /// whose early gate passed before the purge started — the cross-replica
+    /// race the reviewer's window describes — must still be dropped inside
+    /// the same atomic script that would apply it, or it would land between
+    /// the purge's walk and its completion and survive with no TTL. The
+    /// store entry points are called directly, exactly as the handler calls
+    /// them, with the record seeded to simulate the purge starting mid-write.
+    #[tokio::test]
+    async fn the_device_script_drops_a_registration_that_raced_the_purge() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("raced-{user_hex}");
+        let now = Timestamp::now().as_secs();
+
+        // The deletion record appears between the handler's early gate and
+        // the write script: only the script's own check remains.
+        let record_key = redis_store::account_purge_tombstone_key(&user.public_key());
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(&record_key)
+            .arg(now)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let raced = EventBuilder::new(Kind::from(3079), "raced")
+            .custom_created_at(Timestamp::from(now - 30))
+            .sign_with_keys(&user)
+            .unwrap();
+        let payload = crate::crypto::TokenPayload {
+            timezone: None,
+            token: token.clone(),
+            direct_message_routing: None,
+            timezone_offset_minutes: Some(0),
+            campaign_target_types: None,
+            platform: None,
+            install_channel: None,
+            app_version: None,
+        };
+        let outcome = redis_store::apply_device_registration(&pool, &raced, &payload, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, redis_store::DeviceControlOutcome::DeletedAccount),
+            "the registration script must refuse a write its early gate missed"
+        );
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the raced registration must leave no device state"
+        );
+
+        // The same signer publishing after the recorded instant is alive
+        // again: the script applies it — the restore path.
+        let restored = EventBuilder::new(Kind::from(3079), "restored")
+            .custom_created_at(Timestamp::from(now + 50))
+            .sign_with_keys(&user)
+            .unwrap();
+        let outcome = redis_store::apply_device_registration(&pool, &restored, &payload, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, redis_store::DeviceControlOutcome::Applied { .. }),
+            "a registration published after the record applies"
+        );
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "the post-record registration restores the device"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(record_key)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// The preference replacement script carries the same check: a snapshot
+    /// that raced the purge is dropped atomically with the write that would
+    /// apply it, while a post-record snapshot restores the account.
+    #[tokio::test]
+    async fn the_preference_script_drops_a_snapshot_that_raced_the_purge() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let now = Timestamp::now().as_secs();
+
+        let record_key = redis_store::account_purge_tombstone_key(&user.public_key());
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(&record_key)
+            .arg(now)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let raced = EventBuilder::new(Kind::from(3083), "raced")
+            .custom_created_at(Timestamp::from(now - 30))
+            .sign_with_keys(&user)
+            .unwrap();
+        let prefs = crate::preferences::UserPreferences { kinds: vec![7] };
+        assert!(
+            !crate::preferences::apply_preference_event(&pool, &raced, &prefs, false)
+                .await
+                .unwrap(),
+            "the preference script must refuse a write its early gate missed"
+        );
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "the raced snapshot must leave no preference state"
+        );
+
+        let restored = EventBuilder::new(Kind::from(3083), "restored")
+            .custom_created_at(Timestamp::from(now + 50))
+            .sign_with_keys(&user)
+            .unwrap();
+        assert!(
+            crate::preferences::apply_preference_event(&pool, &restored, &prefs, false)
+                .await
+                .unwrap(),
+            "a snapshot published after the record applies"
+        );
+        assert!(
+            key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "the post-record snapshot restores the preference state"
+        );
+
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(format!("user_preferences:{user_hex}"))
+            .del(format!("user_preference_version:{user_hex}"))
+            .del(format!("campaign_consent:{user_hex}"))
+            .del(record_key)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// The Live Activity upsert script carries the same check: a card whose
+    /// early gate passed before the purge started must not start a card
+    /// state the purge already walked past, while a post-record card applies.
+    #[tokio::test]
+    async fn the_live_activity_script_drops_a_card_that_raced_the_purge() {
+        let f = LaFixture::new(true).await;
+        let now = Timestamp::now().as_secs();
+        let card = random_hex64();
+
+        let record_key = redis_store::account_purge_tombstone_key(&f.user.public_key());
+        let mut conn = f.pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(&record_key)
+            .arg(now)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let raced = f.la_event(&card, "active", now - 30);
+        let activity = la_object(&f.owner(), &card, "active", now);
+        crate::live_activity::registration::handle(
+            &f.state,
+            &raced,
+            &f.fcm,
+            Some(&serde_json::to_value(&activity).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            f.activity(&card).await.is_empty(),
+            "a card that raced the purge must not start card state"
+        );
+
+        let restored = f.la_event(&card, "active", now + 50);
+        crate::live_activity::registration::handle(
+            &f.state,
+            &restored,
+            &f.fcm,
+            Some(&serde_json::to_value(&activity).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.activity(&card).await.get("state").map(String::as_str),
+            Some("active"),
+            "a card published after the record applies"
+        );
+        f.assert_device_not_registered().await;
+
+        let mut conn = f.pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(record_key)
+            .query_async(&mut *conn)
+            .await;
     }
 
     #[tokio::test]

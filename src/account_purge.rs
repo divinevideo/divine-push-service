@@ -28,15 +28,25 @@
 //!   and per-event dispositions (`coalesce::purge_recipient_state`)
 //! - per-recipient delivery claims
 //!   (`redis_store::delete_recipient_delivery_claims`)
+//! - delivery claims where the deleted account is the video's *author*
+//!   (`redis_store::delete_author_delivery_claims`): the owner segment names
+//!   the deleted pubkey and the claims can otherwise live for the coordinate's
+//!   one-year TTL
+//! - orphaned per-device state: fields in the shared per-token hashes and
+//!   `stale_tokens` members that name this account with no `user_tokens`
+//!   membership pointing at them — from crashed registrations, a lost set, or
+//!   state predating this purge itself. The walk is over `token_to_pubkey`,
+//!   a field-per-token hash whose fields cannot be named directly
+//!   (`redis_store::remove_orphan_device_state`)
+//! - the mention-parser's cached copy of the account's public profile
+//!   (`delete_profile_cache`)
 //!
 //! Deliberately kept, with the reason:
 //!
 //! - `dedup:{event-id}` processing claims. They are event-scoped replay
 //!   suppression, name no account, and expire within the replay horizon. The
-//!   per-recipient claims with the account as recipient are removed; the ones
-//!   naming a deleted account only as a video's author describe other
-//!   recipients' delivery state and go inert once the relays erase the
-//!   vanished account's events.
+//!   per-recipient claims with the account as recipient are removed, as are
+//!   the author-side coordinate claims; only the bare per-event claims stay.
 //! - `device_registration_order:{token-hash}` fences. They fence delayed or
 //!   replayed device events after the purge and expire within the replay
 //!   horizon.
@@ -62,40 +72,34 @@
 //!   the anti-hijack binding deliberately outlives a tombstone. They hold
 //!   only the owner's pubkey and expire at their activity's horizon, a few
 //!   hours after the vanished account's last post at most.
-//! - Orphaned shared per-device entries: a `token_to_pubkey` field or
-//!   timezone/capability/release metadata naming this account with no
-//!   matching `user_tokens` membership. Every writer keeps the membership
-//!   and the shared fields in one atomic script, so the purge cannot create
-//!   one and neither can a registration racing the purge; finding
-//!   pre-existing ones would mean walking the shared hashes field by field,
-//!   O(total devices) per purge. They cannot route a push — delivery looks
-//!   tokens up through `user_tokens` — and the stale-token sweep still
-//!   removes the fields of any tracked token it reaps.
 //!
 //! The purge is a sequence of idempotent deletions, not one transaction. It
 //! removes the account's tokens first so no delivery path can route to the
 //! account while the rest of the purge runs, and the keyspace walks it uses
 //! can miss a key created mid-walk. The deletion record closes that class
 //! from the moment the purge *starts*: `gate_account_purge` writes it before
-//! the purge runs (stamped with the vanish's publication instant), so
-//! `redis_store::gate_account_write` drops every registration, preference
-//! update, and Live Activity write published at or before the recorded
-//! instant — a delayed delivery or relay replay would otherwise rebuild the
-//! token, preference, or card state the purge removed, and the completed
-//! vanish's claim suppresses the only purge replay. A write that postdates
-//! the record is a live signer's and applies. What remains is a write
-//! landing in the instant between its own gate pass and the record's
-//! arrival, which no earlier than its own expiry survives — and for Live
-//! Activities the atomic finalize loop in
-//! `live_activity::store::purge_owner` keeps such a card's membership from
-//! being deleted out from under it.
+//! the purge runs (stamped with the vanish's publication instant clamped to
+//! the current Redis time), and every registration, preference update, and
+//! Live Activity write consults it inside the same atomic Redis script that
+//! applies the write — the device-control script, the preference
+//! replacement, the Live Activity upsert — so a write published at or
+//! before the recorded instant cannot land between the purge's walk and its
+//! completion and survive with no TTL; a write that postdates the record is
+//! a live signer's and applies. Redis's single-threaded script ordering
+//! closes the remaining window: a write that ran before the record write is
+//! swept by the walk that follows it, and a write that runs after is dropped
+//! by the record it can now see. For Live Activities the atomic finalize
+//! loop in `live_activity::store::purge_owner` additionally keeps a
+//! late-arriving card's membership from being deleted out from under it.
 //!
 //! The handler runs the purge under the per-account in-progress lock of
 //! `redis_store::gate_account_purge`, which bounds how often one signer can
 //! force the keyspace walks, rejects vanish events older than the recorded
-//! deletion, probes the account-scoped families before letting the done
-//! marker skip a fresh vanish, and enforces a global hourly budget —
-//! counting only admitted purges — against a flood of fresh keys; it
+//! deletion, probes the account-scoped families before *every* admission —
+//! so a vanish for an account with nothing in them is claimed and skipped
+//! without ever reaching the keyspace walks, whatever key minted the event
+//! — and enforces a global hourly budget — counting only admitted purges —
+//! against a flood of fresh keys; it
 //! releases itself if a replica dies mid-purge. The durable deletion record
 //! (`account_purge:tombstone:{blake3(pubkey)}`, keyed on a
 //! preimage-resistant hash because it never expires and must not retain the
@@ -103,8 +107,8 @@
 //! and stamped with the purge's completion when it finishes, and it is never
 //! cleared: the notify-list replacement consults it so relay replays cannot
 //! rebuild the deleted account's bells, the vanish gate consults it so a
-//! stale distinct vanish cannot purge a re-registered account, the write gate
-//! consults it to drop late pre-deletion writes, and a same-key account that
+//! stale distinct vanish cannot purge a re-registered account, the write
+//! scripts consult it to drop late pre-deletion writes, and a same-key account that
 //! re-registers works again through any write published after the record —
 //! its replayed pre-deletion history stays dropped. See `gate_account_purge`
 //! and `handle_account_deletion` for the full claim lifecycle.
@@ -138,6 +142,10 @@ pub struct PurgeSummary {
     pub coalescing: u64,
     /// Per-recipient delivery claims deleted.
     pub delivery_claims: u64,
+    /// Delivery claims deleted where the account was the author.
+    pub author_claims: u64,
+    /// Orphaned per-device metadata entries removed.
+    pub orphan_device_state: u64,
     /// Mention-parser profile cache entries deleted.
     pub profile_cache: u64,
 }
@@ -160,6 +168,8 @@ pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<Purge
     let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey).await?;
     let coalescing = coalesce::purge_recipient_state(pool, pubkey).await?;
     let delivery_claims = redis_store::delete_recipient_delivery_claims(pool, pubkey).await?;
+    let author_claims = redis_store::delete_author_delivery_claims(pool, pubkey).await?;
+    let orphan_device_state = redis_store::remove_orphan_device_state(pool, pubkey).await?;
     let profile_cache = delete_profile_cache(pool, pubkey).await?;
 
     Ok(PurgeSummary {
@@ -171,6 +181,8 @@ pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<Purge
         subscriptions,
         coalescing,
         delivery_claims,
+        author_claims,
+        orphan_device_state,
         profile_cache,
     })
 }

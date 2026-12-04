@@ -300,7 +300,9 @@ The event is signed by the account being deleted, so that signature is the only
 authorization a push service needs. On a conforming request the service removes
 every account-scoped record it holds for that pubkey:
 
-- registered device tokens and their per-device metadata;
+- registered device tokens and their per-device metadata, including fields
+  left behind in the shared per-token hashes by crashed registrations or a
+  lost set — anything that names the deleted account as a token's owner;
 - Live Activities: each one is ended, dropping its stored device token, its
   device and owner entries and its activity-token binding, while the
   ended-state tombstone survives briefly so a replayed `active` registration
@@ -311,7 +313,10 @@ every account-scoped record it holds for that pubkey:
   author's subscriber index, plus the subscriber index of the deleted account
   itself;
 - pending like/repost summaries and the per-event delivery claims that name
-  the account as a recipient.
+  the account as a recipient, plus the video-coordinate claims that name it
+  as the author of a video;
+- the service's cached copy of the account's public profile, where the cache
+  is keyed per account and repopulated from relay data.
 
 Kept on purpose: the per-event processing claims (`dedup:<event id>`, which
 name no account and expire within the replay horizon), the per-token ordering
@@ -320,13 +325,12 @@ the same way), the Live Activity tombstones (replay protection, expiring with
 the activity's window), the activity-token bindings of activities that ended
 before the purge (the purge cannot name them, and deleting a binding at end
 time would free a still-secret token for another signer; they expire with the
-activity's window), the deletion record itself — hashed, timestamp-only, never
-expiring, because relay history replays forever and a bounded record would let
-a replay rebuild the deleted account's subscriptions after expiry — and
-orphaned per-device metadata entries that name the
-account but hold no set membership — every writer keeps the membership and the
-metadata together atomically, so a purge cannot create one, and they cannot
-route a push.
+activity's window), and the deletion record itself — hashed, timestamp-only,
+never expiring, because relay history replays forever and a bounded record
+would let a replay rebuild the deleted account's subscriptions after expiry.
+The shared per-token hashes are walked once per purge so that even orphaned
+fields naming the account — state from before the purge existed — are
+removed.
 
 **Rules:**
 
@@ -344,17 +348,28 @@ route a push.
   than the live lookback is still honored, and it SHOULD be re-fetched
   periodically while the subscription is healthy, so a vanish deferred by a
   rate limit (or missed while the connection was quiet) cannot outwait the
-  fetch window. That fetch SHOULD be paged backward through the window with a
-  bounded limit and an `until` cursor: a relay may answer a REQ with only its
-  newest stored events, so one unbounded query can silently omit every older
-  vanish — and a periodic refetch would keep repeating the same newest page
-  forever. The page size also bounds the memory and queue cost of a flood of
-  kind-62 events.
+  fetch window; that periodic refetch SHOULD run off the delivery loop, so a
+  flood of kind-62 events inside it cannot stall live notification delivery.
+  That fetch SHOULD be paged backward through the window with a bounded
+  limit and an `until` cursor: a relay may answer a REQ with only its newest
+  stored events, or with fewer events than the page size while still holding
+  older ones, so one unbounded query can silently omit every older vanish —
+  and a short page is not an exit. Because NIP-01's `until` is inclusive, a
+  page boundary re-offers the previous page's oldest event: a page that
+  yields nothing new SHOULD step the cursor below the boundary second — the
+  one lossy case is a boundary second holding more events than the page
+  size, which only a larger page reaches and SHOULD be warned about — and a
+  cursor that cannot advance at all, a relay answering every query
+  identically, MUST end the walk instead of spinning. The page count SHOULD
+  also be bounded, so a flood of kind-62 events cannot keep one fetch paging
+  and enqueueing indefinitely.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
   that did not complete, while a completed purge stays suppressed. Taking the
   lock SHOULD also record the deletion durably — stamped with the vanish's
-  publication instant — *before* the purge runs, so pre-deletion writes racing
+  publication instant, clamped to the current server time so an event dated
+  into the allowed future skew cannot leave the record in the future —
+  *before* the purge runs, so pre-deletion writes racing
   the purge on another replica are fenced rather than surviving the purge's
   walk; a failed purge must not subsume its own event's retry, so the recorded
   instant must not swallow the event's own `created_at`. The record is never
@@ -368,7 +383,11 @@ route a push.
   the deletion is undone by history from the other side: a registration or
   preference event *published before the deletion but processed after the
   purge* would otherwise recreate the account's token or preference state,
-  and the completed vanish's claim suppresses the only purge replay. A write
+  and the completed vanish's claim suppresses the only purge replay. That
+  check MUST live inside the same atomic operation as the write itself, not
+  only in a separate read performed before it: a write whose early check
+  passed before the purge started would otherwise execute its write after the
+  purge has already walked the state it removes. A write
   published at or before the recorded instant is pre-deletion state arriving
   late and MUST be dropped; a write published after it can only be signed by a
   live signer, so it applies and restores the account's ability to write —
@@ -381,19 +400,27 @@ route a push.
   published at or before the recorded deletion instant and MUST NOT
   keep a deleted account in any subscriber index — stale memberships that
   predate the record included — or the replay simply rebuilds what the
-  purge removed. A list published after the recorded instant
+  purge removed. The creator filter uses the same instant rule: a list
+  published *after* a creator's recorded deletion is a live lister naming a
+  creator it wants bells from, a restored creator included, so it applies, and
+  only lists published before the creator's deletion are filtered — a filter
+  on the record's mere existence would strand a restored creator's bells
+  forever. A list published after the recorded instant
   can only be signed by a live signer: it applies, and a same-key account that
   re-registered after deleting works again through its own new list, without
   its pre-deletion history coming back with it. Where a
   service replays notify lists from history at startup, that replay SHOULD
   run before the vanish fetch.
-- Services SHOULD also bound the purge's cost: throttle repeated vanish
-  requests per account — a throttle based on "the account holds nothing to
-  purge" MUST probe every account-scoped family before skipping, including
-  the ones a partial restore leaves behind (an applied empty bell list
-  writes its ordering stamp even though it names no creators), or a
-  re-registration without a device token leaves state a real second deletion
-  never reaches — and rate-limit purges globally against a flood of vanish
+- Services SHOULD also bound the purge's cost. A purge that walks the keyspace
+  SHOULD probe the account-scoped families before *every* admission: a vanish
+  for an account with nothing in them is claimed and skipped without reaching
+  the scans, whatever key minted the event, so a flood of vanish events from
+  fresh keys costs one O(1) check apiece — and the probe MUST cover every
+  account-scoped family, including the ones a partial restore leaves behind
+  (an applied empty bell list writes its ordering stamp even though it names
+  no creators), or a re-registration without a device token leaves state a
+  real second deletion never reaches. Purges SHOULD also be rate-limited
+  globally against a flood of vanish
   events from unlimited fresh keys, deferring (unclaimed) anything past the
   limit so the next fetch retries it. A global limit SHOULD count only
   admitted purges, so a sustained flood of denials cannot saturate the

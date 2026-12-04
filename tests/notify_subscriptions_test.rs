@@ -942,10 +942,13 @@ async fn a_post_deletion_list_restores_the_account_without_its_history() {
     cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
 }
 
-/// No list — not even another user's — may recreate the watchers set of a
-/// deleted account: the creator filter keeps the deleted pubkey out of the
-/// reverse index and out of the forward list while its tombstone stands, so
-/// a resurrection re-adds it as an ordinary addition later.
+/// No list may recreate the watchers set of a deleted account *by replay*:
+/// while the creator's deletion record predates the list, the creator
+/// filter keeps the deleted pubkey out of the reverse index and out of the
+/// forward set, so a replayed list cannot rebuild what the purge removed.
+/// A list published *after* the creator's recorded deletion can only come
+/// from a live lister, so it applies — a restored creator can be belled by
+/// anyone again, the same way it can restore its own bells.
 #[tokio::test]
 async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
     let Some(pool) = create_test_pool().await else {
@@ -959,7 +962,7 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
 
     seed_tombstone(&pool, &deleted_creator, 1000).await;
 
-    // A stale reverse-index membership that predates the tombstone — the
+    // A stale reverse-index membership that predates the record — the
     // cross-replica purge/apply race, or a Redis partial loss. The apply must
     // clear it, not merely decline to re-add it.
     let mut conn = pool.get().await.expect("redis connection");
@@ -971,11 +974,13 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
         .expect("seed stale reverse membership");
     drop(conn);
 
+    // A list published before the creator's recorded deletion: this is the
+    // replayed history the filter exists for.
     let applied = redis_store::replace_notify_subscriptions(
         &pool,
         &subscriber,
         &[deleted_creator, live_creator],
-        1200,
+        900,
         &test_event_id(1),
     )
     .await
@@ -1007,7 +1012,40 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
     drop(conn);
     assert_eq!(
         names_deleted_creator, 0,
-        "a deleted creator is dropped from the forward set so a later list re-adds it once it returns"
+        "a list predating the creator's deletion drops it from the forward set"
+    );
+
+    // The same lister, a real signer, publishes again after the creator's
+    // recorded deletion: it names the creator it wants bells from, and the
+    // creator filter must not strand the deleted creator's bells forever.
+    let applied = redis_store::replace_notify_subscriptions(
+        &pool,
+        &subscriber,
+        &[deleted_creator, live_creator],
+        1500,
+        &test_event_id(2),
+    )
+    .await
+    .expect("replace should succeed");
+    assert!(applied, "the post-deletion list applies");
+    assert_eq!(
+        redis_store::get_notify_watchers(&pool, &deleted_creator)
+            .await
+            .expect("watchers lookup"),
+        vec![subscriber],
+        "a list published after the creator's recorded deletion re-adds the creator"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let names_deleted_creator: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("notify_subs:{}", subscriber.to_hex()))
+        .arg(deleted_creator.to_hex())
+        .query_async(&mut *conn)
+        .await
+        .expect("forward membership");
+    drop(conn);
+    assert_eq!(
+        names_deleted_creator, 1,
+        "a list published after the creator's recorded deletion keeps the creator belled"
     );
 
     cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;

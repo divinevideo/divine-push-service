@@ -83,6 +83,11 @@ pub enum UpsertOutcome {
     /// The activity token is bound to another owner's live or recent activity.
     /// Nothing stored.
     TokenOwnedElsewhere,
+    /// The registration was published at or before the recorded deletion
+    /// instant. Dropped atomically inside the store script, so a card that
+    /// passed the handler's early gate before a purge started cannot land
+    /// between the purge's walk and its completion.
+    DeletedAccount,
 }
 
 /// Result of an `ended` registration.
@@ -161,6 +166,17 @@ local reg = cjson.decode(ARGV[5])
 local at, eid, due = ARGV[6], ARGV[7], ARGV[8]
 local max_owner, max_total = tonumber(ARGV[9]), tonumber(ARGV[10])
 local now, exat = tonumber(ARGV[11]), tonumber(ARGV[12])
+
+-- The deletion record, read inside the same script as the write: a card that
+-- passed the handler's early gate before the purge started must still be
+-- dropped here, or it would land between the purge's walk and its completion
+-- and keep receiving updates until its window ended. The record is never
+-- cleared, and a card published after the recorded instant is a live
+-- signer's restore, so it applies.
+local recorded = redis.call('GET', KEYS[6])
+if recorded and tonumber(ARGV[13]) <= tonumber(recorded) then
+  return {9, ''}
+end
 
 -- Union keeping order (stored first), capped at 10.
 local function merge(stored_json, incoming)
@@ -500,6 +516,7 @@ pub async fn upsert_active(
             "{TOKEN_OWNER_PREFIX}{}",
             blake3_hex(&reg.activity_token)
         ))
+        .key(crate::redis_store::account_purge_tombstone_key_hex(owner))
         .arg(&id)
         .arg(owner)
         .arg(fcm_token)
@@ -512,6 +529,7 @@ pub async fn upsert_active(
         .arg(max_total)
         .arg(now)
         .arg(exat)
+        .arg(event_at)
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
@@ -524,6 +542,7 @@ pub async fn upsert_active(
         5 => UpsertOutcome::OverOwnerCap,
         6 => UpsertOutcome::OverTotalCap,
         8 => UpsertOutcome::TokenOwnedElsewhere,
+        9 => UpsertOutcome::DeletedAccount,
         other => {
             return Err(ServiceError::Internal(format!(
                 "live activity upsert returned unknown code {other}"

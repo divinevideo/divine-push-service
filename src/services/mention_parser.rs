@@ -212,21 +212,25 @@ impl MentionParserService {
         if !missing_pubkeys.is_empty() {
             match self.fetch_from_relays(&missing_pubkeys).await {
                 Ok(fetched) => {
-                    // Cache fetched profiles, but not for deleted accounts:
-                    // the profile itself is public relay data and is still
-                    // returned for this parse, yet the cache is a per-pubkey
-                    // key the purge removes, and caching a deleted account
-                    // again would let the next fetch recreate it while the
-                    // account's relay history keeps replaying.
-                    for (pubkey, profile) in &fetched {
-                        let deleted = crate::redis_store::deletion_recorded(
+                    // Cache fetched profiles, but not a deleted account's
+                    // pre-deletion metadata: the profile itself is public
+                    // relay data and is still returned for this parse, yet
+                    // the cache is a per-pubkey key the purge removes, and
+                    // re-caching what the account's replayed history offers
+                    // would let the next fetch recreate it. A kind-0
+                    // published *after* the recorded deletion can only come
+                    // from a live signer — a restored account — so it is
+                    // cached like anyone else's.
+                    for (pubkey, (profile, published_at)) in &fetched {
+                        let skip = crate::redis_store::deletion_record_for(
                             &self.redis_pool,
                             pubkey,
                         )
                         .await
-                        .unwrap_or(false);
-                        if deleted {
-                            debug!(pubkey = %pubkey, "Skipping profile cache for deleted account");
+                        .unwrap_or(None)
+                        .is_some_and(|recorded| *published_at <= recorded);
+                        if skip {
+                            debug!(pubkey = %pubkey, "Skipping profile cache for pre-deletion metadata of a deleted account");
                             profiles.insert(pubkey.clone(), profile.clone());
                             continue;
                         }
@@ -255,7 +259,7 @@ impl MentionParserService {
     async fn fetch_from_relays(
         &self,
         pubkeys: &[String],
-    ) -> Result<HashMap<String, ProfileMetadata>> {
+    ) -> Result<HashMap<String, (ProfileMetadata, u64)>> {
         // Parse pubkeys
         let public_keys: Vec<PublicKey> = pubkeys
             .iter()
@@ -279,18 +283,30 @@ impl MentionParserService {
             .await
             .map_err(|e| ServiceError::RelayError(format!("Failed to fetch events: {}", e)))?;
 
-        // Parse profiles
+        // Parse profiles, keeping each author's newest metadata by
+        // publication instant — the instant travels with the profile so the
+        // cache write can compare it against a deletion record.
         let mut profiles = HashMap::new();
         for event in events {
             if let Ok(metadata) = serde_json::from_str::<Metadata>(&event.content) {
-                profiles.insert(
-                    event.pubkey.to_hex(),
-                    ProfileMetadata {
-                        pubkey: event.pubkey.to_hex(),
-                        name: metadata.name,
-                        display_name: metadata.display_name,
-                    },
-                );
+                let pubkey = event.pubkey.to_hex();
+                let published_at = event.created_at.as_secs();
+                let newer = profiles
+                    .get(&pubkey)
+                    .is_none_or(|(_, recorded_at)| *recorded_at <= published_at);
+                if newer {
+                    profiles.insert(
+                        pubkey,
+                        (
+                            ProfileMetadata {
+                                pubkey: event.pubkey.to_hex(),
+                                name: metadata.name,
+                                display_name: metadata.display_name,
+                            },
+                            published_at,
+                        ),
+                    );
+                }
             }
         }
 
@@ -361,5 +377,136 @@ mod tests {
         assert!(truncated.starts_with("npub180cvv"));
         assert!(truncated.ends_with("jh6w6"));
         assert!(truncated.contains("..."));
+    }
+
+    async fn test_redis_pool() -> Option<crate::redis_store::RedisPool> {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        crate::redis_store::create_pool(&url, 5).await.ok()
+    }
+
+    /// The profile cache skips a deleted account's *pre-deletion* metadata
+    /// but caches what a live signer publishes after the recorded deletion:
+    /// the skip compares the kind-0's publication instant against the record,
+    /// so a restored account's new kind-0 is cached like anyone else's.
+    #[tokio::test]
+    async fn a_kind0_published_after_the_deletion_is_cached_again() {
+        use nostr_relay_builder::prelude::{LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder};
+
+        let Some(pool) = test_redis_pool().await else {
+            println!("Skipping test: Redis not available");
+            return;
+        };
+
+        let user = Keys::generate();
+        let other = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let other_hex = other.public_key().to_hex();
+        let recorded: u64 = 1500;
+
+        // Two deletion records: both accounts are deleted at 1500. The first
+        // republished a newer kind-0 at 2000 — a live signer's restore —
+        // while the second has only its pre-deletion metadata at 1000.
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(crate::redis_store::account_purge_tombstone_key_hex(&user_hex))
+            .arg(recorded)
+            .query_async(&mut *conn)
+            .await;
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(crate::redis_store::account_purge_tombstone_key_hex(&other_hex))
+            .arg(recorded)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let kind0 = |author: &Keys, name: &str, at: u64| {
+            EventBuilder::new(
+                Kind::Metadata,
+                serde_json::json!({ "name": name }).to_string(),
+            )
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(author)
+            .unwrap()
+        };
+        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        for event in [
+            kind0(&user, "old-name", 1000),
+            kind0(&user, "restored-name", 2000),
+            kind0(&other, "still-gone", 1000),
+        ] {
+            database.save_event(&event).await.expect("seed relay event");
+        }
+
+        let relay = LocalRelay::new(RelayBuilder::default().database(database.clone()));
+        relay.run().await.expect("mock relay starts");
+        let relay_url = relay.url().await;
+
+        let nostr_client = Client::default();
+        nostr_client
+            .add_relay(relay_url.clone())
+            .await
+            .expect("add mock relay");
+        nostr_client.connect().await;
+        nostr_client
+            .wait_for_connection(std::time::Duration::from_secs(10))
+            .await;
+
+        let service = MentionParserService::new(
+            pool.clone(),
+            std::sync::Arc::new(nostr_client),
+            3600,
+        );
+
+        let content = format!(
+            "Hello nostr:{} and nostr:{}!",
+            user.public_key().to_bech32().unwrap(),
+            other.public_key().to_bech32().unwrap(),
+        );
+        let formatted = service
+            .format_content_for_push(content)
+            .await
+            .expect("format");
+        assert!(
+            formatted.contains("restored-name"),
+            "the newest kind-0 renders for this parse: {formatted}"
+        );
+        assert!(
+            formatted.contains("still-gone"),
+            "the deleted account's metadata still renders for this parse: {formatted}"
+        );
+
+        let mut conn = pool.get().await.expect("redis connection");
+        let cached_user: Option<String> = redis::cmd("GET")
+            .arg(format!("profile_cache:{user_hex}"))
+            .query_async(&mut *conn)
+            .await
+            .expect("cache read");
+        let cached_other: Option<String> = redis::cmd("GET")
+            .arg(format!("profile_cache:{other_hex}"))
+            .query_async(&mut *conn)
+            .await
+            .expect("cache read");
+        drop(conn);
+        assert!(
+            cached_user.is_some(),
+            "a kind-0 published after the recorded deletion is cached again"
+        );
+        assert!(
+            cached_other.is_none(),
+            "only the pre-deletion metadata of a deleted account is never re-cached"
+        );
+
+        relay.shutdown();
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(format!("profile_cache:{user_hex}"))
+            .del(crate::redis_store::account_purge_tombstone_key_hex(&user_hex))
+            .del(crate::redis_store::account_purge_tombstone_key_hex(&other_hex))
+            .query_async(&mut *conn)
+            .await;
     }
 }

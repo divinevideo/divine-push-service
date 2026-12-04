@@ -85,6 +85,16 @@ async fn exists(pool: &RedisPool, key: &str) -> bool {
     n == 1
 }
 
+/// Seed a bare key so the purge gate's family probe sees account state.
+async fn set_exists(pool: &RedisPool, key: &str) {
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(key)
+        .arg("{}")
+        .query_async(&mut *conn)
+        .await;
+}
+
 async fn hget(pool: &RedisPool, hash: &str, field: &str) -> Option<String> {
     let mut conn = pool.get().await.expect("redis connection");
     redis::cmd("HGET")
@@ -212,6 +222,14 @@ async fn seed_account(
             format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()),
             "1",
         )
+        // Delivery claims where the deleted account is the *author*: the
+        // owner segment names the deleted pubkey and can live as long as
+        // the coordinate's one-year TTL, so the purge removes them too.
+        .set(
+            format!("dedup:34236:newPost:{hex}:d-9:{}", creator.to_hex()),
+            "1",
+        )
+        .set(format!("dedup:7:like:{hex}:d-2:{}", creator.to_hex()), "1")
         // Deliberately kept by the purge: the replay fence for the removed
         // token, and a bare per-event claim that names no account.
         .set(
@@ -355,8 +373,8 @@ async fn purge_removes_every_account_scoped_family() {
     let summary = account_purge::purge_account(&pool, &deleted).await.unwrap();
     assert_eq!(summary.tokens, 1, "one seeded token must be deregistered");
     assert!(
-        summary.live_activities >= 2,
-        "both live activities must be accounted for: {summary:?}"
+        summary.author_claims >= 2,
+        "the account's author-side delivery claims must be deleted: {summary:?}"
     );
     assert_eq!(
         summary.profile_cache, 1,
@@ -388,6 +406,8 @@ async fn purge_removes_every_account_scoped_family() {
         format!("coalesce:disp:{event_id_hex}:{hex}"),
         format!("dedup:{event_id_hex}:{hex}"),
         format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()),
+        format!("dedup:34236:newPost:{hex}:d-9:{}", creator.to_hex()),
+        format!("dedup:7:like:{hex}:d-2:{}", creator.to_hex()),
         format!("live_activity_owner:{hex}"),
         format!("profile_cache:{hex}"),
     ] {
@@ -548,63 +568,104 @@ async fn purging_tokens_never_deletes_another_owners_mapping() {
         .await;
 }
 
-/// Orphaned shared entries — metadata naming the deleted account with no set
-/// membership — survive the purge. This is the documented boundary in
-/// `src/account_purge.rs`: every writer keeps set membership and shared
-/// fields together in one atomic script, so the purge cannot orphan a token
-/// and neither can a registration racing it; whatever predates that
-/// invariant cannot be found without walking the shared hashes field by
-/// field, and it cannot route a push because delivery reads tokens through
-/// `user_tokens`.
+/// Orphaned shared entries — per-token fields naming the deleted account with
+/// no `user_tokens` membership pointing at them — are removed by the purge.
+/// Orphans can predate the purge (crashed registrations, a lost set, or
+/// state from before this purge existed), so the purge walks
+/// `token_to_pubkey` once, removes the account's fields and their siblings
+/// in the shared per-token hashes and the `stale_tokens` sweep, and leaves
+/// every other owner's fields alone. The field names are tokens, so the
+/// walk is the only way to find them — and the deleted account asked to
+/// have everything naming it forgotten.
 #[tokio::test]
-async fn orphaned_shared_entries_survive_the_purge_by_design() {
+async fn orphaned_shared_entries_are_removed_by_the_purge() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
     let deleted = Keys::generate().public_key();
+    let other_owner = Keys::generate().public_key();
     let orphan = unique_token("orphan");
+    let stranger = unique_token("stranger");
     let hex = deleted.to_hex();
+    let other_hex = other_owner.to_hex();
 
     let mut conn = pool.get().await.expect("redis connection");
     redis::pipe()
         .atomic()
         .hset("token_to_pubkey", &orphan, &hex)
+        .hset("token_timezone_offsets", &orphan, 60)
+        .hset("token_campaign_target_types", &orphan, "[\"following\"]")
         .hset("token_release_metadata", &orphan, "{\"platform\":\"ios\"}")
+        .zadd("stale_tokens", &orphan, 1)
+        // Another owner's fields share the hashes and must survive.
+        .hset("token_to_pubkey", &stranger, &other_hex)
+        .hset("token_timezone_offsets", &stranger, -30)
+        .hset("token_release_metadata", &stranger, "{\"platform\":\"android\"}")
+        .zadd("stale_tokens", &stranger, 1)
         .query_async::<redis::Value>(&mut *conn)
         .await
         .unwrap();
     drop(conn);
 
-    account_purge::purge_account(&pool, &deleted).await.unwrap();
+    let summary = account_purge::purge_account(&pool, &deleted).await.unwrap();
 
     assert_eq!(
         hget(&pool, "token_to_pubkey", &orphan).await,
-        Some(hex),
-        "the documented boundary: orphaned fields are out of the purge's reach"
+        None,
+        "the purge removes the orphaned owner mapping"
+    );
+    assert_eq!(
+        hget(&pool, "token_timezone_offsets", &orphan).await,
+        None,
+        "the purge removes the orphaned timezone offset"
+    );
+    assert_eq!(
+        hget(&pool, "token_campaign_target_types", &orphan).await,
+        None,
+        "the purge removes the orphaned campaign targeting"
     );
     assert_eq!(
         hget(&pool, "token_release_metadata", &orphan).await,
-        Some("{\"platform\":\"ios\"}".to_string())
+        None,
+        "the purge removes the orphaned release metadata"
+    );
+    assert!(
+        summary.orphan_device_state >= 5,
+        "the orphaned device state must be accounted for: {summary:?}"
+    );
+    assert_eq!(
+        hget(&pool, "token_to_pubkey", &stranger).await,
+        Some(other_hex.clone()),
+        "another owner's mapping must survive"
+    );
+    assert_eq!(
+        hget(&pool, "token_timezone_offsets", &stranger).await,
+        Some("-30".to_string()),
+        "another owner's timezone offset must survive"
+    );
+    assert_eq!(
+        hget(&pool, "token_release_metadata", &stranger).await,
+        Some("{\"platform\":\"android\"}".to_string()),
+        "another owner's release metadata must survive"
     );
 
     // Leave Redis as we found it.
     let mut conn = pool.get().await.expect("redis connection");
-    let _: redis::RedisResult<i64> = redis::cmd("HDEL")
-        .arg("token_to_pubkey")
-        .arg(&orphan)
-        .query_async(&mut *conn)
-        .await;
-    let _: redis::RedisResult<i64> = redis::cmd("HDEL")
-        .arg("token_release_metadata")
-        .arg(&orphan)
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .atomic()
+        .zrem("stale_tokens", &stranger)
+        .hdel("token_to_pubkey", &stranger)
+        .hdel("token_timezone_offsets", &stranger)
+        .hdel("token_release_metadata", &stranger)
         .query_async(&mut *conn)
         .await;
 }
 
 /// The vanish gate: the completion claim appears only after a successful
 /// purge, a crash or failure leaves the event retryable, concurrent purges
-/// of one account collapse, and repeat vanishes that would find nothing are
-/// throttled — unless the account re-registered tokens.
+/// of one account collapse, and a vanish for an account with nothing in any
+/// probed family is claimed and skipped without ever reaching the purge's
+/// keyspace scans.
 #[tokio::test]
 async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     let Some(pool) = create_test_pool().await else {
@@ -640,6 +701,9 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     // `third` (before it) is subsumed and `fourth`/`fifth` (after it) are
     // not.
     let completed_at = now_secs();
+    // The probe runs before every admission now, so the account needs state
+    // in a family the purge removes.
+    set_exists(&pool, &format!("user_preferences:{hex}")).await;
 
     async fn gate(
         pool: &redis_store::RedisPool,
@@ -660,7 +724,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         .unwrap()
     }
 
-    // Fresh account: the first vanish runs and holds the lock.
+    // An account with state: the first vanish runs and holds the lock.
     assert_eq!(gate(&pool, &account, &first, completed_at - 200).await, AccountPurgeGate::Run);
     assert!(
         exists(&pool, &format!("account_purge:inprogress:{hex}")).await,
@@ -705,22 +769,15 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         "a post-deletion write is a live signer's and applies"
     );
 
-    // Completing the purge writes the done marker, raises the deletion
-    // record to the finish time, clears the lock, and writes the event's
-    // completion claim last — so a partial failure can never claim the event
-    // without the rest of the record.
+    // Completing the purge raises the deletion record to the finish time,
+    // clears the lock, and writes the event's completion claim last — so a
+    // partial failure can never claim the event without the rest of the
+    // record.
     account_purge::purge_account(&pool, &account).await.unwrap();
-    redis_store::complete_account_purge(
-        &pool,
-        &first,
-        &account,
-        TEST_CLAIM_SECS,
-        TEST_CLAIM_SECS,
-    )
-    .await
-    .unwrap();
+    redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS)
+        .await
+        .unwrap();
     assert!(exists(&pool, &format!("dedup:{}", first.to_hex())).await);
-    assert!(exists(&pool, &format!("account_purge:done:{hex}")).await);
     assert!(
         exists(&pool, &redis_store::account_purge_tombstone_key(&account)).await,
         "a completed purge must record its completion time for the notify-list guard"
@@ -751,18 +808,18 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     );
     assert!(exists(&pool, &format!("dedup:{}", third.to_hex())).await);
 
-    // A fresh-timestamp event for the same, now-empty account is throttled
-    // the done-marker way: it would re-walk the keyspace only to find
-    // nothing.
+    // A fresh-timestamp event for the same, now-empty account is claimed
+    // and skipped: the probe sees every family empty, so the event would
+    // re-walk the keyspace only to find nothing.
     assert_eq!(
         gate(&pool, &account, &fourth, completed_at + 100).await,
         AccountPurgeGate::RecentlyPurged
     );
     assert!(exists(&pool, &format!("dedup:{}", fourth.to_hex())).await);
 
-    // But the honest flow the throttle must not hurt: the account
-    // re-registers a token and vanishes again, so the gate passes — and a
-    // genuine second deletion updates the tombstone's instant.
+    // But the honest flow the skip must not hurt: the account re-registers
+    // a token and vanishes again, so the probe sees state and the gate
+    // passes — and a genuine second deletion updates the record's instant.
     let token = unique_token("fcm");
     let mut conn = pool.get().await.expect("redis connection");
     redis::pipe()
@@ -788,7 +845,6 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         &[
             format!("user_tokens:{hex}"),
             format!("account_purge:inprogress:{hex}"),
-            format!("account_purge:done:{hex}"),
             redis_store::account_purge_tombstone_key(&account),
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", third.to_hex()),
@@ -834,6 +890,10 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
     let mut accounts = Vec::new();
     for seed in 31..35u64 {
         let account = Keys::generate().public_key();
+        // The probe runs before every admission, so each account needs state
+        // in a family the purge removes or its gate is skipped as empty
+        // before the budget is ever consulted.
+        set_exists(&pool, &format!("user_preferences:{}", account.to_hex())).await;
         outcomes.push(
             redis_store::gate_account_purge(
                 &pool,
@@ -890,6 +950,7 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
         .await;
     drop(conn);
     let survivor = Keys::generate().public_key();
+    set_exists(&pool, &format!("user_preferences:{}", survivor.to_hex())).await;
     assert_eq!(
         redis_store::gate_account_purge(
             &pool,
@@ -912,6 +973,7 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
     let mut cleanup_keys = vec!["account_purge:rate".to_string()];
     for account in accounts.iter().chain(std::iter::once(&survivor)) {
         cleanup_keys.push(redis_store::account_purge_tombstone_key(account));
+        cleanup_keys.push(format!("user_preferences:{}", account.to_hex()));
     }
     del(&pool, &cleanup_keys).await;
 }
@@ -1054,8 +1116,9 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
     let account = Keys::generate().public_key();
     let hex = account.to_hex();
 
-    // The first deletion completes and leaves the done marker and the
-    // deletion record behind.
+    // The first deletion completes and leaves the deletion record behind;
+    // the account needs state first, or the probe skips the gate as empty.
+    set_exists(&pool, &format!("user_preferences:{hex}")).await;
     let first = test_event_id(41);
     assert_eq!(
         redis_store::gate_account_purge(
@@ -1072,7 +1135,7 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         AccountPurgeGate::Run,
     );
     account_purge::purge_account(&pool, &account).await.unwrap();
-    redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS, TEST_CLAIM_SECS)
+    redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();
 
@@ -1114,15 +1177,9 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         "a newer vanish must purge the stamp an empty-list restore left"
     );
     account_purge::purge_account(&pool, &account).await.unwrap();
-    redis_store::complete_account_purge(
-        &pool,
-        &second,
-        &account,
-        TEST_CLAIM_SECS,
-        TEST_CLAIM_SECS,
-    )
-    .await
-    .unwrap();
+    redis_store::complete_account_purge(&pool, &second, &account, TEST_CLAIM_SECS)
+        .await
+        .unwrap();
     assert!(
         !exists(&pool, &format!("notify_subs_ts:{hex}")).await,
         "the second purge removes the surviving ordering stamp"
@@ -1132,7 +1189,6 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         &pool,
         &[
             redis_store::account_purge_tombstone_key(&account),
-            format!("account_purge:done:{hex}"),
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", second.to_hex()),
             "account_purge:rate".to_string(),

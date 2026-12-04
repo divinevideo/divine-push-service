@@ -194,6 +194,20 @@ pub(crate) async fn apply_preference_event(
     static REPLACE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
+            -- The deletion record, read inside the same script as the write:
+            -- a snapshot that passed the handler's early gate before the
+            -- purge started must still be dropped here, or it would land
+            -- between the purge's walk and its completion and survive with
+            -- no TTL. The record is never cleared, and a snapshot published
+            -- after the recorded instant is a live signer's restore, so it
+            -- applies.
+            local recorded = redis.call('GET', KEYS[4])
+            if recorded then
+                local padded = string.format('%020d', tonumber(recorded))
+                if ARGV[1] <= padded then
+                    return 0
+                end
+            end
             local old = redis.call('GET', KEYS[1])
             if old then
                 local old_at = old:sub(1, 20)
@@ -217,6 +231,7 @@ pub(crate) async fn apply_preference_event(
         .key(build_preference_version_key(&owner))
         .key(build_preferences_key(&owner))
         .key(build_campaign_consent_key(&owner))
+        .key(crate::redis_store::account_purge_tombstone_key(&event.pubkey))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
