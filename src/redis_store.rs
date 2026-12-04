@@ -1770,7 +1770,10 @@ mod tests {
             claim_fanout_job(&pool, 1).await.unwrap().is_none(),
             "a live lease prevents concurrent processing"
         );
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // The lease is the job's own score, compared against the clock at
+        // claim time. Rescoring it to the present is exactly the state a
+        // waited-out lease reaches, without sleeping through the second.
+        rescore_fanout_job(&pool, first_job, 0).await.unwrap();
         assert_eq!(
             claim_fanout_job(&pool, 30).await.unwrap().as_deref(),
             Some(first_job),

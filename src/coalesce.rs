@@ -3072,7 +3072,18 @@ mod tests {
         .await;
         assert!(matches!(second, CoalesceDecision::Buffered { .. }));
 
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // The refill is computed from the bucket's stored timestamp against
+        // the Redis clock, so backdating that timestamp is exactly the state
+        // a waited-out refill interval produces, without sleeping through it.
+        // The margin absorbs client/server clock skew the way the future-dated
+        // timestamps elsewhere in this suite do.
+        set_throttle_state(
+            &pool,
+            &owner,
+            0.0,
+            (Timestamp::now().as_secs() as u64 * 1000).saturating_sub(5000),
+        )
+        .await;
 
         let third = ingest_one(
             &pool,
@@ -3207,7 +3218,19 @@ mod tests {
         assert_eq!(claim.group_id, group_id);
 
         // Crash after the claim: the lease expires with the work unfinished.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // The claim script reconciles leases against the Redis clock, so
+        // backdating the lease member's score is exactly the state a
+        // waited-out lease reaches, without sleeping through the second.
+        {
+            let mut conn = pool.get().await.unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(LEASES_KEY)
+                .arg(0)
+                .arg(&group_id)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+        }
         let recovered = claim_due_group(&pool, 30)
             .await
             .unwrap()

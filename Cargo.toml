@@ -81,3 +81,11 @@ divine_push_service = { path = "." }
 tower = { version = "0.5", features = ["util"] }
 # serial_test = "3.2.0" # Removed - tests now run in parallel with isolated Redis databases
 # testcontainers = "0.20.0" # Removed
+
+# Dependencies ship most of the debug info in a dev/test build and dwarf the
+# workspace's own. Dropping theirs keeps backtraces readable (workspace frames
+# keep full debug info) while cutting compile and link time for `cargo build`
+# and `cargo test` alike; release builds are untouched.
+[profile.dev.package."*"]
+debug = false
+
