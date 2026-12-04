@@ -365,14 +365,17 @@ removed.
   and enqueueing indefinitely.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
-  that did not complete, while a completed purge stays suppressed. Taking the
-  lock SHOULD also record the deletion durably — stamped with the vanish's
-  publication instant, clamped to the current server time so an event dated
-  into the allowed future skew cannot leave the record in the future —
-  *before* the purge runs, so pre-deletion writes racing
-  the purge on another replica are fenced rather than surviving the purge's
-  walk; a failed purge must not subsume its own event's retry, so the recorded
-  instant must not swallow the event's own `created_at`. The record is never
+  that did not complete, while a completed purge stays suppressed. Passing the
+  stale check SHOULD record the deletion durably — immediately, before any
+  other gate decision, so an account that is admitted as empty or deferred by
+  a rate limit is fenced the same way as a running purge, and a delayed or
+  replayed pre-deletion write cannot rebuild state while the event's own
+  claim or retry window suppresses the only purge replay — stamped with the
+  vanish's publication instant, clamped to the current server time so an
+  event dated into the allowed future skew cannot leave the record in the
+  future, and *minus one second*, so a failed purge does not subsume its own
+  event's retry: the recorded instant must not swallow the event's own
+  `created_at`. The record is never
   cleared, and completion raises it to the finish time: a *distinct* vanish
   event older than the record asks for a deletion that already happened and is
   claimed and skipped, so a stale event fetched after a re-registration — or
@@ -411,20 +414,41 @@ removed.
   its pre-deletion history coming back with it. Where a
   service replays notify lists from history at startup, that replay SHOULD
   run before the vanish fetch.
-- Services SHOULD also bound the purge's cost. A purge that walks the keyspace
-  SHOULD probe the account-scoped families before *every* admission: a vanish
-  for an account with nothing in them is claimed and skipped without reaching
-  the scans, whatever key minted the event, so a flood of vanish events from
-  fresh keys costs one O(1) check apiece — and the probe MUST cover every
-  account-scoped family, including the ones a partial restore leaves behind
-  (an applied empty bell list writes its ordering stamp even though it names
-  no creators), or a re-registration without a device token leaves state a
-  real second deletion never reaches. Purges SHOULD also be rate-limited
-  globally against a flood of vanish
-  events from unlimited fresh keys, deferring (unclaimed) anything past the
-  limit so the next fetch retries it. A global limit SHOULD count only
-  admitted purges, so a sustained flood of denials cannot saturate the
-  window and starve legitimate deletions.
+- Services SHOULD also bound the purge's cost, and the bound MUST NOT make
+  the deletion incomplete. A purge that walks the keyspace — and the claims,
+  budgets, and coalescing state it sweeps can be reached *only* through those
+  walks — SHOULD probe the account-scoped families before every admission and
+  use the result to decide which budget the purge bills, not whether it
+  runs: a vanish for an account with nothing in the direct families still
+  purges, on a budget kept separate from the real-deletion budget, so a
+  flood of vanish events from fresh keys is capped without being able to
+  starve legitimate deletions — and an account holding only TTL'd state —
+  visit keys, delivery budgets, claims — is a real deletion on the
+  real-deletion budget, not an "empty" one. The probe MUST cover every
+  direct account-scoped family, including the ones a partial restore leaves
+  behind (an applied empty bell list writes its ordering stamp even though it
+  names no creators). A rate-denied vanish is left unclaimed for the next
+  fetch to retry, and its deletion record — written before any budget
+  decision — still fences the account's history.
+- A deletion fetched late — the service was down, the relay withheld the
+  event, or Redis lost the record — can arrive after the account has
+  re-registered, and no record exists yet to subsume it. The purge MUST
+  therefore compare the vanish's publication instant with the instant each
+  stateful family last applied — the registration fence, the preference
+  version, the bell list's stamp, the Live Activity's last update — and keep
+  the family when its instant postdates the vanish: the deletion cannot
+  delete a restore. The TTL'd bookkeeping families carry no per-write
+  instant and expire on their own, so they are removed unconditionally. A
+  genuinely newer vanish still purges everything.
+- Delivery state MUST also stop accumulating for a deleted account: the
+  per-recipient claim — and any coalescing group behind it — exists to
+  suppress duplicate pushes, and a recipient with no device tokens can never
+  receive one. The claim operation SHOULD refuse a recipient whose deletion
+  record stands and who holds no tokens, inside the same atomic operation
+  that would take the claim, so content arriving after a purge leaves no
+  claim or group naming the deleted pubkey. The refusal SHOULD key off the
+  tokens rather than the record alone, because the record never expires: a
+  re-registered account holds tokens and claims again normally.
 
 ## Notification Triggers
 

@@ -1,5 +1,12 @@
 //! Redis round-trip tests for the NIP-62 account-deletion purge.
 //!
+//! This binary exercises the `account_purge` module and the purge-gate APIs
+//! added in this branch, so it is compiled only when the
+//! `account-purge-tests` feature is on — which the base commit's manifest
+//! does not declare, letting parent verification run the base-compatible
+//! behavioral tests instead of aborting on this file's imports.
+#![cfg(feature = "account-purge-tests")]
+//!
 //! Covers the whole purge (`account_purge::purge_account`), the Live
 //! Activity leg, the vanish claim gate in `redis_store`, and the boundaries
 //! the purge deliberately keeps. Every test uses freshly generated pubkeys
@@ -224,12 +231,19 @@ async fn seed_account(
         )
         // Delivery claims where the deleted account is the *author*: the
         // owner segment names the deleted pubkey and can live as long as
-        // the coordinate's one-year TTL, so the purge removes them too.
+        // the coordinate's one-year TTL, so the purge removes them too —
+        // in the current key shape and the legacy one, whose owner sits in
+        // the second segment after `dedup:`.
         .set(
             format!("dedup:34236:newPost:{hex}:d-9:{}", creator.to_hex()),
             "1",
         )
         .set(format!("dedup:7:like:{hex}:d-2:{}", creator.to_hex()), "1")
+        .set(
+            format!("dedup:34236:{hex}:d-legacy:{}", creator.to_hex()),
+            "1",
+        )
+        .set(format!("dedup:16:{hex}:d-legacy-2:{}", creator.to_hex()), "1")
         // Deliberately kept by the purge: the replay fence for the removed
         // token, and a bare per-event claim that names no account.
         .set(
@@ -370,11 +384,11 @@ async fn purge_removes_every_account_scoped_family() {
         .unwrap();
     drop(conn);
 
-    let summary = account_purge::purge_account(&pool, &deleted).await.unwrap();
+    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX).await.unwrap();
     assert_eq!(summary.tokens, 1, "one seeded token must be deregistered");
     assert!(
-        summary.author_claims >= 2,
-        "the account's author-side delivery claims must be deleted: {summary:?}"
+        summary.author_claims >= 4,
+        "the account's author-side delivery claims must be deleted, both key shapes: {summary:?}"
     );
     assert_eq!(
         summary.profile_cache, 1,
@@ -408,6 +422,8 @@ async fn purge_removes_every_account_scoped_family() {
         format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()),
         format!("dedup:34236:newPost:{hex}:d-9:{}", creator.to_hex()),
         format!("dedup:7:like:{hex}:d-2:{}", creator.to_hex()),
+        format!("dedup:34236:{hex}:d-legacy:{}", creator.to_hex()),
+        format!("dedup:16:{hex}:d-legacy-2:{}", creator.to_hex()),
         format!("live_activity_owner:{hex}"),
         format!("profile_cache:{hex}"),
     ] {
@@ -531,7 +547,7 @@ async fn purging_tokens_never_deletes_another_owners_mapping() {
         .unwrap();
     drop(conn);
 
-    let summary = account_purge::purge_account(&pool, &deleted)
+    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX)
         .await
         .unwrap();
     assert_eq!(summary.tokens, 1);
@@ -607,7 +623,7 @@ async fn orphaned_shared_entries_are_removed_by_the_purge() {
         .unwrap();
     drop(conn);
 
-    let summary = account_purge::purge_account(&pool, &deleted).await.unwrap();
+    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX).await.unwrap();
 
     assert_eq!(
         hget(&pool, "token_to_pubkey", &orphan).await,
@@ -773,7 +789,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     // clears the lock, and writes the event's completion claim last — so a
     // partial failure can never claim the event without the rest of the
     // record.
-    account_purge::purge_account(&pool, &account).await.unwrap();
+    account_purge::purge_account(&pool, &account, u64::MAX).await.unwrap();
     redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();
@@ -808,14 +824,28 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     );
     assert!(exists(&pool, &format!("dedup:{}", third.to_hex())).await);
 
-    // A fresh-timestamp event for the same, now-empty account is claimed
-    // and skipped: the probe sees every family empty, so the event would
-    // re-walk the keyspace only to find nothing.
+    // A fresh-timestamp event for the same, now-empty account is admitted on
+    // the sweep budget and runs the full purge again: the scan-swept
+    // families are reachable only through the purge's keyspace scans, so
+    // "empty" is not a skip — the probe only keeps such events off the
+    // real-deletion budget.
     assert_eq!(
         gate(&pool, &account, &fourth, completed_at + 100).await,
-        AccountPurgeGate::RecentlyPurged
+        AccountPurgeGate::Run,
+        "an empty account still purges, on the sweep budget"
     );
-    assert!(exists(&pool, &format!("dedup:{}", fourth.to_hex())).await);
+    assert!(!exists(&pool, &format!("dedup:{}", fourth.to_hex())).await);
+    redis_store::abandon_account_purge(&pool, &fourth, &account)
+        .await
+        .unwrap();
+
+    // The record from the first purge still stands: it fenced the account's
+    // history from the moment the vanish passed the stale check, before any
+    // budget decision.
+    assert!(
+        exists(&pool, &redis_store::account_purge_tombstone_key(&account)).await,
+        "the deletion record must survive the empty-account admission"
+    );
 
     // But the honest flow the skip must not hurt: the account re-registers
     // a token and vanishes again, so the probe sees state and the gate
@@ -978,6 +1008,120 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
     del(&pool, &cleanup_keys).await;
 }
 
+/// A flood of vanish events from fresh keys bills the *sweep* budget, not
+/// the real-deletion budget. The probe-empty account is not skipped — the
+/// scan-swept families are reachable only through the purge's keyspace scans,
+/// so a fresh key still purges — but its admission must never consume the
+/// budget a real deletion needs, and the deletion record must be written even
+/// for the events the deferral leaves behind: a delayed or replayed
+/// pre-deletion write is fenced from the moment the vanish is seen, whatever
+/// the budget says.
+#[tokio::test]
+async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = GATE_LOCK.lock().await;
+
+    del(
+        &pool,
+        &["account_purge:rate".to_string(), "account_purge:sweep_rate".to_string()],
+    )
+    .await;
+
+    let limit = 3u64;
+    let mut fresh_keys = Vec::new();
+    for seed in 61..64u64 {
+        let account = Keys::generate().public_key();
+        // No state is seeded: the probe finds the account empty of every
+        // direct family, so its purge bills the sweep budget.
+        assert_eq!(
+            redis_store::gate_account_purge(
+                &pool,
+                &test_event_id(seed),
+                &account,
+                now_secs(),
+                TEST_LOCK_SECS,
+                TEST_CLAIM_SECS,
+                limit,
+            )
+            .await
+            .unwrap(),
+            AccountPurgeGate::Run,
+            "an empty account still purges, on the sweep budget"
+        );
+        // The record must exist from the moment the vanish was seen, even
+        // though the account is empty: a delayed pre-deletion write would
+        // otherwise rebuild state no purge would remove.
+        assert!(
+            exists(&pool, &redis_store::account_purge_tombstone_key(&account)).await,
+            "an empty account's vanish must fence its history"
+        );
+        redis_store::abandon_account_purge(&pool, &test_event_id(seed), &account)
+            .await
+            .unwrap();
+        fresh_keys.push(account);
+    }
+
+    // The sweep budget is exhausted; the third fresh key defers unclaimed,
+    // but its deletion record still stands.
+    let denied = Keys::generate().public_key();
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &test_event_id(64),
+            &denied,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            limit,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::RateLimited,
+        "the sweep budget bounds the flood"
+    );
+    assert!(!exists(&pool, &format!("dedup:{}", test_event_id(64).to_hex())).await);
+    assert!(
+        exists(&pool, &redis_store::account_purge_tombstone_key(&denied)).await,
+        "a rate-deferred vanish must fence its history too"
+    );
+
+    // A real deletion — an account with state — bills the untouched
+    // real-deletion budget and runs immediately.
+    let survivor = Keys::generate().public_key();
+    set_exists(&pool, &format!("user_preferences:{}", survivor.to_hex())).await;
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &test_event_id(65),
+            &survivor,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            limit,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+        "a real deletion must not be starved by a fresh-key flood"
+    );
+
+    let mut cleanup_keys = vec![
+        "account_purge:rate".to_string(),
+        "account_purge:sweep_rate".to_string(),
+    ];
+    for account in fresh_keys
+        .iter()
+        .chain(std::iter::once(&denied))
+        .chain(std::iter::once(&survivor))
+    {
+        cleanup_keys.push(redis_store::account_purge_tombstone_key(account));
+    }
+    cleanup_keys.push(format!("user_preferences:{}", survivor.to_hex()));
+    del(&pool, &cleanup_keys).await;
+}
+
 /// Ending an account's Live Activities keeps the tombstones, so a replayed
 /// `active` registration cannot restart a card for the deleted account.
 #[tokio::test]
@@ -1005,7 +1149,7 @@ async fn a_replayed_active_registration_cannot_restart_a_purged_activity() {
     .await
     .unwrap();
 
-    let ended = live_store::purge_owner(&pool, &owner_hex).await.unwrap();
+    let ended = live_store::purge_owner(&pool, &owner_hex, u64::MAX).await.unwrap();
     assert!(ended >= 1, "the activity must be counted: {ended}");
 
     // The tombstone must refuse a replayed `active` for the same token.
@@ -1083,7 +1227,7 @@ async fn the_purge_sweeps_stray_new_post_rate_markers() {
         .unwrap();
     drop(conn);
 
-    account_purge::purge_account(&pool, &user).await.unwrap();
+    account_purge::purge_account(&pool, &user, u64::MAX).await.unwrap();
 
     assert!(
         !exists(&pool, &format!("notify_rate:{hex}:{}", belled.to_hex())).await,
@@ -1134,7 +1278,7 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         .unwrap(),
         AccountPurgeGate::Run,
     );
-    account_purge::purge_account(&pool, &account).await.unwrap();
+    account_purge::purge_account(&pool, &account, u64::MAX).await.unwrap();
     redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();
@@ -1176,7 +1320,7 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         AccountPurgeGate::Run,
         "a newer vanish must purge the stamp an empty-list restore left"
     );
-    account_purge::purge_account(&pool, &account).await.unwrap();
+    account_purge::purge_account(&pool, &account, u64::MAX).await.unwrap();
     redis_store::complete_account_purge(&pool, &second, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();

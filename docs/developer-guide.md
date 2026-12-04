@@ -506,8 +506,9 @@ completion script, so a partial failure can never claim the event without the
 protection the rest of the record provides. A crash mid-purge, a purge error,
 or a failure while recording the completion all leave the event unclaimed, so
 the next replay retries the idempotent purge; only a purge that finished ever
-suppresses the event. Taking the gate also writes the durable deletion record
-(`account_purge:tombstone:{blake3(pubkey)}`) *before* the purge runs, stamped
+suppresses the event. Passing the gate's stale check writes the durable
+deletion record (`account_purge:tombstone:{blake3(pubkey)}`) immediately —
+before the probe and the budgets decide anything else — stamped
 with the vanish's publication instant clamped to the current Redis time — so
 an event dated into the allowed future skew cannot leave the record in the
 future and stall a live signer's restores — minus a second, so the event's own
@@ -519,23 +520,31 @@ already happened, so it is claimed and skipped — even after the account
 re-registered, so an old event fetched late cannot purge the re-registered
 data — while a genuinely newer vanish (a real second deletion) purges again.
 
-The same gate keeps the purge's cost out of an attacker's hands. The purge
-runs several full-keyspace scans, so the gate probes the account-scoped
-families before *every* admission — tokens, preferences, campaign consent,
-the bell list with its ordering stamp (an applied empty list writes the stamp
-too) and its reverse index, Live Activities — and claims and skips any vanish
-for an account with nothing in them. A flood of vanish events minted from
-fresh keys therefore costs one O(1) gate script per event and never reaches
-the scans, while an account that re-registered without a device token — a Live
-Activity card, a preference snapshot, a bell list — still has state a
-genuinely newer vanish must purge. The probe covers every account-scoped
-family without its own TTL; the scan-swept families carry their own TTLs, so a
-skip cannot strand unbounded state. A global fixed-window counter
-(`account_purge:rate`, `service.account_purge_max_per_hour`) bounds how many
-purges may be admitted per hour across all accounts — with the probe in
-front, every admission guards real state — and it counts only admitted ones,
-so a sustained flood of denials cannot saturate the window and starve real
-deletions. A rate-denied event stays unclaimed and is retried by the live
+The same gate keeps the purge's cost out of an attacker's hands, and the
+deletion record is written the moment a vanish passes the stale check — before
+the probe and the budgets — so every outcome below fences the account's
+history exactly like an admitted purge: an empty-account admission and a
+rate-denied deferral would otherwise let a delayed or replayed pre-deletion
+registration, preference snapshot, or bell list rebuild state no later purge
+would remove, because the empty admission's claim or the deferral's narrow
+retry window suppresses the only purge replay. The purge runs several
+full-keyspace scans, and the scan-swept families — delivery claims,
+coalescing groups — are reachable only through those scans, so the probe
+decides *which budget* a purge bills, not whether it runs: a vanish for an
+account whose direct families are all empty still runs the full purge, and it
+bills the sweep budget instead of the real-deletion budget. Every direct
+account-scoped family is probed — tokens, preferences, campaign consent, the
+bell list with its ordering stamp (an applied empty list writes the stamp
+too) and its reverse index, Live Activities, the visit and activity keys,
+and the delivery budgets and generations — so an account that re-registered
+without a device token — a Live Activity card, a preference snapshot, a bell
+list, a recent visit — still bills the real-deletion budget, while a flood of
+vanish events minted from fresh keys is capped at the sweep window and can
+never consume the budget a real deletion needs. Two global fixed-window
+counters (`account_purge:rate` and `account_purge:sweep_rate`, both
+`service.account_purge_max_per_hour`) count only admitted purges, so a
+sustained flood of denials cannot saturate either window. A rate-denied event
+stays unclaimed — its record already stands — and is retried by the live
 loop's hourly vanish refetch, by the next relay reconnect, and by every
 restart. The lock expires on its own if a replica dies mid-purge.
 
@@ -557,6 +566,33 @@ replayed pre-deletion history keeps being dropped and a stale distinct vanish
 keeps being subsumed. (For Live Activities the atomic finalize loop in
 `live_activity::store::purge_owner` additionally keeps a late-arriving card's
 set membership from being deleted out from under it.)
+
+The purge itself honors the same ordering when the deletion is *fetched
+late*: a vanish that sat unfetched on a relay through an outage — or on a
+fresh Redis — can arrive after the account has already re-registered, and the
+gate's stale check sees no record because the vanish was never processed
+before. `purge_account` therefore receives the vanish's publication instant
+and compares it with the instant each stateful family last applied: a device
+token whose registration fence, a preference snapshot whose version, a bell
+list whose ordering stamp, or a Live Activity whose `last_at` postdates the
+vanish is *newer* state, and the purge keeps it — the deletion cannot delete
+a restore. The comparisons live inside the same atomic scripts as the
+removals, so a write racing the purge is kept or removed as a unit. The
+TTL'd bookkeeping families — delivery budgets, visit state, coalescing
+groups, claims — have no per-write instant and are removed unconditionally:
+they expire on their own and are not restores. A genuinely newer vanish — a
+real second deletion — still purges everything, including the restore.
+
+Delivery state for a deleted account stops accumulating at the claim itself:
+`redis_store::try_claim_recipient_event` refuses a recipient whose deletion
+record stands and who holds no device tokens, inside the same atomic script
+that would take the claim, because the claim and the coalescing ingest behind
+it exist to suppress duplicate pushes and a recipient with no tokens can
+never receive one. A like, comment, or mention arriving after the purge
+therefore leaves no per-recipient claim and no coalescing group naming the
+deleted pubkey. The refusal keys off the tokens rather than the record alone,
+because the record never expires: a re-registered account holds tokens and
+claims again normally.
 
 The record never expires, because relay history replays forever and a
 bounded record would let a replay rebuild the deleted account's bells after
@@ -870,8 +906,9 @@ The canonical registration and removal rules live in the push specification's
 | `dedup:{event_id}:{recipient}` | String | Per-recipient content-delivery claim with TTL. Acquired before FCM, retained after any successful or ambiguous delivery, and released after confirmed retryable failure |
 | `dedup:34236:{type}:{owner}:{d-tag}:{recipient}` | String | Per-recipient video delivery decision, retained for the configured coordinate TTL (one year by default). `{type}` is the notification type (`newPost`, `mention`), so a bell and a mention for the same video coordinate keep independent records. A delivered mention writes both records, since naming the video already tells the recipient it exists; a delivered or rate-limited bell writes its own |
 | `account_purge:inprogress:{pubkey}` | String | Short-lived lock held while one replica purges a vanished account; the value is the vanish event id. Expires on its own if the replica dies mid-purge, so a replay retries. Serializes concurrent purges of one account |
-| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written when a purge starts (stamped with the vanish's publication instant clamped to the current Redis time, minus a second so the event's own retry after a failed purge is not subsumed) and raised to the Redis-time completion when it finishes. The vanish gate probes the account-scoped families before every admission — a vanish for an account with nothing in them is claimed and skipped without reaching the purge's keyspace scans, whatever key minted the event — and claims and skips vanish events older than the record (a distinct stale event can never purge re-registered data, even after a restore). The notify-list replacement drops lists published before it and filters creators whose recorded deletion predates the list, and the device-control, preference, and Live Activity write scripts drop writes published before it inside the same atomic script as the write; a write published after it applies because it postdates the deletion — that is the restore |
-| `account_purge:rate` | String | Global fixed-window counter of purges admitted this hour, TTL one hour; the limit is `service.account_purge_max_per_hour`. With the family probe in front of it, every admission guards real state; only admitted purges consume budget, so a flood of denials cannot starve real deletions, and denied vanish events stay unclaimed and retry on the next fetch |
+| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written the moment a vanish passes the gate's stale check — before the probe and the budgets, so an empty-account admission and a rate-denied deferral fence the account's history too — stamped with the vanish's publication instant clamped to the current Redis time, minus a second so the event's own retry after a failed purge is not subsumed, and raised to the Redis-time completion when the purge finishes. The vanish gate claims and skips vanish events older than the record (a distinct stale event can never purge re-registered data, even after a restore); the family probe decides only which hourly budget the purge bills, with every direct account-scoped family probed — tokens, preferences, consent, the bell list and its stamp, the reverse index, Live Activities, visit and activity state, delivery budgets and generations. The notify-list replacement drops lists published before it and filters creators whose recorded deletion predates the list, the device-control, preference, and Live Activity write scripts drop writes published before it inside the same atomic script as the write, and the recipient delivery claim refuses a recipient with no tokens; a write published after it applies because it postdates the deletion — that is the restore |
+| `account_purge:rate` | String | Global fixed-window counter of purges admitted this hour for accounts with direct state, TTL one hour; the limit is `service.account_purge_max_per_hour`. Only admitted purges consume budget, so a flood of denials cannot saturate the window, and denied vanish events stay unclaimed and retry on the next fetch |
+| `account_purge:sweep_rate` | String | The same window and limit for purges of accounts the family probe found empty of direct state: a probe-empty account still runs the full purge — the scan-swept families (delivery claims, coalescing groups) are reachable only through its keyspace scans — but bills this counter, so a flood of vanish events from fresh keys cannot consume the budget real deletions need |
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |

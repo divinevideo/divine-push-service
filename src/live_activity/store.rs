@@ -397,6 +397,17 @@ static FINISH: LazyLock<Script> = LazyLock::new(|| {
     Script::new(&format!(
         "{PRELUDE}{}",
         r#"
+-- ARGV[2], when present, is the vanish instant of the purge calling this:
+-- an activity whose stored `last_at` postdates it is a live signer's
+-- restore arriving as a historical vanish is honored late, or racing the
+-- purge — and the guard runs inside the same atomic script as the finish,
+-- so the read cannot be raced by an update either way.
+if ARGV[2] then
+  local last = redis.call('HGET', PREFIX .. ARGV[1], 'last_at')
+  if last and tonumber(last) > tonumber(ARGV[2]) then
+    return -1
+  end
+end
 if is_live(ARGV[1]) then
   tombstone(ARGV[1])
 else
@@ -754,6 +765,25 @@ pub async fn finish(pool: &RedisPool, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Finish an activity unless its stored `last_at` postdates the vanish
+/// instant — the account-deletion purge's instant guard. Returns `false`
+/// when the activity is newer state and was kept: a historical vanish
+/// fetched after the account re-registered must not end the restore, and a
+/// card landing while the purge runs is kept the same way, atomically with
+/// the guard inside the finish script itself.
+pub async fn finish_before(pool: &RedisPool, id: &str, vanish_created_at: u64) -> Result<bool> {
+    let mut conn = conn(pool).await?;
+    let code: i64 = FINISH
+        .key(format!("{ACTIVITY_PREFIX}{id}"))
+        .key(JOBS_ZSET)
+        .arg(id)
+        .arg(vanish_created_at)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(code >= 0)
+}
+
 /// Deletes a token binding, but only while it still names this owner.
 ///
 /// The binding is first-owner-wins, so in every reachable state it maps
@@ -772,6 +802,12 @@ static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
 
 /// Remove every Live Activity an account owns: the account-deletion purge's
 /// Live Activity leg.
+///
+/// `vanish_created_at` is the publication instant of the vanish being
+/// honored. An activity whose stored `last_at` postdates it is newer state —
+/// a card re-registered after the deletion, which a historical vanish
+/// fetched late must not end — and it is kept, membership included, with the
+/// guard inside the atomic finish script so the read cannot be raced.
 ///
 /// The worker sends with the FCM token stored in each activity hash,
 /// independent of `user_tokens`, so without this a deleted account's device
@@ -811,13 +847,20 @@ static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
 ///
 /// Returns how many activities the owner set named plus the token bindings
 /// and owner keys removed.
-pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
-    // Finish every activity in `ids`: read each binding key before finishing
-    // (the tombstone drops `activity_token`, and the key cannot be derived
-    // from the id), finish the activities, then delete the bindings — the
-    // first owner of a token holds it, so the guard keeps a foreign binding
-    // intact.
-    async fn finish_batch(pool: &RedisPool, ids: &[String], owner: &str) -> Result<u64> {
+pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) -> Result<u64> {
+    // Finish every activity in `ids` whose stored `last_at` does not
+    // postdate the vanish, and read each binding key before finishing (the
+    // tombstone drops `activity_token`, and the key cannot be derived from
+    // the id); finish the activities, then delete the bindings — the first
+    // owner of a token holds it, so the guard keeps a foreign binding
+    // intact. Activities kept as newer state keep their set membership too,
+    // so the finalize script below must remove exactly the finished ids.
+    async fn finish_batch(
+        pool: &RedisPool,
+        ids: &[String],
+        owner: &str,
+        vanish_created_at: u64,
+    ) -> Result<(u64, Vec<String>)> {
         let mut binding_keys = Vec::with_capacity(ids.len());
         {
             let mut conn = conn(pool).await?;
@@ -834,11 +877,19 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
             }
         }
 
+        let mut finished = Vec::with_capacity(ids.len());
         for id in ids {
-            finish(pool, id).await?;
+            if finish_before(pool, id, vanish_created_at).await? {
+                finished.push(id.clone());
+            } else {
+                tracing::debug!(
+                    activity_prefix = %id.chars().take(8).collect::<String>(),
+                    "Keeping Live Activity updated after the vanish; it is newer state"
+                );
+            }
         }
 
-        let mut removed = ids.len() as u64;
+        let mut removed = finished.len() as u64;
         if !binding_keys.is_empty() {
             let mut conn = conn(pool).await?;
             for key in &binding_keys {
@@ -851,7 +902,7 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
                 removed += deleted.max(0) as u64;
             }
         }
-        Ok(removed)
+        Ok((removed, finished))
     }
 
     let ids: Vec<String> = {
@@ -896,11 +947,13 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
         if pending.is_empty() {
             break;
         }
-        removed += finish_batch(pool, &pending, owner).await?;
+        let (batch_removed, finished) =
+            finish_batch(pool, &pending, owner, vanish_created_at).await?;
+        removed += batch_removed;
         let mut conn = conn(pool).await?;
         let mut invocation = FINALIZE_OWNER_SCRIPT.prepare_invoke();
         invocation.key(format!("{OWNER_PREFIX}{owner}"));
-        for id in &pending {
+        for id in &finished {
             invocation.arg(id);
         }
         let left: Vec<String> = invocation

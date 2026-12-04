@@ -16,7 +16,7 @@ pub const ACTIVE_PREFIX: &str = "notification_active:";
 /// `{prefix}{pubkey}:{session-id}`.
 pub const SESSION_KEY_PREFIX: &str = "notification_activity_session:";
 /// Expiring admission index of an account's retained sessions.
-const SESSIONS_INDEX_PREFIX: &str = "notification_activity_sessions:";
+pub(crate) const SESSIONS_INDEX_PREFIX: &str = "notification_activity_sessions:";
 /// Visit generation a notification was first attempted under, per account and
 /// work identity: `{prefix}{pubkey}:{identity-hash}`.
 const WORK_GENERATION_PREFIX: &str = "notification_work_generation:";

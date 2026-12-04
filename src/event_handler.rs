@@ -568,20 +568,23 @@ const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
 /// provides. A crash mid-purge, a purge error, or a failure while recording
 /// the completion all leave the event unclaimed, so the next replay retries
 /// the idempotent purge; only a purge that finished ever suppresses the
-/// event. Taking the gate also writes the durable deletion record, stamped
-/// with the vanish's publication instant, before the purge runs — so
-/// pre-deletion writes racing the purge on another replica are dropped
-/// rather than landing between the purge's walk and its completion — and
-/// completing the purge raises the record to the finish time. The record is
-/// never cleared: older vanish events — a different id fetched after the
-/// account re-registered — are claimed and skipped instead of purging the
-/// re-registered data, the notify-list replacement consults it so relay
-/// replays cannot rebuild the deleted account's bells, and a same-key
+/// event. Passing the gate's stale check writes the durable deletion record
+/// immediately — before the probe and the budgets decide anything else, so
+/// an empty-account admission and a rate-denied deferral fence the account's
+/// history too — stamped with the vanish's publication instant clamped to the
+/// current Redis time, so pre-deletion writes racing the purge on another
+/// replica are dropped rather than landing between the purge's walk and its
+/// completion, and completing the purge raises the record to the finish time.
+/// The record is never cleared: older vanish events — a different id fetched
+/// after the account re-registered — are claimed and skipped instead of
+/// purging the re-registered data, the notify-list replacement consults it so
+/// relay replays cannot rebuild the deleted account's bells, and a same-key
 /// account that re-registers works again through any write published after
-/// the record. The gate additionally skips repeat vanishes only for an
-/// account whose probed families are all empty, and rate-limits purges
-/// globally counting only admitted ones — see `gate_account_purge` for the
-/// exact rules.
+/// the record. The purge runs for every admitted vanish — empty accounts on
+/// the sweep budget, accounts with state on the real-deletion budget — and
+/// keeps any family whose stored instant postdates the vanish, so a deletion
+/// fetched late cannot delete a restore; see `gate_account_purge` and
+/// `purge_account` for the exact rules.
 async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_ACCOUNT_DELETE);
 
@@ -643,13 +646,6 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
             );
             return Ok(());
         }
-        redis_store::AccountPurgeGate::RecentlyPurged => {
-            debug!(
-                event_id = %event.id, pubkey = %event.pubkey,
-                "Skipping repeat vanish; the recent purge left nothing to purge"
-            );
-            return Ok(());
-        }
         redis_store::AccountPurgeGate::RateLimited => {
             // Deliberately unclaimed: the listener's hourly vanish refetch,
             // every relay reconnect, and every restart all re-fetch the same
@@ -663,7 +659,13 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
         }
     }
 
-    match crate::account_purge::purge_account(&state.redis_pool, &event.pubkey).await {
+    match crate::account_purge::purge_account(
+        &state.redis_pool,
+        &event.pubkey,
+        event.created_at.as_secs(),
+    )
+    .await
+    {
         Ok(summary) => {
             // Record completion before reporting success: if this fails the
             // event stays unclaimed, and the next replay — not this replica
@@ -2232,13 +2234,28 @@ async fn send_notification_trigger_to_user(
             state.settings.service.processed_event_ttl_secs,
         ) => claim_result?
     };
-    let Some(recipient_claim) = recipient_claim else {
-        trace!(
-            event_id = %event_id,
-            target_pubkey = %target_pubkey,
-            "Skipping recipient already claimed for this event"
-        );
-        return Ok(());
+    let recipient_claim = match recipient_claim {
+        redis_store::RecipientEventClaimOutcome::Claimed(claim) => claim,
+        redis_store::RecipientEventClaimOutcome::AlreadyClaimed => {
+            trace!(
+                event_id = %event_id,
+                target_pubkey = %target_pubkey,
+                "Skipping recipient already claimed for this event"
+            );
+            return Ok(());
+        }
+        // The claim script refused a deleted, unre-registered recipient: no
+        // claim was taken, so the coalescing ingest below never runs either,
+        // and the deleted account accumulates no per-recipient state from
+        // content arriving after its purge.
+        redis_store::RecipientEventClaimOutcome::DeletedAccount => {
+            debug!(
+                event_id = %event_id,
+                target_pubkey = %target_pubkey,
+                "Skipping delivery state for a deleted recipient"
+            );
+            return Ok(());
+        }
     };
 
     // Carry the generation retained before preflight into the atomic ingest.
@@ -3197,7 +3214,7 @@ mod tests {
         .unwrap();
         assert_eq!(stored_preferences, expected_preferences);
 
-        preferences::delete_user_preferences(&pool, &user.public_key().to_hex())
+        preferences::delete_user_preferences(&pool, &user.public_key().to_hex(), u64::MAX)
             .await
             .unwrap();
     }
@@ -3258,7 +3275,7 @@ mod tests {
         redis_store::remove_token(&pool, &current_owner.public_key(), &token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &first_user.public_key().to_hex())
+        preferences::delete_user_preferences(&pool, &first_user.public_key().to_hex(), u64::MAX)
             .await
             .unwrap();
     }
@@ -3538,7 +3555,7 @@ mod tests {
         redis_store::remove_token(&pool, &user.public_key(), &token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &user_hex)
+        preferences::delete_user_preferences(&pool, &user_hex, u64::MAX)
             .await
             .unwrap();
     }
@@ -3607,7 +3624,7 @@ mod tests {
         redis_store::remove_token(&pool, &user.public_key(), &token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &user_hex)
+        preferences::delete_user_preferences(&pool, &user_hex, u64::MAX)
             .await
             .unwrap();
     }
@@ -3813,10 +3830,10 @@ mod tests {
             "the deletion record stays after a restore, guarding the account's replayed history"
         );
 
-        redis_store::remove_notify_subscriptions(&pool, &user.public_key())
+        redis_store::remove_notify_subscriptions(&pool, &user.public_key(), u64::MAX)
             .await
             .unwrap();
-        redis_store::remove_notify_subscriptions(&pool, &other.public_key())
+        redis_store::remove_notify_subscriptions(&pool, &other.public_key(), u64::MAX)
             .await
             .unwrap();
     }
@@ -4115,6 +4132,310 @@ mod tests {
             .arg(record_key)
             .query_async(&mut *conn)
             .await;
+    }
+
+    /// A vanish fetched from history after the account re-registered purges
+    /// only what predates the deletion: the purge compares each family's
+    /// stored instant — the registration fence for tokens, the preference
+    /// version, the bell list's stamp — with the vanish's publication
+    /// instant, so the deletion being honored late cannot delete the newer
+    /// restore.
+    #[tokio::test]
+    async fn a_historical_vanish_cannot_delete_a_newer_restore() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("late-vanish-{user_hex}");
+        let service = Keys::generate();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // The account re-registers while the deletion sits unfetched on a
+        // relay — the vanish below was published before this registration,
+        // but the service never saw it.
+        let restore = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 10),
+        );
+        route_event(&state, &restore, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "the restore registration applies before the deletion is ever seen"
+        );
+
+        // The vanish was published forty seconds before the restore but only
+        // now arrives through the historical fetch. Its gate sees no record
+        // and runs the purge — with the vanish's publication instant, so the
+        // registration fence postdating it keeps the restore alive.
+        let historical = vanish_event_created_at(&user, true, Timestamp::from(now - 50));
+        route_event(&state, &historical, EventContext::Historical, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a historical vanish must not delete a registration newer than the deletion"
+        );
+
+        // The record now stands for the historical deletion: its own replays
+        // are subsumed, and pre-deletion writes arriving after it are
+        // dropped by the write scripts.
+        route_event(
+            &state,
+            &historical,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "the historical vanish's replay stays suppressed"
+        );
+        let stale = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": format!("stale-{user_hex}"),
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 60),
+        );
+        route_event(&state, &stale, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a pre-deletion registration arriving after the historical vanish is dropped"
+        );
+
+        // A genuine second deletion — newer than everything — still purges.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
+        route_event(&state, &second, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a genuinely newer vanish still purges the restore"
+        );
+
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(format!("dedup:{}", historical.id.to_hex()))
+            .del(format!("dedup:{}", second.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// A like arriving after the purge accumulates no delivery state for the
+    /// deleted account: the recipient claim script refuses a recipient with
+    /// a deletion record and no device tokens — inside the same atomic
+    /// script that would take the claim — so neither the per-recipient claim
+    /// nor the coalescing ingest behind it can name the deleted pubkey.
+    #[tokio::test]
+    async fn content_after_the_purge_writes_no_delivery_state_for_the_deleted_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("post-purge-like-{user_hex}");
+        let actor = Keys::generate();
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let now = Timestamp::now().as_secs();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now - 10));
+        route_event(&state, &vanish, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the vanish purged the account"
+        );
+
+        // Someone likes the deleted account's video. The handler would claim
+        // `dedup:{like}:{user}` and ingest a coalescing group before ever
+        // consulting the tokens; the claim script must refuse first.
+        let video_event_id = "d".repeat(64);
+        let address = format!("34236:{user_hex}:their-vine");
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::parse(["e", video_event_id.as_str()]).unwrap())
+            .tag(Tag::parse(["a", address.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .custom_created_at(Timestamp::from(now))
+            .sign_with_keys(&actor)
+            .unwrap();
+        route_event(&state, &like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            !key_exists(&pool, &format!("dedup:{}:{user_hex}", like.id.to_hex())).await,
+            "no per-recipient claim may be written for a deleted account"
+        );
+        assert!(
+            !key_exists(&pool, &format!("coalesce:disp:{}:{user_hex}", like.id.to_hex()))
+                .await,
+            "no coalescing disposition may be written for a deleted account"
+        );
+        let mut conn = pool.get().await.expect("redis connection");
+        let groups: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("coalesce:g:*:{user_hex}*"))
+            .query_async(&mut *conn)
+            .await
+            .expect("coalesce group scan");
+        drop(conn);
+        assert!(
+            groups.is_empty(),
+            "no coalescing group may be created for a deleted account"
+        );
+
+        // The handler drops a tokenless recipient before the claim, so the
+        // routed asserts above cannot tell whether the claim script's own
+        // guard fired; probe the script directly — it is the atomic gate that
+        // closes the mid-delivery race, where the token check above has
+        // already passed and the deletion lands between it and the claim.
+        let outcome = redis_store::try_claim_recipient_event(
+            &pool,
+            &like.id,
+            &user.public_key(),
+            3600,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            redis_store::RecipientEventClaimOutcome::DeletedAccount,
+            "the claim script itself must refuse a deleted, unre-registered recipient"
+        );
+
+        // The refusal keys off the tokens, not the record alone: once the
+        // account re-registers, claims work again.
+        let restore = EventBuilder::new(Kind::from(3079), "restore")
+            .custom_created_at(Timestamp::from(now + 10))
+            .sign_with_keys(&user)
+            .unwrap();
+        let payload = crate::crypto::TokenPayload {
+            timezone: None,
+            token: token.clone(),
+            direct_message_routing: None,
+            timezone_offset_minutes: Some(awake_test_offset()),
+            campaign_target_types: None,
+            platform: None,
+            install_channel: None,
+            app_version: None,
+        };
+        let outcome = redis_store::apply_device_registration(&pool, &restore, &payload, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, redis_store::DeviceControlOutcome::Applied { .. }),
+            "the re-registration restores the account"
+        );
+        // The re-registered account claims again through the same script.
+        let outcome = redis_store::try_claim_recipient_event(
+            &pool,
+            &like.id,
+            &user.public_key(),
+            3600,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                redis_store::RecipientEventClaimOutcome::Claimed(_)
+            ),
+            "a re-registered account claims deliveries again"
+        );
+        if let redis_store::RecipientEventClaimOutcome::Claimed(claim) = outcome {
+            redis_store::release_recipient_event_claim(&pool, &claim)
+                .await
+                .unwrap();
+        }
+        let second_like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::parse(["e", video_event_id.as_str()]).unwrap())
+            .tag(Tag::parse(["a", address.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .custom_created_at(Timestamp::from(now + 20))
+            .sign_with_keys(&actor)
+            .unwrap();
+        route_event(&state, &second_like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        // The claim is taken and released again once the like is buffered
+        // into its coalescing group — the enduring proof is the ingest
+        // disposition, which for the deleted account above was never
+        // written.
+        assert!(
+            key_exists(&pool, &format!("coalesce:disp:{}:{user_hex}", second_like.id.to_hex()))
+                .await,
+            "a re-registered account accumulates delivery state again"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.expect("redis connection");
+        let group_keys: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("coalesce:*:*:{user_hex}*"))
+            .query_async(&mut *conn)
+            .await
+            .expect("coalesce key scan");
+        let mut cleanup = redis::pipe();
+        cleanup.atomic();
+        cleanup
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(format!("dedup:{}:{user_hex}", second_like.id.to_hex()))
+            .del(format!("coalesce:disp:{}:{user_hex}", second_like.id.to_hex()));
+        for key in group_keys {
+            cleanup.del(key);
+        }
+        let _: redis::RedisResult<i64> = cleanup.query_async(&mut *conn).await;
     }
 
     /// The Live Activity route of the same gate: a pre-deletion card
@@ -7178,7 +7499,7 @@ mod tests {
             .unwrap();
 
         assert!(mock_sender.get_sent_messages().is_empty());
-        preferences::delete_user_preferences(&pool, &recipient.to_hex())
+        preferences::delete_user_preferences(&pool, &recipient.to_hex(), u64::MAX)
             .await
             .unwrap();
         redis_store::remove_token(&pool, &recipient, &fcm_token)
@@ -8579,7 +8900,7 @@ mod tests {
         redis_store::remove_token(&pool, &watcher.public_key(), &fcm_token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &watcher.public_key().to_hex())
+        preferences::delete_user_preferences(&pool, &watcher.public_key().to_hex(), u64::MAX)
             .await
             .unwrap();
         let mut conn = pool.get().await.unwrap();

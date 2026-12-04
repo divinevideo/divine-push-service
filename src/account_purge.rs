@@ -93,25 +93,31 @@
 //! late-arriving card's membership from being deleted out from under it.
 //!
 //! The handler runs the purge under the per-account in-progress lock of
-//! `redis_store::gate_account_purge`, which bounds how often one signer can
-//! force the keyspace walks, rejects vanish events older than the recorded
-//! deletion, probes the account-scoped families before *every* admission —
-//! so a vanish for an account with nothing in them is claimed and skipped
-//! without ever reaching the keyspace walks, whatever key minted the event
-//! — and enforces a global hourly budget — counting only admitted purges —
-//! against a flood of fresh keys; it
-//! releases itself if a replica dies mid-purge. The durable deletion record
+//! `redis_store::gate_account_purge`, which rejects vanish events older than
+//! the recorded deletion, probes the account-scoped families before *every*
+//! admission to decide which hourly budget the purge bills, and enforces two
+//! global hourly budgets — counting only admitted purges — against a flood of
+//! fresh keys; it releases itself if a replica dies mid-purge. A probe-empty
+//! account still purges — the scan-swept families are reachable only through
+//! the purge's keyspace scans — but it bills the sweep budget, so a flood
+//! from fresh keys cannot starve real deletions. The durable deletion record
 //! (`account_purge:tombstone:{blake3(pubkey)}`, keyed on a
 //! preimage-resistant hash because it never expires and must not retain the
-//! raw pubkey the account asked to forget) is written when the purge starts
-//! and stamped with the purge's completion when it finishes, and it is never
+//! raw pubkey the account asked to forget) is written the moment a vanish
+//! passes the stale check and stamped with the purge's completion when it
+//! finishes, and it is never
 //! cleared: the notify-list replacement consults it so relay replays cannot
 //! rebuild the deleted account's bells, the vanish gate consults it so a
 //! stale distinct vanish cannot purge a re-registered account, the write
-//! scripts consult it to drop late pre-deletion writes, and a same-key account that
+//! scripts consult it to drop late pre-deletion writes, the recipient claim
+//! consults it so content arriving after a purge accumulates no delivery
+//! state, and a same-key account that
 //! re-registers works again through any write published after the record —
-//! its replayed pre-deletion history stays dropped. See `gate_account_purge`
-//! and `handle_account_deletion` for the full claim lifecycle.
+//! its replayed pre-deletion history stays dropped. The purge itself receives
+//! the vanish's publication instant and keeps any family whose stored
+//! instant postdates it, so a deletion fetched late cannot delete a restore.
+//! See `gate_account_purge` and `handle_account_deletion` for the full claim
+//! lifecycle.
 
 use crate::activity;
 use crate::coalesce;
@@ -152,20 +158,39 @@ pub struct PurgeSummary {
 
 /// Removes every account-scoped key the push service holds for `pubkey`.
 ///
+/// `vanish_created_at` is the publication instant of the vanish event being
+/// honored. Each stateful family keeps the instant of the write that last
+/// applied it — the registration fence for tokens, the preference version,
+/// the bell list's ordering stamp, the Live Activity's `last_at` — and a
+/// family whose stored instant postdates the vanish is *newer* state: a
+/// historical vanish fetched after the account re-registered must not
+/// delete the restore, and a live signer's write landing while the purge
+/// runs is kept the same way. Families with no per-write instant (delivery
+/// budgets, activity state, coalescing, claims, the orphan walk) are
+/// removed unconditionally: they are bookkeeping with their own TTLs, not
+/// restores.
+///
 /// Idempotent: keys that are already gone are simply gone, so a replayed or
 /// concurrent purge produces the same end state.
-pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<PurgeSummary> {
+pub async fn purge_account(
+    pool: &RedisPool,
+    pubkey: &PublicKey,
+    vanish_created_at: u64,
+) -> Result<PurgeSummary> {
     let owner = pubkey.to_hex();
     // Tokens go first: with the registered devices gone, no delivery path can
     // route to the account while the rest of the purge runs. Live Activities
     // carry their own FCM tokens outside `user_tokens`, so they end next for
-    // the same reason.
-    let tokens = redis_store::remove_account_tokens(pool, pubkey).await?;
-    let live_activities = live_activity::store::purge_owner(pool, &owner).await?;
-    let preferences = preferences::delete_user_preferences(pool, &owner).await?;
+    // the same reason. Both compare the family's stored instant with the
+    // vanish: a post-vanish registration or card is a restore, not residue.
+    let tokens = redis_store::remove_account_tokens(pool, pubkey, vanish_created_at).await?;
+    let live_activities =
+        live_activity::store::purge_owner(pool, &owner, vanish_created_at).await?;
+    let preferences = preferences::delete_user_preferences(pool, &owner, vanish_created_at).await?;
     let delivery_state = notification_delivery::delete_delivery_state(pool, pubkey).await?;
     let activity_state = activity::delete_account_state(pool, pubkey).await?;
-    let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey).await?;
+    let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at)
+        .await?;
     let coalescing = coalesce::purge_recipient_state(pool, pubkey).await?;
     let delivery_claims = redis_store::delete_recipient_delivery_claims(pool, pubkey).await?;
     let author_claims = redis_store::delete_author_delivery_claims(pool, pubkey).await?;

@@ -332,22 +332,52 @@ pub async fn set_user_preferences(
 ///
 /// Part of the account-deletion purge; also used by tests for cleanup.
 /// Returns the number of keys removed.
-pub async fn delete_user_preferences(pool: &RedisPool, pubkey: &str) -> Result<u64> {
+pub async fn delete_user_preferences(
+    pool: &RedisPool,
+    pubkey: &str,
+    vanish_created_at: u64,
+) -> Result<u64> {
+    static DELETE_SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            -- A preference snapshot published after the vanish is newer
+            -- state: a historical vanish fetched after the account
+            -- re-registered must not delete the restore, and the version
+            -- key carries the snapshot's zero-padded publication instant as
+            -- its first twenty characters. The check, the version removal,
+            -- and the preference and consent removal are one script so a
+            -- snapshot racing the purge cannot be deleted out from under its
+            -- own restore either way.
+            local deleted = 0
+            local version = redis.call('GET', KEYS[1])
+            if version then
+              local applied_at = tonumber(version:sub(1, 20))
+              if applied_at and applied_at > tonumber(ARGV[1]) then
+                return 0
+              end
+              deleted = deleted + redis.call('DEL', KEYS[1])
+            end
+            deleted = deleted + redis.call('DEL', KEYS[2], KEYS[3])
+            return deleted
+            "#,
+        )
+    });
+
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let deleted: Vec<i64> = redis::pipe()
-        .atomic()
-        .del(build_preferences_key(pubkey))
-        .del(build_preference_version_key(pubkey))
-        .del(build_campaign_consent_key(pubkey))
-        .query_async(&mut *conn)
+    let deleted: i64 = DELETE_SCRIPT
+        .key(build_preference_version_key(pubkey))
+        .key(build_preferences_key(pubkey))
+        .key(build_campaign_consent_key(pubkey))
+        .arg(vanish_created_at)
+        .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
 
-    Ok(deleted.iter().sum::<i64>().max(0) as u64)
+    Ok(deleted.max(0) as u64)
 }
 
 #[cfg(test)]

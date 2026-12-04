@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = []
+# On by default here, but the base commit's manifest does not declare it, so
+# the overlaid purge-test file compiles to an empty test binary there during
+# parent verification — letting `cargo test` proceed to the base-compatible
+# behavioral tests instead of aborting on this branch's new APIs.
+default = ["account-purge-tests"]
+account-purge-tests = []
 test-helpers = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

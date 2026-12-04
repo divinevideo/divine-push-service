@@ -592,8 +592,7 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
     }
 }
 
-/// Removes every device token registered for an account, including each
-/// token's entries in the shared per-device hashes.
+/// Removes the account's device tokens that predate the vanish.
 ///
 /// Part of the account-deletion purge (`account_purge`), not a device event:
 /// unlike a kind 3080 deregistration this does not touch the
@@ -601,46 +600,126 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
 /// replayed device event fenced after the purge, and they expire on their own
 /// within the replay horizon.
 ///
-/// The read and the removal are one Lua script, not a read followed by a
-/// pipeline: a kind-3079 registration landing between the two would add its
-/// token to the set after the read but lose it to the set's `DEL`, leaving
-/// the new registration's `token_to_pubkey` entry and per-device metadata
-/// behind with no set membership to index them. Each shared entry is also
-/// guarded by ownership, so a token whose `token_to_pubkey` names a different
-/// owner keeps that owner's mapping and metadata even if corrupt state left
-/// it in this set.
+/// A token whose registration fence postdates the vanish is kept: a
+/// historical vanish fetched after the account re-registered must not delete
+/// the restore, and a registration landing while the purge runs is either
+/// dropped by the device script's deletion-record check or is exactly such a
+/// restore. The fence key is the blake3 of the token, so the keep-or-remove
+/// decision is made in Rust and the removal list applied atomically; each
+/// shared entry is guarded by ownership, so a token whose `token_to_pubkey`
+/// names a different owner keeps that owner's mapping and metadata even if
+/// corrupt state left it in this set.
 ///
 /// Orphaned shared entries — a `token_to_pubkey` field for this account with
-/// no matching set membership — are outside this function's reach by design:
-/// finding them means walking the shared hashes field by field, which is
-/// O(total devices) per purge. Every writer of these hashes keeps the set
-/// membership and the hash fields in one atomic script, so a purge can no
-/// longer orphan a token; see the account-deletion kept list in
-/// `src/account_purge.rs` for the boundary.
-pub async fn remove_account_tokens(pool: &RedisPool, pubkey: &PublicKey) -> Result<usize> {
+/// no matching set membership — are removed by
+/// [`remove_orphan_device_state`] instead, which walks the shared hashes.
+pub async fn remove_account_tokens(
+    pool: &RedisPool,
+    pubkey: &PublicKey,
+    vanish_created_at: u64,
+) -> Result<usize> {
     static REMOVE_ACCOUNT_TOKENS_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
         Script::new(
             r#"
-            local tokens = redis.call('SMEMBERS', KEYS[1])
-            for _, token in ipairs(tokens) do
-              if redis.call('HGET', KEYS[2], token) == ARGV[1] then
-                redis.call('HDEL', KEYS[2], token)
-                redis.call('ZREM', KEYS[3], token)
-                for i = 4, #KEYS do redis.call('HDEL', KEYS[i], token) end
+            -- The tokens to remove arrive precomputed: a token's fence key is
+            -- the blake3 of the token, which Lua cannot compute, so the
+            -- keep-or-remove decision is made in Rust from the registration
+            -- fence's instant. A registration published after the vanish is a
+            -- live signer's restore and is not in the list; a registration
+            -- landing after this decision is dropped by the device script's
+            -- deletion-record check or is a restore the same way. Each shared
+            -- entry is still guarded by ownership, and a token removed from
+            -- the set by a concurrent deregistration is a no-op here.
+            local removed = 0
+            for i = 2, #ARGV do
+              local token = ARGV[i]
+              if redis.call('SREM', KEYS[1], token) == 1 then
+                removed = removed + 1
+                if redis.call('HGET', KEYS[2], token) == ARGV[1] then
+                  redis.call('HDEL', KEYS[2], token)
+                  redis.call('ZREM', KEYS[3], token)
+                  for j = 4, #KEYS do redis.call('HDEL', KEYS[j], token) end
+                end
               end
             end
-            redis.call('DEL', KEYS[1])
-            return #tokens
+            return removed
             "#,
         )
     });
+
+    // Tokens whose registration fence postdates the vanish are newer state —
+    // a re-registration that a historical vanish fetched late must not
+    // delete. The fence lives about seven days past the registration, and a
+    // vanish older than the replay horizon never reaches this purge, so a
+    // post-vanish registration always still has one; a missing fence means
+    // the registration predates the horizon and is safe to remove.
+    let tokens: Vec<String> = {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        redis::cmd("SMEMBERS")
+            .arg(build_user_tokens_key(pubkey))
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?
+    };
+    if tokens.is_empty() {
+        return Ok(0);
+    }
+
+    let fence_at = |fence: Option<String>| -> Option<u64> {
+        fence.and_then(|value| {
+            serde_json::from_str::<serde_json::Value>(&value)
+                .ok()?
+                .get("at")?
+                .as_str()?
+                .parse()
+                .ok()
+        })
+    };
+
+    let mut to_remove = Vec::with_capacity(tokens.len());
+    {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut fences = redis::pipe();
+        for token in &tokens {
+            fences.get(format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ));
+        }
+        let fences: Vec<Option<String>> = fences
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        drop(conn);
+
+        for (token, fence) in tokens.iter().zip(fences) {
+            if fence_at(fence).is_some_and(|at| at > vanish_created_at) {
+                tracing::debug!(
+                    token_prefix = %token.chars().take(8).collect::<String>(),
+                    "Keeping device registered after the vanish; it is newer state"
+                );
+                continue;
+            }
+            to_remove.push(token.clone());
+        }
+    }
+    if to_remove.is_empty() {
+        return Ok(0);
+    }
 
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let removed: i64 = REMOVE_ACCOUNT_TOKENS_SCRIPT
+    let mut invocation = REMOVE_ACCOUNT_TOKENS_SCRIPT.prepare_invoke();
+    invocation
         .key(build_user_tokens_key(pubkey))
         .key(TOKEN_TO_PUBKEY_HASH)
         .key(STALE_TOKENS_ZSET)
@@ -649,7 +728,12 @@ pub async fn remove_account_tokens(pool: &RedisPool, pubkey: &PublicKey) -> Resu
         .key(TOKEN_CAMPAIGN_TARGET_TYPES_HASH)
         .key(TOKEN_RELEASE_METADATA_HASH)
         .key(TOKEN_DM_ROUTING_OWNERS_HASH)
-        .arg(pubkey.to_hex())
+        .arg(pubkey.to_hex());
+    for token in &to_remove {
+        invocation.arg(token);
+    }
+
+    let removed: i64 = invocation
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
@@ -978,6 +1062,11 @@ const ACCOUNT_PURGE_TOMBSTONE_PREFIX: &str = "account_purge:tombstone:";
 /// across every replica. The window is one hour; the limit is
 /// `service.account_purge_max_per_hour`.
 const ACCOUNT_PURGE_RATE_KEY: &str = "account_purge:rate";
+/// Global fixed-window counter of admitted purges for accounts the gate's
+/// probe found empty of direct state — the budget a flood of vanish events
+/// from fresh keys bills, so it cannot consume the budget real deletions
+/// need. Same window, same limit setting, separate counter.
+const ACCOUNT_PURGE_SWEEP_RATE_KEY: &str = "account_purge:sweep_rate";
 
 /// The account-deletion record key for a pubkey.
 ///
@@ -1125,12 +1214,7 @@ pub enum AccountPurgeGate {
     /// after the account re-registered — from purging the re-registered
     /// data.
     SubsumedVanish,
-    /// The account holds nothing in any probed account-scoped family —
-    /// not even the ordering stamp an applied empty bell list writes —
-    /// so there is nothing for the purge's keyspace scans to find. The
-    /// event is claimed, so replays stop re-checking it.
-    RecentlyPurged,
-    /// The global hourly purge budget is exhausted. The event is left
+    /// A global hourly purge budget is exhausted. The event is left
     /// unclaimed so the next fetch retries it when budget frees up.
     RateLimited,
 }
@@ -1141,7 +1225,6 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
         1 => Ok(AccountPurgeGate::AlreadyCompleted),
         2 => Ok(AccountPurgeGate::InProgress),
         3 => Ok(AccountPurgeGate::SubsumedVanish),
-        4 => Ok(AccountPurgeGate::RecentlyPurged),
         5 => Ok(AccountPurgeGate::RateLimited),
         other => Err(ServiceError::Internal(format!(
             "account purge gate returned unknown code {other}"
@@ -1164,12 +1247,15 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   crash story is expiry: a lock left by a crashed replica releases
 ///   itself, and a replay retries once it has.
 /// - `account_purge:tombstone:{blake3(pubkey)}` is the deletion record, and
-///   it is never cleared. It is written when a purge *starts* — stamped with
-///   the vanish's `created_at` clamped to the current Redis time, so an
+///   it is never cleared. It is written the moment a vanish passes the
+///   stale check — before the probe and the budgets, so an empty-account
+///   admission and a rate-denied deferral fence the account's history too —
+///   stamped with the vanish's `created_at` clamped to the current Redis
+///   time, so an
 ///   event dated into the allowed future skew cannot leave the record in
 ///   the future and stall a live signer's restores, minus one second so the
 ///   event's own replay after a failed purge is not subsumed by its own
-///   record — and bumped to the Redis server time when the purge
+///   record. It is bumped to the Redis server time when the purge
 ///   completes. Never clearing it is
 ///   what keeps every guard honest at once: a vanish event whose
 ///   `created_at` is not newer than the record asks for a deletion that
@@ -1182,29 +1268,46 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   fences the cross-replica race: a pre-deletion write processed while the
 ///   purge runs sees the record and is dropped, instead of landing between
 ///   the purge's walk and its completion and surviving with no TTL.
-/// - "Nothing to purge" is probed before *every* admission, not only after a
-///   recent one: the purge runs several full-keyspace scans, so a flood of
-///   vanish events from fresh keys must never be admitted to them. A vanish
-///   for an account whose probed families are all empty is claimed and
-///   skipped — the probe is a handful of O(1) `EXISTS` calls, so a flood
-///   costs one gate script per event and nothing more — while an account
-///   that re-registered without a device token — through a Live Activity
-///   registration, a preference update, or a notify list — still has state
-///   in the other families and a genuinely newer vanish still purges it.
-///   The probe list is every account-scoped family without its own TTL —
-///   tokens, preferences, campaign consent, the bell list and its ordering
-///   stamp (an applied empty list writes the stamp too), the reverse
-///   watcher index, and Live Activities; the scan-swept families all carry
-///   their own TTLs, so a skip cannot strand unbounded state.
-/// - `account_purge:rate` is a global fixed-window counter, because the
-///   per-account rules do not bound a signer with unlimited fresh pubkeys:
-///   without it, one attacker can force unbounded keyspace walks and stall
-///   the single-threaded handler. Only *admitted* purges are counted — the
-///   check precedes the increment — so a sustained flood of denials cannot
-///   saturate the window and starve real deletions; a denied event is one
-///   O(1) gate script and is left unclaimed, so the next fetch — the
-///   listener's hourly refetch, a relay reconnect, or a restart — retries
-///   it; the thirty-day fetch window gives it ample retries.
+/// - The deletion record is written the moment a vanish passes the stale
+///   check — before the probe and the budgets, so *every* outcome below
+///   fences the account's history. An empty-account admission and a
+///   rate-denied deferral are deletion signals exactly like an admitted
+///   purge: without the record, a delayed or replayed pre-deletion
+///   registration, preference snapshot, or bell list would pass the write
+///   gates and rebuild the state the vanish asked to remove, while the
+///   event's own claim (empty admission) or its unclaimed retry window
+///   (deferral) would suppress the only purge replay. The value is the
+///   vanish's instant clamped to the current Redis time — so an event
+///   dated into the allowed future skew cannot leave the record in the
+///   future — minus one second so the event's own replay after a failed
+///   purge is not subsumed by its own record.
+/// - "Nothing to purge" is probed before every admission, and the probe
+///   decides *which* budget the purge bills, not whether it runs: the
+///   purge's keyspace scans are the only way to reach the scan-swept
+///   families — recipient and author delivery claims, coalescing groups,
+///   and state an out-of-band loss can leave behind — so a vanish for a
+///   probe-empty account still runs the full purge and still removes them.
+///   The probe instead keeps a flood of vanish events from *fresh* keys on
+///   the real-deletion budget: an account empty of every direct family
+///   bills the sweep budget, so a fresh-key flood cannot starve real
+///   deletions, while an account that re-registered without a device
+///   token — through a Live Activity registration, a preference update,
+///   or a notify list — still has state and bills the purge budget. The
+///   probe list is every direct account-scoped family, TTL'd ones
+///   included — tokens, preferences, campaign consent, the bell list and
+///   its ordering stamp, the reverse watcher index, Live Activities, the
+///   visit/activity keys, and the delivery budgets and generations.
+/// - `account_purge:rate` and `account_purge:sweep_rate` are two global
+///   fixed-window counters, one budget for purges of accounts with direct
+///   state and one for the probe-empty purges, because the per-account
+///   rules do not bound a signer with unlimited fresh pubkeys: without
+///   them, one attacker can force unbounded keyspace walks and stall the
+///   single-threaded handler. Only admitted purges are counted — the check
+///   precedes the increment — so a sustained flood of denials cannot
+///   saturate either window; a denied event is one O(1) gate script and is
+///   left unclaimed, so the next fetch — the listener's hourly refetch, a
+///   relay reconnect, or a restart — retries it; the thirty-day fetch
+///   window gives it ample retries.
 pub async fn gate_account_purge(
     pool: &RedisPool,
     event_id: &EventId,
@@ -1222,42 +1325,47 @@ pub async fn gate_account_purge(
           redis.call('SET', KEYS[1], '1', 'EX', ARGV[2])
           return 3
         end
-        -- Nothing to purge is probed before every admission: an account
-        -- whose families are all empty is claimed and skipped without ever
-        -- reaching the purge's keyspace scans, whatever key minted the
-        -- event. Every account-scoped family without its own TTL is
-        -- probed, including the bell list's ordering stamp, which an
-        -- applied empty list also writes.
-        if redis.call('EXISTS', KEYS[3]) == 0
-           and redis.call('EXISTS', KEYS[6]) == 0
-           and redis.call('EXISTS', KEYS[7]) == 0
-           and redis.call('EXISTS', KEYS[8]) == 0
-           and redis.call('EXISTS', KEYS[9]) == 0
-           and redis.call('EXISTS', KEYS[10]) == 0
-           and redis.call('EXISTS', KEYS[11]) == 0
-        then
-          redis.call('SET', KEYS[1], '1', 'EX', ARGV[2])
-          return 4
-        end
-        -- Count only admitted purges: a denial is O(1) work, and counting
-        -- it would let a flood of fake vanishes saturate the window.
-        local admitted = tonumber(redis.call('GET', KEYS[5]) or '0')
-        if admitted >= tonumber(ARGV[6]) then return 5 end
-        redis.call('INCR', KEYS[5])
-        if admitted == 0 then redis.call('EXPIRE', KEYS[5], ARGV[5]) end
-        redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[1])
-        -- The deletion record exists from the moment the purge starts: a
-        -- pre-deletion write racing the purge on another replica sees it and
-        -- is dropped, instead of surviving the walk with no TTL. The value
-        -- is the vanish's instant clamped to the current Redis time — an
-        -- event dated into the allowed future skew must not leave the
-        -- record in the future — minus one second so the event's own replay
-        -- after a failed purge is not subsumed by its own record.
+        -- The deletion record is written before any other decision: an
+        -- empty-account admission and a rate-denied deferral must fence the
+        -- account's history exactly like an admitted purge, or a replayed
+        -- pre-deletion write rebuilds state no later purge will remove. The
+        -- instant is clamped to the current Redis time so a future-dated
+        -- event cannot leave the record ahead of the clock, and minus one
+        -- second so the event's own retry is not subsumed.
         local now = redis.call('TIME')
         local started_at = tonumber(ARGV[4])
         if started_at > tonumber(now[1]) then started_at = tonumber(now[1]) end
         if started_at > 0 then started_at = started_at - 1 end
         redis.call('SET', KEYS[4], started_at)
+        -- The probe decides which budget the purge bills, not whether it
+        -- runs: the scan-swept families are reachable only through the
+        -- purge's keyspace scans, so even a probe-empty account must purge.
+        -- Every direct account-scoped family is probed, TTL'd ones
+        -- included, so an account holding only visit or delivery state
+        -- still bills the real-deletion budget.
+        local empty = redis.call('EXISTS', KEYS[3]) == 0
+          and redis.call('EXISTS', KEYS[6]) == 0
+          and redis.call('EXISTS', KEYS[7]) == 0
+          and redis.call('EXISTS', KEYS[8]) == 0
+          and redis.call('EXISTS', KEYS[9]) == 0
+          and redis.call('EXISTS', KEYS[10]) == 0
+          and redis.call('EXISTS', KEYS[11]) == 0
+          and redis.call('EXISTS', KEYS[12]) == 0
+          and redis.call('EXISTS', KEYS[13]) == 0
+          and redis.call('EXISTS', KEYS[14]) == 0
+          and redis.call('EXISTS', KEYS[15]) == 0
+          and redis.call('EXISTS', KEYS[16]) == 0
+          and redis.call('EXISTS', KEYS[17]) == 0
+          and redis.call('EXISTS', KEYS[18]) == 0
+        local budget = KEYS[19]
+        if not empty then budget = KEYS[5] end
+        -- Count only admitted purges: a denial is O(1) work, and counting
+        -- it would let a flood of fake vanishes saturate the window.
+        local admitted = tonumber(redis.call('GET', budget) or '0')
+        if admitted >= tonumber(ARGV[6]) then return 5 end
+        redis.call('INCR', budget)
+        if admitted == 0 then redis.call('EXPIRE', budget, ARGV[5]) end
+        redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[1])
         return 0
     "#;
     let mut conn = pool
@@ -1265,18 +1373,27 @@ pub async fn gate_account_purge(
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
+    let hex = pubkey.to_hex();
     let code: i64 = redis::Script::new(GATE_SCRIPT)
         .key(format!("dedup:{}", event_id.to_hex()))
-        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
+        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, hex))
         .key(build_user_tokens_key(pubkey))
         .key(account_purge_tombstone_key(pubkey))
         .key(ACCOUNT_PURGE_RATE_KEY)
-        .key(format!("user_preferences:{}", pubkey.to_hex()))
-        .key(format!("campaign_consent:{}", pubkey.to_hex()))
+        .key(format!("user_preferences:{}", hex))
+        .key(format!("campaign_consent:{}", hex))
         .key(build_notify_subs_key(pubkey))
-        .key(format!("{}{}", NOTIFY_WATCHERS_PREFIX, pubkey.to_hex()))
-        .key(format!("{}{}", crate::live_activity::store::OWNER_PREFIX, pubkey.to_hex()))
+        .key(format!("{}{}", NOTIFY_WATCHERS_PREFIX, hex))
+        .key(format!("{}{}", crate::live_activity::store::OWNER_PREFIX, hex))
         .key(build_notify_subs_ts_key(pubkey))
+        .key(format!("{}{}", crate::activity::STATE_PREFIX, hex))
+        .key(format!("{}{}", crate::activity::ACTIVE_PREFIX, hex))
+        .key(format!("{}{}", crate::activity::SESSIONS_INDEX_PREFIX, hex))
+        .key(format!("delivery_budget:{}", hex))
+        .key(format!("delivery_dm_budget:{}", hex))
+        .key(format!("delivery_generations:{}", hex))
+        .key(format!("delivery_dm_generations:{}", hex))
+        .key(ACCOUNT_PURGE_SWEEP_RATE_KEY)
         .arg(lock_secs)
         .arg(claim_secs)
         .arg(event_id.to_hex())
@@ -1378,13 +1495,49 @@ pub struct RecipientEventClaim {
     value: String,
 }
 
+/// The outcome of claiming one `(event_id, recipient)` delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecipientEventClaimOutcome {
+    /// The claim was taken; the caller owns it.
+    Claimed(RecipientEventClaim),
+    /// Another delivery already holds the claim.
+    AlreadyClaimed,
+    /// The recipient's account is deleted and has not re-registered. Nothing
+    /// was written.
+    DeletedAccount,
+}
+
 /// Claims one `(event_id, recipient)` delivery before it reaches FCM.
+///
+/// The claim and the coalescing writes behind it exist to suppress duplicate
+/// pushes, and a recipient with no device tokens can never receive one — so
+/// for a recipient whose deletion record stands and who holds no tokens, the
+/// claim is refused inside the same atomic script that would take it. This is
+/// what keeps a like, comment, or mention arriving after a purge from
+/// recreating a per-recipient claim and a coalescing group that name the
+/// deleted pubkey, state the purge has already walked past and — once the
+/// vanish's own claim is complete — no later purge would remove. The refusal
+/// is checked against the tokens, not the record alone, because the record
+/// never expires: a re-registered account holds tokens and claims again
+/// normally, so a restored account keeps receiving and deduplicating pushes.
 pub async fn try_claim_recipient_event(
     pool: &RedisPool,
     event_id: &EventId,
     recipient: &PublicKey,
     ttl_seconds: u64,
-) -> Result<Option<RecipientEventClaim>> {
+) -> Result<RecipientEventClaimOutcome> {
+    const CLAIM_SCRIPT: &str = r#"
+        -- Deleted and not re-registered: no delivery state accumulates.
+        if redis.call('EXISTS', KEYS[2]) == 0
+           and redis.call('GET', KEYS[3])
+        then
+          return 2
+        end
+        if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then
+          return 1
+        end
+        return 0
+    "#;
     let mut conn = pool
         .get()
         .await
@@ -1393,17 +1546,21 @@ pub async fn try_claim_recipient_event(
         key: format!("dedup:{}:{}", event_id.to_hex(), recipient.to_hex()),
         value: Uuid::new_v4().to_string(),
     };
-    let result: Option<String> = redis::cmd("SET")
-        .arg(&claim.key)
+    let code: i64 = redis::Script::new(CLAIM_SCRIPT)
+        .key(&claim.key)
+        .key(build_user_tokens_key(recipient))
+        .key(account_purge_tombstone_key(recipient))
         .arg(&claim.value)
-        .arg("NX")
-        .arg("EX")
         .arg(ttl_seconds)
-        .query_async(&mut *conn)
+        .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
 
-    Ok(result.map(|_| claim))
+    Ok(match code {
+        1 => RecipientEventClaimOutcome::Claimed(claim),
+        2 => RecipientEventClaimOutcome::DeletedAccount,
+        _ => RecipientEventClaimOutcome::AlreadyClaimed,
+    })
 }
 
 /// Releases a claim only if it is still owned by this delivery attempt.
@@ -1450,14 +1607,22 @@ pub async fn delete_recipient_delivery_claims(
 /// Deletes the delivery claims where the deleted account is the *author*.
 ///
 /// Part of the account-deletion purge. A video-coordinate claim names the
-/// author as its `owner` segment — `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}`
-/// — and can live as long as the coordinate's one-year TTL, so it is a
-/// per-pubkey identifier the account asked to have forgotten. Every claim
-/// naming the account as author is removed; the per-recipient claims are
-/// handled by [`delete_recipient_delivery_claims`], and the bare
-/// `dedup:{event-id}` processing claims name no account and stay.
+/// author as its `owner` segment and can live as long as the coordinate's
+/// one-year TTL, so it is a per-pubkey identifier the account asked to have
+/// forgotten. Both shapes are matched: the current
+/// `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` key places the owner
+/// third, and the legacy `dedup:{kind}:{owner}:{d-tag}:{recipient}` key
+/// places it second. Every claim naming the account as author is removed;
+/// the per-recipient claims are handled by
+/// [`delete_recipient_delivery_claims`], and the bare `dedup:{event-id}`
+/// processing claims name no account and stay. Neither glob can reach a key
+/// where the account's hex is a d-tag or a type segment, because both
+/// require segments before the account's and after it.
 pub async fn delete_author_delivery_claims(pool: &RedisPool, author: &PublicKey) -> Result<u64> {
-    delete_keys_matching(pool, &format!("dedup:*:*:{}:*", author.to_hex())).await
+    let hex = author.to_hex();
+    let current = delete_keys_matching(pool, &format!("dedup:*:*:{hex}:*")).await?;
+    let legacy = delete_keys_matching(pool, &format!("dedup:*:{hex}:*")).await?;
+    Ok(current + legacy)
 }
 
 /// Removes the account's orphaned device state: entries in the shared
@@ -1467,54 +1632,82 @@ pub async fn delete_author_delivery_claims(pool: &RedisPool, author: &PublicKey)
 ///
 /// Part of the account-deletion purge. `token_to_pubkey` is a field-per-token
 /// hash shared by every account, so the orphan fields cannot be named
-/// directly: the hash is walked once, the fields whose value is this owner
-/// are collected, and each is removed from `token_to_pubkey` and from every
-/// sibling per-token hash, plus the `stale_tokens` sweep. The walk is one
-/// bounded pass over a hash the sweep keeps pruned, and it runs only for
-/// admitted purges, which the family probe guarantees hold real state.
+/// directly: the hash is walked once with `HSCAN`, the fields whose value is
+/// this owner are collected, and each is removed from `token_to_pubkey` and
+/// from every sibling per-token hash, plus the `stale_tokens` sweep. The
+/// walk pages through the hash instead of loading it with one `HGETALL`, so
+/// a shared hash grown by every account bounds the memory of any one step,
+/// and the number of walks is bounded by the gate's hourly budgets.
+///
+/// The walk keys off `token_to_pubkey` because that mapping is the only
+/// attribution a token has: the registration fence names the raw token only
+/// through its key, which is the blake3 of the token, so it cannot address
+/// the sibling hashes' fields. No writer can produce a metadata-only orphan
+/// — the mapping and the siblings are written by one atomic script — so such
+/// an orphan exists only when the mapping alone was lost, and losing the
+/// mapping loses the attribution with it; that residual is documented in the
+/// account-deletion kept list.
 pub async fn remove_orphan_device_state(pool: &RedisPool, owner: &PublicKey) -> Result<u64> {
     let owner_hex = owner.to_hex();
-    let mut conn = pool
-        .get()
-        .await
-        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let entries: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
-        .arg(TOKEN_TO_PUBKEY_HASH)
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
-    drop(conn);
-
-    let orphans: Vec<String> = entries
-        .into_iter()
-        .filter(|(_, recorded_owner)| *recorded_owner == owner_hex)
-        .map(|(token, _)| token)
-        .collect();
-    if orphans.is_empty() {
-        return Ok(0);
-    }
-
-    let mut removed = 0u64;
-    for token in &orphans {
+    // `HSCAN` pages bound the memory of each roundtrip; the full walk still
+    // covers the hash, the same O(total devices) cost class as the purge's
+    // other keyspace scans, and the gate's budgets bound how often it runs.
+    let mut orphans: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cursor: u64 = 0;
+    loop {
         let mut conn = pool
             .get()
             .await
             .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-        let per_token_removed: Vec<i64> = redis::pipe()
-            .atomic()
-            .hdel(TOKEN_TO_PUBKEY_HASH, token)
-            .hdel(TOKEN_TIMEZONE_OFFSETS_HASH, token)
-            .hdel(TOKEN_TIMEZONE_NAMES_HASH, token)
-            .hdel(TOKEN_CAMPAIGN_TARGET_TYPES_HASH, token)
-            .hdel(TOKEN_RELEASE_METADATA_HASH, token)
-            .hdel(TOKEN_DM_ROUTING_OWNERS_HASH, token)
-            .zrem(STALE_TOKENS_ZSET, token)
+        let (next, fields): (u64, Vec<String>) = redis::cmd("HSCAN")
+            .arg(TOKEN_TO_PUBKEY_HASH)
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(512)
             .query_async(&mut *conn)
             .await
             .map_err(ServiceError::Redis)?;
         drop(conn);
-        removed += per_token_removed
+        for pair in fields.chunks(2) {
+            if pair.len() == 2 && pair[1] == owner_hex {
+                orphans.insert(pair[0].clone());
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        cursor = next;
+    }
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+
+    // One pipeline per bounded chunk of tokens, not one roundtrip per token.
+    let tokens: Vec<String> = orphans.into_iter().collect();
+    let mut removed = 0u64;
+    for chunk in tokens.chunks(64) {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for token in chunk {
+            pipe.hdel(TOKEN_TO_PUBKEY_HASH, token)
+                .hdel(TOKEN_TIMEZONE_OFFSETS_HASH, token)
+                .hdel(TOKEN_TIMEZONE_NAMES_HASH, token)
+                .hdel(TOKEN_CAMPAIGN_TARGET_TYPES_HASH, token)
+                .hdel(TOKEN_RELEASE_METADATA_HASH, token)
+                .hdel(TOKEN_DM_ROUTING_OWNERS_HASH, token)
+                .zrem(STALE_TOKENS_ZSET, token);
+        }
+        let removed_in_chunk: Vec<i64> = pipe
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        drop(conn);
+        removed += removed_in_chunk
             .into_iter()
             .map(|n| n.max(0) as u64)
             .sum::<u64>();
@@ -2062,10 +2255,33 @@ pub async fn replace_notify_subscriptions(
 pub async fn remove_notify_subscriptions(
     pool: &RedisPool,
     subscriber: &PublicKey,
+    vanish_created_at: u64,
 ) -> Result<u64> {
     static REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
         Script::new(
             r#"
+            -- A bell list applied after the vanish is newer state: its
+            -- ordering stamp carries the list's publication instant, and a
+            -- historical vanish fetched after the account re-registered must
+            -- not delete the restore. The check runs inside the same script
+            -- as the removal, so a list racing the purge cannot be deleted
+            -- out from under its own restore either way. A stamp from an
+            -- earlier build is a bare timestamp with no event id, and a
+            -- missing stamp predates the stamp's introduction; both are
+            -- older state and safe to remove.
+            local stamp = redis.call('GET', KEYS[2])
+            if stamp then
+              local sep = string.find(stamp, ':')
+              local applied_at
+              if sep then
+                applied_at = tonumber(stamp:sub(1, sep - 1))
+              else
+                applied_at = tonumber(stamp)
+              end
+              if applied_at and applied_at > tonumber(ARGV[4]) then
+                return 0
+              end
+            end
             local creators = redis.call('SMEMBERS', KEYS[1])
             local removed = 0
             for _, creator in ipairs(creators) do
@@ -2090,6 +2306,7 @@ pub async fn remove_notify_subscriptions(
         .arg(subscriber.to_hex())
         .arg(NOTIFY_WATCHERS_PREFIX)
         .arg("notify_rate:")
+        .arg(vanish_created_at)
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
