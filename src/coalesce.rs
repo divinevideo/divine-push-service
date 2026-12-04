@@ -1929,16 +1929,26 @@ mod tests {
     use std::sync::Arc;
 
     async fn test_pool() -> Option<RedisPool> {
-        let base_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        let mut redis_url = url::Url::parse(&base_url).ok()?;
-        // Keep this suite's global indexes out of every other test's keyspace.
-        redis_url.set_path("/15");
-        let pool = redis_store::create_pool(redis_url.as_str(), 3).await.ok()?;
-        let mut conn = pool.get().await.ok()?;
-        let pong: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut *conn).await;
-        drop(conn);
-        pong.ok().map(|_| pool)
+        // One pool for the whole suite: every test holds `test_lock` for its
+        // whole body, so the pool never has more than one user at a time, and
+        // the dedicated database keeps its connections out of every other
+        // test's keyspace. Building it once keeps dozens of sequential
+        // connection setups out of this serialized queue.
+        static POOL: tokio::sync::OnceCell<Option<RedisPool>> = tokio::sync::OnceCell::const_new();
+        POOL.get_or_init(|| async {
+            let base_url =
+                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+            let mut redis_url = url::Url::parse(&base_url).ok()?;
+            // Keep this suite's global indexes out of every other test's keyspace.
+            redis_url.set_path("/15");
+            let pool = redis_store::create_pool(redis_url.as_str(), 3).await.ok()?;
+            let mut conn = pool.get().await.ok()?;
+            let pong: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut *conn).await;
+            drop(conn);
+            pong.ok().map(|_| pool)
+        })
+        .await
+        .clone()
     }
 
     fn test_settings() -> ServiceSettings {
