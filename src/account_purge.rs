@@ -12,6 +12,9 @@
 //!
 //! - device tokens and their entries in the shared per-device hashes
 //!   (`redis_store::remove_account_tokens`)
+//! - Live Activities: each one is ended through the store's finish script,
+//!   dropping its stored FCM token, its device and owner entries and its
+//!   token binding (`live_activity::store::purge_owner`)
 //! - notification preferences, the preference version stamp and campaign
 //!   consent (`preferences::delete_user_preferences`)
 //! - delivery budgets and visit generations for both delivery classes
@@ -19,7 +22,8 @@
 //! - visit state, presence, per-session records and work-generation markers
 //!   (`activity::delete_account_state`)
 //! - bell subscriptions, including this account's membership in every
-//!   `notify_watchers:{creator}` set (`redis_store::remove_notify_subscriptions`)
+//!   `notify_watchers:{creator}` set and its own set as a creator
+//!   (`redis_store::remove_notify_subscriptions`)
 //! - like/repost coalescing state: emission window, throttle, pending groups
 //!   and per-event dispositions (`coalesce::purge_recipient_state`)
 //! - per-recipient delivery claims
@@ -36,19 +40,35 @@
 //! - `device_registration_order:{token-hash}` fences. They fence delayed or
 //!   replayed device events after the purge and expire within the replay
 //!   horizon.
-//! - Live Activity state. The worker stops updating at `windowEndsAt` and
-//!   every key in that module expires at the window's horizon, so nothing
-//!   outlives the activity by more than its own grace period.
+//! - The Live Activity tombstone hashes. Ending an activity keeps
+//!   `state = ended` (with the owner pubkey, no tokens) until
+//!   `windowEndsAt` + 30 minutes, so a replayed `active` registration cannot
+//!   restart a card for the deleted account; everything token-bearing in
+//!   that module is removed at once.
+//! - Orphaned shared per-device entries: a `token_to_pubkey` field or
+//!   timezone/capability/release metadata naming this account with no
+//!   matching `user_tokens` membership. Every writer keeps the membership
+//!   and the shared fields in one atomic script, so the purge cannot create
+//!   one and neither can a registration racing the purge; finding
+//!   pre-existing ones would mean walking the shared hashes field by field,
+//!   O(total devices) per purge. They cannot route a push — delivery looks
+//!   tokens up through `user_tokens` — and the stale-token sweep still
+//!   removes the fields of any tracked token it reaps.
 //!
 //! The purge is a sequence of idempotent deletions, not one transaction. It
 //! removes the account's tokens first so no delivery path can route to the
 //! account while the rest of the purge runs, and the keyspace walks it uses
 //! can miss a key created mid-walk — with tokens gone, nothing can create one
-//! for this account except a replay that would have expired anyway.
+//! for this account except a replay that would have expired anyway. The
+//! handler runs it under the per-account in-progress lock of
+//! `redis_store::gate_account_purge`, which bounds how often one signer can
+//! force the keyspace walks and releases itself if a replica dies mid-purge;
+//! see that function and `handle_account_deletion` for the claim lifecycle.
 
 use crate::activity;
 use crate::coalesce;
 use crate::error::Result;
+use crate::live_activity;
 use crate::notification_delivery;
 use crate::preferences;
 use crate::redis_store::{self, RedisPool};
@@ -59,6 +79,8 @@ use nostr_sdk::PublicKey;
 pub struct PurgeSummary {
     /// Device tokens deregistered, each with its shared-hash entries.
     pub tokens: usize,
+    /// Live Activities ended, with their token bindings and owner keys.
+    pub live_activities: u64,
     /// Preference, preference-version and campaign-consent keys deleted.
     pub preferences: u64,
     /// Delivery budget and generation keys deleted, both delivery classes.
@@ -79,10 +101,14 @@ pub struct PurgeSummary {
 /// Idempotent: keys that are already gone are simply gone, so a replayed or
 /// concurrent purge produces the same end state.
 pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<PurgeSummary> {
+    let owner = pubkey.to_hex();
     // Tokens go first: with the registered devices gone, no delivery path can
-    // route to the account while the rest of the purge runs.
+    // route to the account while the rest of the purge runs. Live Activities
+    // carry their own FCM tokens outside `user_tokens`, so they end next for
+    // the same reason.
     let tokens = redis_store::remove_account_tokens(pool, pubkey).await?;
-    let preferences = preferences::delete_user_preferences(pool, &pubkey.to_hex()).await?;
+    let live_activities = live_activity::store::purge_owner(pool, &owner).await?;
+    let preferences = preferences::delete_user_preferences(pool, &owner).await?;
     let delivery_state = notification_delivery::delete_delivery_state(pool, pubkey).await?;
     let activity_state = activity::delete_account_state(pool, pubkey).await?;
     let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey).await?;
@@ -91,6 +117,7 @@ pub async fn purge_account(pool: &RedisPool, pubkey: &PublicKey) -> Result<Purge
 
     Ok(PurgeSummary {
         tokens,
+        live_activities,
         preferences,
         delivery_state,
         activity_state,

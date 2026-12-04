@@ -187,9 +187,11 @@ results influence work.
 - `stale_tokens` - Sorted set scored by the last time a token was known good, for cleanup. Written at registration and again on every delivered push, so the sweep means "inactive" rather than "registered long ago". The refresh uses `ZADD XX GT`: `XX` so a token deregistered mid-send is not resurrected as an owner-less member, `GT` so a replica's clock cannot pull a live token toward the sweep
 - `user_preferences:{pubkey}` - User's notification preferences (JSON)
 - `campaign_consent:{pubkey}` - Explicit campaign opt-in from kind 3083; missing means false
-- `dedup:{event_id}` - Per-event processing claim for control events
+- `dedup:{event_id}` - Per-event processing claim for control events; for a kind-62 vanish it is written only after the purge completes
 - `dedup:{event_id}:{recipient}` - Per-recipient content-delivery claim. Retryable failures release it; successful or ambiguous sends retain it
 - `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` - Per-recipient video delivery, so a NIP-33 edit does not re-notify. Scoped by notification type so a bell does not suppress a later mention on the same video. The scoping is one-directional: a delivered mention also writes the `newPost` record, because naming the video already tells the recipient it exists
+- `account_purge:inprogress:{pubkey}` - Short-lived lock held while one replica runs the account purge; the value is the vanish event id, and expiry is the crash story that keeps an interrupted purge replayable
+- `account_purge:done:{pubkey}` - Completed-purge marker; while it lives and the account holds no re-registered tokens, further unique vanish events are claimed and skipped, bounding the keyspace walks one signer can force
 - `fanout:enqueued:{event_id}` - Initial durable new-post fan-out enqueue marker
 - `new_post_fanout_jobs` - Sorted set of durable cursor-page jobs, scored by availability or lease expiry
 - `notify_subs:{subscriber}` - Creators this user has belled

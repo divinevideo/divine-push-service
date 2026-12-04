@@ -293,22 +293,29 @@ When a user deletes their account, the client publishes a
 
 The event is signed by the account being deleted, so that signature is the only
 authorization a push service needs. On a conforming request the service removes
-everything it stores about that pubkey:
+every account-scoped record it holds for that pubkey:
 
 - registered device tokens and their per-device metadata;
+- Live Activities: each one is ended, dropping its stored device token, its
+  device and owner entries and its activity-token binding, while the
+  ended-state tombstone survives briefly so a replayed `active` registration
+  cannot restart a card for the deleted account;
 - notification preferences, the preference version stamp and campaign consent;
 - delivery budgets, visit generations and interruption-policy state;
 - bell subscriptions, both the account's own list and its entries in every
-  author's subscriber index;
+  author's subscriber index, plus the subscriber index of the deleted account
+  itself;
 - pending like/repost summaries and the per-event delivery claims that name
   the account as a recipient.
 
-Two things are kept on purpose: the per-event processing claims (`dedup:<event
-id>`, which name no account and expire within the replay horizon) and the
-per-token ordering fences (they keep a replayed device event fenced after the
-purge and expire the same way). Live Activity state is not purged: the worker
-stops updating at `windowEndsAt` and every record expires at that window's
-horizon.
+Kept on purpose: the per-event processing claims (`dedup:<event id>`, which
+name no account and expire within the replay horizon), the per-token ordering
+fences (they keep a replayed device event fenced after the purge and expire
+the same way), the Live Activity tombstones (replay protection, expiring with
+the activity's window), and orphaned per-device metadata entries that name the
+account but hold no set membership — every writer keeps the membership and the
+metadata together atomically, so a purge cannot create one, and they cannot
+route a push.
 
 **Rules:**
 
@@ -317,11 +324,19 @@ horizon.
 - The request is honored when it arrives through the service's relay
   subscription, whatever relay the tag names: the client chose to publish it
   there.
-- Like every control event, a request older than the seven-day replay horizon
-  is ignored.
-- A completed purge claims the event id for `processed_event_ttl_secs`, so a
-  replayed request cannot purge data an account re-registered after deleting.
-  A failed purge releases its claim so the next replay retries it.
+- Unlike the other control kinds, a vanish request is not subject to the
+  seven-day replay horizon, and it SHOULD be fetched over a longer retention
+  window than ordinary control events — the deletion does not go stale, and
+  the purge is idempotent, so an outage is the only way a deletion can be
+  permanently missed. The same window SHOULD be fetched again when the relay
+  subscription recovers, so a vanish published during a relay outage longer
+  than the live lookback is still honored.
+- The purge runs under a short per-account lock, and a completion claim for the
+  event id is written only once the purge succeeds: a replay retries any purge
+  that did not complete, while a completed purge stays suppressed — including
+  against an account that re-registered after deleting. Services SHOULD also
+  throttle repeated vanish requests per account, since each purge walks
+  storage that the event id alone does not bound.
 
 ## Notification Triggers
 
@@ -337,7 +352,7 @@ on the trigger event (see [Author subscriptions](#author-subscriptions-kind-3000
 
 1. **Encryption**: Reject plaintext for all event kinds. Content must be valid NIP-44 ciphertext.
 2. **App isolation**: Partition by app tag; ignore events with unknown app.
-3. **Control-event age**: Ignore control events whose `created_at` is beyond the seven-day replay horizon.
+3. **Control-event age**: Ignore control events whose `created_at` is beyond the seven-day replay horizon. Account-deletion requests (kind 62) are the exception: they are exempt from the horizon and fetched over a longer retention window, because a deletion signal never goes stale.
 4. **Multiple devices**: Support multiple tokens per (pubkey, app).
 5. **Idempotency**: At most one notification per (recipient_pubkey, app, event_id).
 6. **Error handling**: Remove invalid tokens on provider errors.
@@ -355,7 +370,7 @@ on the trigger event (see [Author subscriptions](#author-subscriptions-kind-3000
 ## Security
 
 - **Token privacy**: Publishing {pubkey ↔ token} enables correlation; NIP-44 mitigates.
-- **Replay**: Control events older than the seven-day replay horizon are ignored, and repeat processing of the same event ID is suppressed for `processed_event_ttl_secs`.
+- **Replay**: Control events older than the seven-day replay horizon are ignored, and repeat processing of the same event ID is suppressed for `processed_event_ttl_secs`. Vanish requests are the exception: they are exempt from the horizon, fetched over a longer window, and their event ID is claimed only once the purge completes, so an incomplete purge is always retried by the next replay.
 - **Rotation**: Refresh/rotate tokens to limit exposure.
 - **Isolation**: `app` tag prevents cross-app misuse.
 

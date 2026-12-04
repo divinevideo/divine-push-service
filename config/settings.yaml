@@ -31,6 +31,11 @@ service:
   # Service's own keypair for NIP-42 auth and NIP-44 encryption
   # Load from env: NOSTR_PUSH__SERVICE__PRIVATE_KEY_HEX
   process_window_days: 7
+  # NIP-62 vanish requests get their own, longer fetch window: a deletion
+  # signal never goes stale and the purge is idempotent, so a longer window is
+  # the only guard against an outage permanently swallowing one. The window is
+  # fetched at startup and again after every relay reconnect.
+  account_deletion_window_days: 30
   processed_event_ttl_secs: 604800  # 7 days
   video_coordinate_dedup_ttl_secs: 31536000  # 1 year
   new_post_rate_limit_secs: 3600  # One new-post push per (subscriber, creator) per hour

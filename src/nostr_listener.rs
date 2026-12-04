@@ -244,15 +244,11 @@ impl NostrListener {
         let since_timestamp = Timestamp::now() - process_window_duration;
 
         // Build filter for control kinds only
-        // (registration/deregistration/preferences/vanish)
+        // (registration/deregistration/preferences)
         let control_kinds = vec![
             Kind::from(KIND_REGISTRATION),
             Kind::from(KIND_DEREGISTRATION),
             Kind::from(KIND_PREFERENCES_UPDATE),
-            // A deletion published while the service was down must still
-            // purge on the next startup replay; the processed-event claim
-            // keeps an already-applied vanish from re-purging.
-            Kind::from(KIND_ACCOUNT_DELETE),
         ];
 
         let filter = Filter::new().kinds(control_kinds).since(since_timestamp);
@@ -304,8 +300,91 @@ impl NostrListener {
             }
         }
 
+        self.fetch_account_deletions(event_tx, service_pubkey, token)
+            .await?;
+
         self.process_historical_notify_lists(event_tx, service_pubkey, token)
             .await
+    }
+
+    /// Fetch NIP-62 vanish requests over the account-deletion window and
+    /// forward them as historical events.
+    ///
+    /// A vanish gets its own, longer window (`account_deletion_window_days`)
+    /// than the other control kinds because it does not go stale: the account
+    /// is gone whatever the event's age, the purge is idempotent, and an
+    /// outage that outlasts the window is the only way a deletion can be
+    /// permanently missed. The same fetch runs again after every
+    /// live-subscription recovery (see [`SubscriptionRecovery`]), because a
+    /// vanish published while the subscription was down — during a relay
+    /// outage longer than [`LIVE_EVENT_LOOKBACK`] — would otherwise never be
+    /// seen at all.
+    ///
+    /// A failed fetch is logged and survived, matching the startup control
+    /// replay: the next reconnect or restart fetches the same window again.
+    async fn fetch_account_deletions(
+        &self,
+        event_tx: &Sender<(Box<Event>, EventContext)>,
+        service_pubkey: &PublicKey,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        let deletion_window_duration = Duration::from_secs(
+            self.state.settings.service.account_deletion_window_days.max(0) as u64 * 24 * 60 * 60,
+        );
+        let since_timestamp = Timestamp::now() - deletion_window_duration;
+
+        let filter = Filter::new()
+            .kind(Kind::from(KIND_ACCOUNT_DELETE))
+            .since(since_timestamp);
+
+        info!(since = %since_timestamp, "Querying historical vanish requests...");
+
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                info!("Cancelled before the historical vanish query");
+                return Ok(());
+            }
+            fetch_result = self.state.nostr_client.fetch_events(filter, Duration::from_secs(60)) => {
+                match fetch_result {
+                    Ok(vanish_events) => {
+                        info!(count = vanish_events.len(), "Processing historical vanish requests...");
+
+                        for event in vanish_events {
+                            crate::metrics::event_received();
+
+                            if event.pubkey == *service_pubkey {
+                                continue;
+                            }
+
+                            tokio::select! {
+                                biased;
+                                _ = token.cancelled() => {
+                                    info!("Cancelled during the historical vanish replay");
+                                    return Ok(());
+                                }
+                                send_res = event_tx.send((Box::new(event), EventContext::Historical)) => {
+                                    if let Err(e) = send_res {
+                                        error!("Failed to send historical vanish request: {}", e);
+                                        return Err(ServiceError::Internal(
+                                            "Event handler channel closed".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        info!("Finished processing historical vanish requests");
+                    }
+                    Err(e) => {
+                        error!("Failed to query historical vanish requests: {}", e);
+                        warn!("Proceeding without historical vanish requests");
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Replay notify lists from history.
@@ -527,12 +606,43 @@ trait SubscriptionRecovery: Send + Sync {
         reason = "async_trait adds must_use to the generated future-returning method"
     )]
     async fn resubscribe(&self, since: Timestamp, token: &CancellationToken) -> Result<bool>;
+
+    /// Re-fetch the vanish window after a recovery.
+    ///
+    /// A reconnect is the only replay a vanish published during a relay
+    /// outage will ever get: the live lookback is one hour, and an outage
+    /// that outlasts it swallows the deletion signal unless the longer
+    /// account-deletion window is fetched again here. The default keeps a
+    /// test double a one-liner; the listener's implementation is
+    /// [`NostrListener::fetch_account_deletions`].
+    async fn refetch_account_deletions(
+        &self,
+        _event_tx: &Sender<(Box<Event>, EventContext)>,
+        _token: &CancellationToken,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl SubscriptionRecovery for NostrListener {
     async fn resubscribe(&self, since: Timestamp, token: &CancellationToken) -> Result<bool> {
         self.subscribe_to_live_events(token, since).await
+    }
+
+    async fn refetch_account_deletions(
+        &self,
+        event_tx: &Sender<(Box<Event>, EventContext)>,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        // The listener cannot run without service keys; if they are somehow
+        // missing here there is nothing to filter against and the next
+        // restart's startup fetch covers the window.
+        let Some(service_keys) = self.state.service_keys.clone() else {
+            return Ok(());
+        };
+        self.fetch_account_deletions(event_tx, &service_keys.public_key(), token)
+            .await
     }
 }
 
@@ -593,6 +703,9 @@ async fn run_live_loop(
                 {
                     break;
                 }
+                recovery
+                    .refetch_account_deletions(&event_tx, &token)
+                    .await?;
                 recovery_attempted = true;
                 silence_deadline = Instant::now() + silence_timeout;
             }
@@ -698,6 +811,9 @@ async fn run_live_loop(
                                         {
                                             break;
                                         }
+                                        recovery
+                                            .refetch_account_deletions(&event_tx, &token)
+                                            .await?;
                                         closed_recovery_attempts.push_back(now);
                                         recovery_attempted = true;
                                         closed_recovery = Some(ClosedRecovery {
@@ -770,6 +886,7 @@ mod tests {
     struct MockRecovery {
         calls: AtomicUsize,
         since: Mutex<Vec<Timestamp>>,
+        refetches: AtomicUsize,
     }
 
     #[async_trait]
@@ -778,6 +895,15 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.since.lock().expect("since lock").push(since);
             Ok(true)
+        }
+
+        async fn refetch_account_deletions(
+            &self,
+            _event_tx: &Sender<(Box<Event>, EventContext)>,
+            _token: &CancellationToken,
+        ) -> Result<()> {
+            self.refetches.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -936,6 +1062,11 @@ mod tests {
         tokio::task::yield_now().await;
 
         assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recovery.refetches.load(Ordering::SeqCst),
+            1,
+            "a silence recovery must also re-fetch the vanish window: a deletion published during the outage has no other replay"
+        );
         let since = recovery.since.lock().expect("since lock")[0];
         let lookback = Timestamp::now().as_secs() - since.as_secs();
         assert!(
@@ -1045,6 +1176,11 @@ mod tests {
 
         tokio::task::yield_now().await;
         assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recovery.refetches.load(Ordering::SeqCst),
+            1,
+            "a closed-subscription recovery must also re-fetch the vanish window"
+        );
 
         token.cancel();
         loop_handle

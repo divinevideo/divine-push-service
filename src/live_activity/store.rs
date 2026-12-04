@@ -732,6 +732,102 @@ pub async fn finish(pool: &RedisPool, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a token binding, but only while it still names this owner.
+///
+/// The binding is first-owner-wins, so in every reachable state it maps
+/// either to this owner or to nothing; the guard keeps a racing re-registration
+/// from another owner safe anyway.
+static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r#"
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+          return redis.call('DEL', KEYS[1])
+        end
+        return 0
+    "#,
+    )
+});
+
+/// Remove every Live Activity an account owns: the account-deletion purge's
+/// Live Activity leg.
+///
+/// The worker sends with the FCM token stored in each activity hash,
+/// independent of `user_tokens`, so without this a deleted account's device
+/// would keep receiving updates until its window's horizon and the token and
+/// owner data would survive just as long. Each activity named by
+/// `live_activity_owner:{owner}` is ended through [`finish`], which drops
+/// both tokens, clears the owner and device entries and unschedules the id,
+/// while the tombstone hash deliberately survives until
+/// `window_ends_at` + [`TOMBSTONE_GRACE_SECS`] so a replayed `active` cannot
+/// restart a card for the deleted account.
+///
+/// Each activity's `live_activity_token_owner` binding is deleted too — it
+/// holds nothing but the owner's pubkey — and the owner set key is removed
+/// last. The binding key embeds `blake3(activity_token)`, which the
+/// tombstone erases, so each token is read before its activity is finished.
+///
+/// The walk is bounded by the per-owner cap, and a Live Activity registration
+/// that a relay replays *after* the purge can still create fresh state for
+/// the signer; like every other replay residual it lives no longer than the
+/// activity's own window.
+///
+/// Returns how many activities the owner set named plus the token bindings
+/// and owner keys removed.
+pub async fn purge_owner(pool: &RedisPool, owner: &str) -> Result<u64> {
+    let ids: Vec<String> = {
+        let mut conn = conn(pool).await?;
+        redis::cmd("SMEMBERS")
+            .arg(format!("{OWNER_PREFIX}{owner}"))
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?
+    };
+
+    // Read each binding key before finishing: the tombstone drops
+    // `activity_token`, and the key cannot be derived from the id.
+    let mut binding_keys = Vec::with_capacity(ids.len());
+    {
+        let mut conn = conn(pool).await?;
+        for id in &ids {
+            let token: Option<String> = redis::cmd("HGET")
+                .arg(format!("{ACTIVITY_PREFIX}{id}"))
+                .arg("activity_token")
+                .query_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            if let Some(token) = token {
+                binding_keys.push(format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token)));
+            }
+        }
+    }
+
+    for id in &ids {
+        finish(pool, id).await?;
+    }
+
+    let mut removed = ids.len() as u64;
+    {
+        let mut conn = conn(pool).await?;
+        for key in &binding_keys {
+            let deleted: i64 = DELETE_BINDING_IF_OWNER
+                .key(key)
+                .arg(owner)
+                .invoke_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            removed += deleted.max(0) as u64;
+        }
+        let owner_removed: i64 = redis::cmd("DEL")
+            .arg(format!("{OWNER_PREFIX}{owner}"))
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        removed += owner_removed.max(0) as u64;
+    }
+
+    Ok(removed)
+}
+
 /// Apply Firebase's dead-token answer for a send to `fcm_token`, atomically.
 ///
 /// A dead-token answer can race the phone's 3079 carrying its refreshed Firebase

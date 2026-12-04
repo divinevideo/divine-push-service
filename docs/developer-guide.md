@@ -37,7 +37,7 @@ sequenceDiagram
 | 3079 | Client → Relay → Service | Register FCM push token (NIP-44 encrypted) |
 | 3080 | Client → Relay → Service | Deregister push token (NIP-44 encrypted) |
 | 3083 | Client → Relay → Service | Update notification preferences (optional) |
-| 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges everything it stores about the signer — see [Account deletion](#account-deletion) |
+| 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges every account-scoped record it holds for the signer — see [Account deletion](#account-deletion) |
 | 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions. Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
@@ -408,9 +408,13 @@ a partial failure without resending recipients that already succeeded.
 Control events keep a coarse per-event claim because each mutates one
 event-scoped record. Notify lists (kind 30000, `d=notify`) are idempotent through
 their atomic replacement script and take no claim. Vanish requests (kind 62)
-also claim inside their own handler: the claim is taken before the purge and
-released when the purge fails, so a replay retries an incomplete purge while a
-completed one stays suppressed (see [Account deletion](#account-deletion)).
+run under a different scheme, built for a purge that must survive crashes: a
+short per-account in-progress lock covers the purge itself, and the
+`dedup:{event_id}` claim is written only once the purge succeeds. Any purge
+that did not complete — crashed, errored, or whose completion record failed to
+land — therefore stays replayable, while a completed one stays suppressed even
+if the account re-registered in the meantime (see
+[Account deletion](#account-deletion)).
 
 ## User Preferences
 
@@ -435,29 +439,62 @@ authorization: `handle_account_deletion` purges, through `src/account_purge.rs`,
 every account-scoped key the service holds for the signer:
 
 - every registered device token and its entries in the shared per-device hashes
+- every Live Activity the signer owns: each is ended through the store's finish
+  script, dropping its stored FCM token, its device entry and owner-set
+  membership and unscheduling it from the worker, and its activity-token
+  binding is deleted
 - notification preferences, the preference version stamp and campaign consent
 - delivery budgets and visit generations for both delivery classes
 - visit state, presence, per-session records and work-generation markers
 - bell subscriptions, including the account's membership in every
-  `notify_watchers:{creator}` set
+  `notify_watchers:{creator}` set and its own set as a creator
+  (`notify_watchers:{deleted-pubkey}`)
 - like/repost coalescing state: emission window, throttle, pending groups and
   per-event dispositions
 - per-recipient delivery claims (`dedup:{event-id}:{recipient}` and the
   video-coordinate variants that name the account as recipient)
 
-Deliberately kept: the bare `dedup:{event-id}` processing claims (event-scoped
-replay suppression that names no account), the `device_registration_order:*`
-fences (replay ordering for the removed tokens, expired by the replay horizon),
-and Live Activity state (the worker stops at `windowEndsAt` and every key
-expires at that window's horizon).
+Deliberately kept, with the reason:
 
-The purge claims the event before it runs and releases the claim when it fails,
-so a replay always retries an incomplete purge while a completed one stays
-suppressed — including when the same key re-registers afterwards. Like every
-control event, a vanish older than the seven-day replay horizon is ignored, so
-a deletion published more than seven days before the service sees it is not
-honored; such an account's tokens then age out through the inactivity sweep
-and its activity state expires after the 90-day window.
+- the bare `dedup:{event-id}` processing claims (event-scoped replay
+  suppression that names no account) and the `device_registration_order:*`
+  fences (replay ordering for the removed tokens, expired by the replay
+  horizon);
+- the Live Activity **tombstones**: ending an activity keeps `state = ended`,
+  with the owner pubkey but no tokens, until `windowEndsAt` + 30 minutes, so a
+  replayed `active` registration cannot restart a card for the deleted account;
+- orphaned shared per-device entries — a `token_to_pubkey` field or
+  timezone/capability/release metadata naming the deleted account with no
+  matching `user_tokens` membership. Every writer keeps the membership and the
+  shared fields in one atomic script, so neither a registration racing the
+  purge nor the purge itself can create one; finding pre-existing ones would
+  mean walking the shared hashes field by field, O(total devices) per purge.
+  They cannot route a push, because delivery reads tokens through
+  `user_tokens`, and the stale-token sweep still reaps the fields of any
+  tracked token.
+
+The purge itself runs under the per-account in-progress lock taken by
+`redis_store::gate_account_purge`, and the seven-day `dedup:{event-id}`
+completion claim is written only after the purge succeeds. A crash mid-purge,
+a purge error, or a failure while recording the completion all leave the event
+unclaimed, so the next replay retries the idempotent purge; only a purge that
+finished ever suppresses the event — including against an account that
+re-registered after deleting. The same gate throttles repeat vanishes: after a
+completed purge, another vanish for the account is claimed and skipped for as
+long as the done marker lives and the account holds no re-registered tokens, so
+one signer cannot keep forcing the purge's keyspace walks with unique event
+ids. The lock expires on its own if a replica dies mid-purge.
+
+Fetching honors the deletion guarantee across outages: kind 62 is fetched over
+its own, longer window (`service.account_deletion_window_days`, 30 days by
+default) rather than the control kinds' seven days, the same fetch runs again
+after every relay reconnect, and the handler exempts vanish requests from the
+seven-day replay horizon. A deletion published during a relay outage longer
+than the one-hour live lookback is therefore recovered at the next reconnect,
+and one published while the service was down is recovered at the next restart
+for as long as the configured window reaches. Beyond that window a vanish is
+unreachable by any fetch; such an account's tokens then age out through the
+inactivity sweep and its activity state expires after the 90-day window.
 
 ## New-post subscriptions ("bells")
 
@@ -673,9 +710,11 @@ The canonical registration and removal rules live in the push specification's
 | `user_tokens:{pubkey}` | Set | FCM tokens registered for a pubkey |
 | `token_to_pubkey` | Hash | Reverse mapping from token to owner pubkey |
 | `stale_tokens` | Sorted Set | Last time each token was known good, for cleanup. Scored at registration and refreshed on every delivered push, so the sweep deletes devices that have gone quiet rather than devices that merely registered a long time ago. The refresh is `ZADD XX GT`: `XX` never re-creates a token deregistered between the send and the refresh, `GT` never lowers a score |
-| `dedup:{event_id}` | String | Per-event processing claim with TTL for registration, deregistration, and preference control events. Not taken for notify lists, which are idempotent by `created_at` and would be lost for the TTL if a failed handler left a claim standing |
+| `dedup:{event_id}` | String | Per-event processing claim with TTL for registration, deregistration, and preference control events. Not taken for notify lists, which are idempotent by `created_at` and would be lost for the TTL if a failed handler left a claim standing. For vanish requests the claim is written only after the purge completes, under the gate below |
 | `dedup:{event_id}:{recipient}` | String | Per-recipient content-delivery claim with TTL. Acquired before FCM, retained after any successful or ambiguous delivery, and released after confirmed retryable failure |
 | `dedup:34236:{type}:{owner}:{d-tag}:{recipient}` | String | Per-recipient video delivery decision, retained for the configured coordinate TTL (one year by default). `{type}` is the notification type (`newPost`, `mention`), so a bell and a mention for the same video coordinate keep independent records. A delivered mention writes both records, since naming the video already tells the recipient it exists; a delivered or rate-limited bell writes its own |
+| `account_purge:inprogress:{pubkey}` | String | Short-lived lock held while one replica purges a vanished account; the value is the vanish event id. Expires on its own if the replica dies mid-purge, so a replay retries. Serializes concurrent purges of one account |
+| `account_purge:done:{pubkey}` | String | Completed-purge marker, TTL `processed_event_ttl_secs`. While it lives and the account holds no re-registered tokens, further unique vanish events for the account are claimed and skipped, bounding the keyspace walks one signer can force |
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |

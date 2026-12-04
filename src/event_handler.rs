@@ -73,13 +73,38 @@ pub fn is_notify_list(event: &Event) -> bool {
     event.kind.as_u16() == KIND_NOTIFY_LIST && event.tags.identifier() == Some(NOTIFY_LIST_D_TAG)
 }
 
+/// Whether this event is a NIP-62 request to vanish: kind 62 with at least
+/// one non-empty `relay` tag, the shape NIP-62 requires.
+///
+/// Checked here and again in `handle_account_deletion`, for the same reason
+/// `is_notify_list` checks the `d` tag: the relay-side filter should already
+/// guarantee the tag, but a buggy or hostile relay can send any kind 62 it
+/// likes, and the replay-horizon exemption below should cover exactly the
+/// events it exists for.
+pub fn is_account_delete(event: &Event) -> bool {
+    event.kind.as_u16() == KIND_ACCOUNT_DELETE
+        && event.tags.iter().any(|tag| {
+            tag.kind() == TagKind::Relay && tag.content().is_some_and(|v| !v.trim().is_empty())
+        })
+}
+
 /// Whether the handler loop should drop this event as beyond the replay horizon.
 ///
-/// Extracted from `run()` so the exemption is covered by a test. Getting this
+/// Extracted from `run()` so the exemptions are covered by a test. Getting this
 /// composition wrong is silent: bells set more than `REPLAY_HORIZON_DAYS` ago
-/// simply never rebuild, and nothing logs an error.
+/// simply never rebuild, and a vanish published during a long outage never
+/// purges, and nothing logs an error.
+///
+/// Notify lists are exempt because they are replaceable state that never goes
+/// stale. Vanish requests are exempt because they are one-shot deletion
+/// signals: the account is gone whatever the event's age, the purge is
+/// idempotent, and aging the event out would permanently strand whatever the
+/// service still holds for the signer. The listener gives kind 62 its own,
+/// longer fetch window (`account_deletion_window_days`) and re-fetches it on
+/// every reconnect, so the exemption is paired with a path that can actually
+/// deliver old events.
 pub fn is_beyond_replay_horizon(event: &Event) -> bool {
-    is_event_too_old(event) && !is_notify_list(event)
+    is_event_too_old(event) && !is_notify_list(event) && !is_account_delete(event)
 }
 
 /// Whether the handler loop should claim this event before routing it.
@@ -92,10 +117,12 @@ pub fn is_beyond_replay_horizon(event: &Event) -> bool {
 /// script, and unrelated event kinds do no work here.
 ///
 /// Vanish requests (kind 62) also claim inside their own handler instead of
-/// here, but in the opposite direction: the claim is taken before the purge
-/// and released when the purge fails, so a replay always retries an
-/// incomplete purge while a completed one stays suppressed even if the account
-/// re-registered in the meantime.
+/// here, but in the opposite direction: the completion claim is written only
+/// after the purge succeeds, while the handler holds a short per-account
+/// in-progress lock. A replay therefore retries any purge that did not
+/// complete, while a completed one stays suppressed even if the account
+/// re-registered in the meantime, and a repeat vanish that would find nothing
+/// is throttled away without re-walking the keyspace.
 pub fn requires_event_claim(event: &Event) -> bool {
     matches!(event.kind.as_u16(), KIND_REGISTRATION | KIND_DEREGISTRATION)
 }
@@ -475,6 +502,14 @@ async fn handle_deregistration(state: &AppState, event: &Event) -> Result<()> {
     Ok(())
 }
 
+/// How long the per-account in-progress purge lock is held. It must
+/// comfortably outlast one purge — a bounded walk of the keyspace's SCAN
+/// pages plus a bounded set of per-token and per-activity writes. A purge
+/// that somehow outlives it only risks a second concurrent purge of the same
+/// account, which is idempotent; a crashed replica's lock always expires,
+/// which is what lets a replay retry.
+const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
+
 /// Handle an account deletion (NIP-62 request to vanish, kind 62).
 ///
 /// divine-mobile publishes a kind 62 vanish request when a user deletes their
@@ -482,17 +517,20 @@ async fn handle_deregistration(state: &AppState, event: &Event) -> Result<()> {
 /// signature is the authorization. NIP-62 requires at least one `relay` tag;
 /// a kind 62 without one is not a vanish request and is ignored.
 ///
-/// The claim is taken here rather than in the event loop, and released again
-/// when the purge fails: the purge is a sequence of idempotent deletions, so
-/// replaying a failed purge is always safe, while a claim that outlived a
-/// failed purge would strand the account's data until it expired.
+/// Claim lifecycle: the purge runs under the short per-account in-progress
+/// lock that `redis_store::gate_account_purge` takes, and the seven-day
+/// `dedup:{event.id}` completion claim is written only after the purge
+/// succeeds. A crash mid-purge, a purge error, or a failure while recording
+/// the completion all leave the event unclaimed, so the next replay retries
+/// the idempotent purge; only a purge that finished ever suppresses the
+/// event. The gate's done-marker check additionally throttles repeat
+/// vanishes for an account that holds no tokens, so one signer cannot keep
+/// forcing keyspace walks with unique event ids — see `gate_account_purge`
+/// for the exact rules.
 async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_ACCOUNT_DELETE);
 
-    let has_relay_tag = event.tags.iter().any(|tag| {
-        tag.kind() == TagKind::Relay && tag.content().is_some_and(|v| !v.trim().is_empty())
-    });
-    if !has_relay_tag {
+    if !is_account_delete(event) {
         debug!(
             event_id = %event.id, pubkey = %event.pubkey,
             "Ignoring kind 62 without a relay tag; not a NIP-62 request to vanish"
@@ -503,7 +541,7 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
     // As with the other control events, a far-future timestamp cannot keep a
     // claim alive beyond the skew window. A vanish does not order against
     // later writes, so this only bounds how long a hostile timestamp can hold
-    // the claim before a corrected request can replace it.
+    // the lock before a corrected request can replace it.
     if event.created_at.as_secs()
         > Timestamp::now()
             .as_secs()
@@ -516,22 +554,60 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
         return Ok(());
     }
 
-    let claimed = redis_store::try_claim_event(
+    let claim_ttl = state.settings.service.processed_event_ttl_secs;
+    match redis_store::gate_account_purge(
         &state.redis_pool,
         &event.id,
-        state.settings.service.processed_event_ttl_secs,
+        &event.pubkey,
+        ACCOUNT_PURGE_LOCK_SECS,
+        claim_ttl,
     )
-    .await?;
-    if !claimed {
-        debug!(
-            event_id = %event.id, pubkey = %event.pubkey,
-            "Skipping already processed vanish request"
-        );
-        return Ok(());
+    .await?
+    {
+        redis_store::AccountPurgeGate::Run => {}
+        redis_store::AccountPurgeGate::AlreadyCompleted => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping already processed vanish request"
+            );
+            return Ok(());
+        }
+        redis_store::AccountPurgeGate::InProgress => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping vanish request; another purge for this account is in progress"
+            );
+            return Ok(());
+        }
+        redis_store::AccountPurgeGate::RecentlyPurged => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping repeat vanish; the recent purge left no re-registered tokens"
+            );
+            return Ok(());
+        }
     }
 
     match crate::account_purge::purge_account(&state.redis_pool, &event.pubkey).await {
         Ok(summary) => {
+            // Record completion before reporting success: if this fails the
+            // event stays unclaimed, and the next replay — not this replica
+            // looping — is what retries the idempotent purge.
+            if let Err(e) = redis_store::complete_account_purge(
+                &state.redis_pool,
+                &event.id,
+                &event.pubkey,
+                claim_ttl,
+                claim_ttl,
+            )
+            .await
+            {
+                error!(
+                    event_id = %event.id, pubkey = %event.pubkey, error = %e,
+                    "Purge succeeded but recording its completion failed; a replay will retry it"
+                );
+                return Err(e);
+            }
             info!(
                 event_id = %event.id, pubkey = %event.pubkey, ?summary,
                 "Purged account data for a NIP-62 vanish request"
@@ -546,11 +622,12 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
                 "Failed to purge account data"
             );
             if let Err(release_error) =
-                redis_store::release_event_claim(&state.redis_pool, &event.id).await
+                redis_store::abandon_account_purge(&state.redis_pool, &event.id, &event.pubkey)
+                    .await
             {
                 error!(
                     event_id = %event.id, error = %release_error,
-                    "Failed to release the vanish claim after a failed purge"
+                    "Failed to release the in-progress purge lock after a failed purge; it expires on its own"
                 );
             }
             Err(e)

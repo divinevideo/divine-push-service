@@ -580,39 +580,61 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
 /// `device_registration_order:*` fences. Those fences keep a delayed or
 /// replayed device event fenced after the purge, and they expire on their own
 /// within the replay horizon.
+///
+/// The read and the removal are one Lua script, not a read followed by a
+/// pipeline: a kind-3079 registration landing between the two would add its
+/// token to the set after the read but lose it to the set's `DEL`, leaving
+/// the new registration's `token_to_pubkey` entry and per-device metadata
+/// behind with no set membership to index them. Each shared entry is also
+/// guarded by ownership, so a token whose `token_to_pubkey` names a different
+/// owner keeps that owner's mapping and metadata even if corrupt state left
+/// it in this set.
+///
+/// Orphaned shared entries — a `token_to_pubkey` field for this account with
+/// no matching set membership — are outside this function's reach by design:
+/// finding them means walking the shared hashes field by field, which is
+/// O(total devices) per purge. Every writer of these hashes keeps the set
+/// membership and the hash fields in one atomic script, so a purge can no
+/// longer orphan a token; see the account-deletion kept list in
+/// `src/account_purge.rs` for the boundary.
 pub async fn remove_account_tokens(pool: &RedisPool, pubkey: &PublicKey) -> Result<usize> {
-    let user_tokens_key = build_user_tokens_key(pubkey);
+    static REMOVE_ACCOUNT_TOKENS_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r#"
+            local tokens = redis.call('SMEMBERS', KEYS[1])
+            for _, token in ipairs(tokens) do
+              if redis.call('HGET', KEYS[2], token) == ARGV[1] then
+                redis.call('HDEL', KEYS[2], token)
+                redis.call('ZREM', KEYS[3], token)
+                for i = 4, #KEYS do redis.call('HDEL', KEYS[i], token) end
+              end
+            end
+            redis.call('DEL', KEYS[1])
+            return #tokens
+            "#,
+        )
+    });
+
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let tokens: Vec<String> = redis::cmd("SMEMBERS")
-        .arg(&user_tokens_key)
-        .query_async(&mut *conn)
+    let removed: i64 = REMOVE_ACCOUNT_TOKENS_SCRIPT
+        .key(build_user_tokens_key(pubkey))
+        .key(TOKEN_TO_PUBKEY_HASH)
+        .key(STALE_TOKENS_ZSET)
+        .key(TOKEN_TIMEZONE_OFFSETS_HASH)
+        .key(TOKEN_TIMEZONE_NAMES_HASH)
+        .key(TOKEN_CAMPAIGN_TARGET_TYPES_HASH)
+        .key(TOKEN_RELEASE_METADATA_HASH)
+        .key(TOKEN_DM_ROUTING_OWNERS_HASH)
+        .arg(pubkey.to_hex())
+        .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
 
-    if tokens.is_empty() {
-        return Ok(0);
-    }
-
-    let mut pipe = redis::pipe();
-    pipe.atomic()
-        .zrem(STALE_TOKENS_ZSET, &tokens)
-        .hdel(TOKEN_TO_PUBKEY_HASH, &tokens)
-        .hdel(TOKEN_TIMEZONE_OFFSETS_HASH, &tokens)
-        .hdel(TOKEN_TIMEZONE_NAMES_HASH, &tokens)
-        .hdel(TOKEN_CAMPAIGN_TARGET_TYPES_HASH, &tokens)
-        .hdel(TOKEN_RELEASE_METADATA_HASH, &tokens)
-        .hdel(TOKEN_DM_ROUTING_OWNERS_HASH, &tokens)
-        .del(&user_tokens_key);
-
-    let _result = pipe
-        .query_async::<Value>(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
-    Ok(tokens.len())
+    Ok(removed.max(0) as usize)
 }
 
 /// Records that a push reached these tokens, so the sweep below measures
@@ -935,6 +957,170 @@ pub async fn release_event_claim(pool: &RedisPool, event_id: &EventId) -> Result
         .key(format!("dedup:{}", event_id.to_hex()))
         .arg("1")
         .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(())
+}
+
+/// Prefix of the short per-account purge lock. The value is the event id of
+/// the vanish request currently purging the account.
+const ACCOUNT_PURGE_INPROGRESS_PREFIX: &str = "account_purge:inprogress:";
+/// Prefix of the per-account completed-purge marker.
+const ACCOUNT_PURGE_DONE_PREFIX: &str = "account_purge:done:";
+
+/// What [`gate_account_purge`] decided a vanish request should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountPurgeGate {
+    /// No completion claim, no purge in progress, no recent completion: this
+    /// call took the per-account in-progress lock, and the caller should run
+    /// the purge.
+    Run,
+    /// This event already completed its purge; nothing to do.
+    AlreadyCompleted,
+    /// A purge for this account is in progress on some replica. Its outcome
+    /// covers this event too, and this event stays unclaimed so a replay can
+    /// retry if that purge fails.
+    InProgress,
+    /// A recent purge completed and the account holds no re-registered
+    /// tokens. The event is claimed, so replays stop re-checking it.
+    RecentlyPurged,
+}
+
+fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
+    match code {
+        0 => Ok(AccountPurgeGate::Run),
+        1 => Ok(AccountPurgeGate::AlreadyCompleted),
+        2 => Ok(AccountPurgeGate::InProgress),
+        3 => Ok(AccountPurgeGate::RecentlyPurged),
+        other => Err(ServiceError::Internal(format!(
+            "account purge gate returned unknown code {other}"
+        ))),
+    }
+}
+
+/// One atomic gate for a NIP-62 vanish, combining crash safety with a
+/// per-account throttle.
+///
+/// - The `dedup:{event_id}` completion claim is written only after the purge
+///   succeeds, by [`complete_account_purge`]. A claim taken *before* the
+///   purge and released only on a clean failure could survive a crash
+///   mid-purge or a failed release, and once it outlived the event's fetch
+///   windows the partial purge was never retried. Here a crash leaves the
+///   event unclaimed, so the next replay retries the idempotent purge.
+/// - `account_purge:inprogress:{pubkey}` is the short-lived lock this call
+///   takes. It keeps concurrent purges of one account from piling up — they
+///   are idempotent, so a duplicate is only wasted keyspace work — and its
+///   crash story is expiry: a lock left by a crashed replica releases
+///   itself, and a replay retries once it has.
+/// - `account_purge:done:{pubkey}` plus "the account holds no registered
+///   tokens" is the throttle. Anyone can sign unlimited unique kind-62
+///   events, and each purge walks the keyspace, so a follow-up vanish for
+///   an account that holds no tokens is claimed and skipped until the
+///   marker expires — whatever non-token state other users' actions created
+///   for the account expires on its own TTL. The token check keeps that
+///   honest for the one legitimate flow it could hurt: an account that
+///   re-registers after deleting and vanishes again still purges, because
+///   its new tokens make the gate pass.
+pub async fn gate_account_purge(
+    pool: &RedisPool,
+    event_id: &EventId,
+    pubkey: &PublicKey,
+    lock_secs: u64,
+    claim_secs: u64,
+) -> Result<AccountPurgeGate> {
+    const GATE_SCRIPT: &str = r#"
+        if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
+        if redis.call('EXISTS', KEYS[2]) == 1 then return 2 end
+        if redis.call('EXISTS', KEYS[3]) == 1 and redis.call('EXISTS', KEYS[4]) == 0 then
+          redis.call('SET', KEYS[1], '1', 'EX', ARGV[2])
+          return 3
+        end
+        redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[1])
+        return 0
+    "#;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let code: i64 = redis::Script::new(GATE_SCRIPT)
+        .key(format!("dedup:{}", event_id.to_hex()))
+        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
+        .key(format!("{}{}", ACCOUNT_PURGE_DONE_PREFIX, pubkey.to_hex()))
+        .key(build_user_tokens_key(pubkey))
+        .arg(lock_secs)
+        .arg(claim_secs)
+        .arg(event_id.to_hex())
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    account_purge_gate_outcome(code)
+}
+
+/// Records a completed purge: writes the event's completion claim and the
+/// per-account done marker, and clears the in-progress lock this replica
+/// holds, all in one script.
+///
+/// A failure here leaves the event unclaimed, so the next replay re-runs the
+/// idempotent purge and re-records the completion; nothing is stranded.
+pub async fn complete_account_purge(
+    pool: &RedisPool,
+    event_id: &EventId,
+    pubkey: &PublicKey,
+    done_secs: u64,
+    claim_secs: u64,
+) -> Result<()> {
+    const COMPLETE_SCRIPT: &str = r#"
+        redis.call('SET', KEYS[1], '1', 'EX', ARGV[1])
+        redis.call('SET', KEYS[3], '1', 'EX', ARGV[2])
+        if redis.call('GET', KEYS[2]) == ARGV[3] then
+          redis.call('DEL', KEYS[2])
+        end
+    "#;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    redis::Script::new(COMPLETE_SCRIPT)
+        .key(format!("dedup:{}", event_id.to_hex()))
+        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
+        .key(format!("{}{}", ACCOUNT_PURGE_DONE_PREFIX, pubkey.to_hex()))
+        .arg(claim_secs)
+        .arg(done_secs)
+        .arg(event_id.to_hex())
+        .invoke_async::<()>(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(())
+}
+
+/// Abandons a failed purge: clears this replica's in-progress lock and leaves
+/// the event unclaimed, so the next replay retries.
+///
+/// The lock is removed only while it still names this event, so a lock whose
+/// TTL has already expired into a newer purge attempt is left alone. If the
+/// release itself fails the lock still expires on its own.
+pub async fn abandon_account_purge(
+    pool: &RedisPool,
+    event_id: &EventId,
+    pubkey: &PublicKey,
+) -> Result<()> {
+    const ABANDON_SCRIPT: &str = r#"
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+          redis.call('DEL', KEYS[1])
+        end
+    "#;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    redis::Script::new(ABANDON_SCRIPT)
+        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
+        .arg(event_id.to_hex())
+        .invoke_async::<()>(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
     Ok(())
@@ -1447,7 +1633,8 @@ pub async fn replace_notify_subscriptions(
     Ok(applied == 1)
 }
 
-/// Removes an account's bell subscriptions and every reverse-index entry.
+/// Removes an account's bell subscriptions, every reverse-index entry, and
+/// the account's own watcher set.
 ///
 /// Part of the account-deletion purge. `notify_subs:{subscriber}` is the only
 /// record of which `notify_watchers:{creator}` sets hold this subscriber (see
@@ -1456,49 +1643,56 @@ pub async fn replace_notify_subscriptions(
 /// receiving pushes for creators it no longer follows — or, once its tokens
 /// are gone, leave those memberships behind for nothing.
 ///
+/// `notify_watchers:{subscriber}` — the deleted account as a *creator* — is
+/// deleted as well: the account will never publish again, so no new-post
+/// delivery reads that set, while the members are other accounts' bell
+/// choices rather than this account's data.
+///
+/// The read and the removal are one Lua script: a kind-30000 replacement
+/// landing between a plain `SMEMBERS` and a pipeline could add creators
+/// after the read whose `notify_watchers` memberships then survive the
+/// `DEL notify_subs` with no forward index left to name them. As with
+/// `replace_notify_subscriptions`, the script writes `notify_watchers:*` keys
+/// that are not declared in `KEYS`, so it is not Redis Cluster safe; this
+/// deployment uses a single Redis instance.
+///
 /// Returns the number of keys and reverse-index memberships actually removed.
 pub async fn remove_notify_subscriptions(
     pool: &RedisPool,
     subscriber: &PublicKey,
 ) -> Result<u64> {
-    let subs_key = build_notify_subs_key(subscriber);
-    let ts_key = build_notify_subs_ts_key(subscriber);
+    static REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r#"
+            local creators = redis.call('SMEMBERS', KEYS[1])
+            local removed = 0
+            for _, creator in ipairs(creators) do
+              removed = removed + redis.call('SREM', ARGV[2] .. creator, ARGV[1])
+              redis.call('DEL', ARGV[3] .. ARGV[1] .. ':' .. creator)
+            end
+            removed = removed + redis.call('DEL', KEYS[1], KEYS[2])
+            removed = removed + redis.call('DEL', ARGV[2] .. ARGV[1])
+            return removed
+            "#,
+        )
+    });
+
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let creators: Vec<String> = redis::cmd("SMEMBERS")
-        .arg(&subs_key)
-        .query_async(&mut *conn)
+    let removed: i64 = REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT
+        .key(build_notify_subs_key(subscriber))
+        .key(build_notify_subs_ts_key(subscriber))
+        .arg(subscriber.to_hex())
+        .arg(NOTIFY_WATCHERS_PREFIX)
+        .arg("notify_rate:")
+        .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
 
-    let mut pipe = redis::pipe();
-    pipe.atomic();
-    for creator_hex in &creators {
-        match PublicKey::from_hex(creator_hex) {
-            Ok(creator) => {
-                pipe.srem(build_notify_watchers_key(&creator), subscriber.to_hex());
-                pipe.del(build_notify_rate_key(subscriber, &creator));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    subscriber = %subscriber.to_hex(),
-                    creator = %creator_hex,
-                    error = %e,
-                    "Skipping unparseable creator while purging a subscriber's bell list"
-                );
-            }
-        }
-    }
-    pipe.del(&subs_key).del(&ts_key);
-
-    let results: Vec<i64> = pipe
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
-    Ok(results.iter().sum::<i64>().max(0) as u64)
+    Ok(removed.max(0) as u64)
 }
 
 /// Read every subscriber watching `creator` in one `SMEMBERS`.

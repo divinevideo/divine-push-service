@@ -1,0 +1,772 @@
+//! Redis round-trip tests for the NIP-62 account-deletion purge.
+//!
+//! Covers the whole purge (`account_purge::purge_account`), the Live
+//! Activity leg, the vanish claim gate in `redis_store`, and the boundaries
+//! the purge deliberately keeps. Every test uses freshly generated pubkeys
+//! and tokens, so tests can run in parallel against one Redis, and global
+//! structures (`stale_tokens`, `coalesce:due`, `live_activity_jobs`) are
+//! only ever touched through per-test-unique members.
+
+use divine_push_service::account_purge;
+use divine_push_service::live_activity::payload::{ActivityState, LiveActivityRegistration};
+use divine_push_service::live_activity::store as live_store;
+use divine_push_service::redis_store::{self, AccountPurgeGate, RedisPool};
+use nostr_sdk::prelude::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Claim TTL long enough to observe, short enough to leave nothing behind.
+const TEST_CLAIM_SECS: u64 = 60;
+/// Lock TTL for gate tests; any positive value exercises the flow.
+const TEST_LOCK_SECS: u64 = 30;
+const PER_OWNER: usize = 5;
+const TOTAL: usize = 100_000;
+
+async fn create_test_pool() -> Option<RedisPool> {
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+
+    match redis_store::create_pool(&redis_url, 5).await {
+        Ok(pool) => {
+            let mut conn = match pool.get().await {
+                Ok(conn) => conn,
+                Err(_) => {
+                    println!("Skipping test: Redis not available");
+                    return None;
+                }
+            };
+
+            let ping_result: redis::RedisResult<String> =
+                redis::cmd("PING").query_async(&mut *conn).await;
+
+            if ping_result.is_err() {
+                println!("Skipping test: Redis not available");
+                return None;
+            }
+
+            drop(conn);
+            Some(pool)
+        }
+        Err(_) => {
+            println!("Skipping test: Redis not available");
+            None
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn unique_token(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Deterministic stand-in event id, distinct per seed.
+fn test_event_id(seed: u64) -> EventId {
+    let mut bytes = [0u8; 32];
+    bytes[24..].copy_from_slice(&seed.to_be_bytes());
+    EventId::from_slice(&bytes).expect("32 bytes is a valid event id")
+}
+
+async fn exists(pool: &RedisPool, key: &str) -> bool {
+    let mut conn = pool.get().await.expect("redis connection");
+    let n: i64 = redis::cmd("EXISTS")
+        .arg(key)
+        .query_async(&mut *conn)
+        .await
+        .expect("EXISTS");
+    n == 1
+}
+
+async fn hget(pool: &RedisPool, hash: &str, field: &str) -> Option<String> {
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::cmd("HGET")
+        .arg(hash)
+        .arg(field)
+        .query_async(&mut *conn)
+        .await
+        .expect("HGET")
+}
+
+async fn zscore(pool: &RedisPool, key: &str, member: &str) -> Option<f64> {
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::cmd("ZSCORE")
+        .arg(key)
+        .arg(member)
+        .query_async(&mut *conn)
+        .await
+        .expect("ZSCORE")
+}
+
+async fn del(pool: &RedisPool, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg(keys)
+        .query_async(&mut *conn)
+        .await;
+}
+
+fn owner_keys(pubkey: &PublicKey) -> Vec<String> {
+    let hex = pubkey.to_hex();
+    vec![
+        format!("user_tokens:{hex}"),
+        format!("user_preferences:{hex}"),
+        format!("user_preference_version:{hex}"),
+        format!("campaign_consent:{hex}"),
+        format!("delivery_budget:{hex}"),
+        format!("delivery_generations:{hex}"),
+        format!("delivery_dm_budget:{hex}"),
+        format!("delivery_dm_generations:{hex}"),
+        format!("notification_activity:{hex}"),
+        format!("notification_active:{hex}"),
+        format!("notification_activity_sessions:{hex}"),
+        format!("notify_subs:{hex}"),
+        format!("notify_subs_ts:{hex}"),
+        format!("notify_watchers:{hex}"),
+        format!("coalesce:emitted:{hex}"),
+        format!("coalesce:throttle:{hex}"),
+        format!("account_purge:inprogress:{hex}"),
+        format!("account_purge:done:{hex}"),
+        format!("live_activity_owner:{hex}"),
+    ]
+}
+
+/// Seed one account's complete state: every family the purge must remove,
+/// plus the deliberately kept fence, in one pipeline.
+#[allow(clippy::too_many_arguments)]
+async fn seed_account(
+    pool: &RedisPool,
+    deleted: &PublicKey,
+    creator: &PublicKey,
+    watcher: &PublicKey,
+    token: &str,
+    session: &str,
+    bucket: &str,
+    target: &str,
+    event_id_hex: &str,
+) -> Vec<String> {
+    let hex = deleted.to_hex();
+    let mut conn = pool.get().await.expect("redis connection");
+
+    let group_id = format!("activity:{hex}:{target}:{bucket}");
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .sadd(format!("user_tokens:{hex}"), token)
+        .zadd("stale_tokens", token, now_secs())
+        .hset("token_to_pubkey", token, &hex)
+        .hset("token_timezone_offsets", token, 60)
+        .hset("token_timezone_names", token, "Europe/Berlin")
+        .hset("token_campaign_target_types", token, "[\"campaign\"]")
+        .hset("token_release_metadata", token, "{\"platform\":\"ios\"}")
+        .hset("token_dm_routing_owners", token, &hex)
+        .set(format!("user_preferences:{hex}"), "{\"kinds\":[7]}")
+        .set(format!("user_preference_version:{hex}"), "1:abc")
+        .set(format!("campaign_consent:{hex}"), "1")
+        .hset(format!("delivery_budget:{hex}"), "ident-1", "gen-1")
+        .hset(format!("delivery_generations:{hex}"), "ident-1", "gen-1")
+        .hset(format!("delivery_dm_budget:{hex}"), "ident-1", "gen-1")
+        .hset(format!("delivery_dm_generations:{hex}"), "ident-1", "gen-1")
+        .hset(format!("notification_activity:{hex}"), "generation", "1")
+        .zadd(format!("notification_active:{hex}"), "sess", now_secs() + 60)
+        .zadd(
+            format!("notification_activity_sessions:{hex}"),
+            session,
+            now_secs(),
+        )
+        .hset(
+            format!("notification_activity_session:{hex}:{session}"),
+            "last_sequence",
+            "1",
+        )
+        .set(
+            format!("notification_work_generation:{hex}:workhash"),
+            "gen-1",
+        )
+        .sadd(format!("notify_subs:{hex}"), creator.to_hex())
+        .set(format!("notify_subs_ts:{hex}"), "1:abc")
+        .sadd(format!("notify_watchers:{}", creator.to_hex()), &hex)
+        .set(
+            format!("notify_rate:{hex}:{}", creator.to_hex()),
+            "1",
+        )
+        .sadd(format!("notify_watchers:{hex}"), watcher.to_hex())
+        .zadd(format!("coalesce:emitted:{hex}"), "e-1", now_secs())
+        .hset(format!("coalesce:throttle:{hex}"), "tokens", "1")
+        .hset(format!("coalesce:g:{group_id}"), "owner", &hex)
+        .pfadd(format!("coalesce:hll:{group_id}"), "actor-1")
+        .zadd("coalesce:due", &group_id, now_secs() + 60)
+        .zadd("coalesce:leases", &group_id, now_secs() + 60)
+        .set(format!("coalesce:disp:{event_id_hex}:{hex}"), "i:e-1")
+        .set(format!("dedup:{event_id_hex}:{hex}"), "1")
+        .set(
+            format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()),
+            "1",
+        )
+        // Deliberately kept by the purge: the replay fence for the removed
+        // token, and a bare per-event claim that names no account.
+        .set(
+            format!("device_registration_order:{}", blake3::hash(token.as_bytes()).to_hex()),
+            "{\"at\":1}",
+        )
+        .set(format!("dedup:{event_id_hex}"), "1");
+
+    pipe.query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed pipeline");
+
+    let mut keys = owner_keys(deleted);
+    keys.push(format!("notification_activity_session:{hex}:{session}"));
+    keys.push(format!("notification_work_generation:{hex}:workhash"));
+    keys.push(format!("notify_watchers:{}", creator.to_hex()));
+    keys.push(format!("notify_rate:{hex}:{}", creator.to_hex()));
+    keys.push(format!("coalesce:g:{group_id}"));
+    keys.push(format!("coalesce:hll:{group_id}"));
+    keys.push(format!("coalesce:disp:{event_id_hex}:{hex}"));
+    keys.push(format!("dedup:{event_id_hex}:{hex}"));
+    keys.push(format!("dedup:{event_id_hex}"));
+    keys.push(format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()));
+    keys.push(format!("device_registration_order:{}", blake3::hash(token.as_bytes()).to_hex()));
+    keys
+}
+
+fn live_activity_reg(owner_hex: &str, coordinate_d: &str) -> LiveActivityRegistration {
+    let posted_at = now_secs() - 60;
+    LiveActivityRegistration {
+        activity_token: unique_token("activity"),
+        post_coordinate: format!("34236:{owner_hex}:{coordinate_d}"),
+        post_event_ids: vec![unique_token("post")],
+        posted_at,
+        window_ends_at: posted_at + 3600,
+        show_first_run_note: true,
+        state: ActivityState::Active,
+    }
+}
+
+fn live_activity_id(reg: &LiveActivityRegistration) -> String {
+    let owner = reg.post_coordinate.split(':').nth(1).unwrap();
+    blake3::hash(format!("{owner}:{}", reg.activity_token).as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// The purge removes every account-scoped family and keeps exactly the
+/// documented exceptions.
+#[tokio::test]
+async fn purge_removes_every_account_scoped_family() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let deleted = Keys::generate().public_key();
+    let creator = Keys::generate().public_key();
+    let watcher = Keys::generate().public_key();
+    let token = unique_token("fcm");
+    let session = unique_token("session");
+    let event_id_hex = test_event_id(1).to_hex();
+
+    let mut keys = seed_account(
+        &pool,
+        &deleted,
+        &creator,
+        &watcher,
+        &token,
+        &session,
+        "b-1",
+        "t-1",
+        &event_id_hex,
+    )
+    .await;
+
+    // Two live activities for the deleted account, on two devices.
+    let reg_a = live_activity_reg(&deleted.to_hex(), "d-a");
+    let reg_b = live_activity_reg(&deleted.to_hex(), "d-b");
+    let fcm_a = unique_token("fcm");
+    let fcm_b = unique_token("fcm");
+    live_store::upsert_active(
+        &pool,
+        &deleted.to_hex(),
+        &fcm_a,
+        &reg_a,
+        now_secs(),
+        &event_id_hex,
+        now_secs() * 1000 + 60_000,
+        PER_OWNER,
+        TOTAL,
+    )
+    .await
+    .unwrap();
+    live_store::upsert_active(
+        &pool,
+        &deleted.to_hex(),
+        &fcm_b,
+        &reg_b,
+        now_secs(),
+        &event_id_hex,
+        now_secs() * 1000 + 60_000,
+        PER_OWNER,
+        TOTAL,
+    )
+    .await
+    .unwrap();
+    let id_a = live_activity_id(&reg_a);
+    let id_b = live_activity_id(&reg_b);
+    keys.push(format!("live_activity:{id_a}"));
+    keys.push(format!("live_activity:{id_b}"));
+    keys.push(format!(
+        "live_activity_token_owner:{}",
+        blake3::hash(reg_a.activity_token.as_bytes()).to_hex()
+    ));
+    keys.push(format!(
+        "live_activity_token_owner:{}",
+        blake3::hash(reg_b.activity_token.as_bytes()).to_hex()
+    ));
+    keys.push(format!(
+        "live_activity_device:{}:{}",
+        deleted.to_hex(),
+        blake3::hash(fcm_a.as_bytes()).to_hex()
+    ));
+    keys.push(format!(
+        "live_activity_device:{}:{}",
+        deleted.to_hex(),
+        blake3::hash(fcm_b.as_bytes()).to_hex()
+    ));
+
+    let summary = account_purge::purge_account(&pool, &deleted).await.unwrap();
+    assert_eq!(summary.tokens, 1, "one seeded token must be deregistered");
+    assert!(
+        summary.live_activities >= 2,
+        "both live activities must be accounted for: {summary:?}"
+    );
+
+    let hex = deleted.to_hex();
+    // Tokens and per-device state.
+    for key in [
+        format!("user_tokens:{hex}"),
+        format!("notification_activity:{hex}"),
+        format!("notification_active:{hex}"),
+        format!("notification_activity_sessions:{hex}"),
+        format!("notification_activity_session:{hex}:{session}"),
+        format!("notification_work_generation:{hex}:workhash"),
+        format!("user_preferences:{hex}"),
+        format!("user_preference_version:{hex}"),
+        format!("campaign_consent:{hex}"),
+        format!("delivery_budget:{hex}"),
+        format!("delivery_generations:{hex}"),
+        format!("delivery_dm_budget:{hex}"),
+        format!("delivery_dm_generations:{hex}"),
+        format!("notify_subs:{hex}"),
+        format!("notify_subs_ts:{hex}"),
+        format!("notify_watchers:{hex}"),
+        format!("notify_rate:{hex}:{}", creator.to_hex()),
+        format!("coalesce:emitted:{hex}"),
+        format!("coalesce:throttle:{hex}"),
+        format!("coalesce:disp:{event_id_hex}:{hex}"),
+        format!("dedup:{event_id_hex}:{hex}"),
+        format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()),
+        format!("live_activity_owner:{hex}"),
+    ] {
+        assert!(
+            !exists(&pool, &key).await,
+            "the purge must remove {key}"
+        );
+    }
+
+    // Shared per-device entries and reverse index memberships.
+    assert_eq!(hget(&pool, "token_to_pubkey", &token).await, None);
+    assert_eq!(hget(&pool, "token_timezone_offsets", &token).await, None);
+    assert_eq!(hget(&pool, "token_timezone_names", &token).await, None);
+    assert_eq!(hget(&pool, "token_campaign_target_types", &token).await, None);
+    assert_eq!(hget(&pool, "token_release_metadata", &token).await, None);
+    assert_eq!(hget(&pool, "token_dm_routing_owners", &token).await, None);
+    assert_eq!(zscore(&pool, "stale_tokens", &token).await, None);
+
+    // The deleted account's membership in other creators' watcher sets is
+    // gone, and so are its buffered coalescing groups.
+    let mut conn = pool.get().await.expect("redis connection");
+    let is_watcher: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("notify_watchers:{}", creator.to_hex()))
+        .arg(&hex)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(is_watcher, 0, "reverse-index membership must be removed");
+    drop(conn);
+    let group_id = format!("activity:{hex}:t-1:b-1");
+    assert_eq!(zscore(&pool, "coalesce:due", &group_id).await, None);
+    assert_eq!(zscore(&pool, "coalesce:leases", &group_id).await, None);
+
+    // Live Activities: ended, unscheduled, tokens dropped, tombstones kept.
+    for (id, reg, fcm) in [(&id_a, &reg_a, &fcm_a), (&id_b, &reg_b, &fcm_b)] {
+        assert_eq!(
+            hget(&pool, &format!("live_activity:{id}"), "state").await,
+            Some("ended".to_string()),
+            "activity {id} must be tombstoned, not deleted, for replay protection"
+        );
+        assert_eq!(
+            hget(&pool, &format!("live_activity:{id}"), "fcm_token").await,
+            None,
+            "the stored FCM token must be dropped"
+        );
+        assert_eq!(
+            hget(&pool, &format!("live_activity:{id}"), "activity_token").await,
+            None
+        );
+        assert_eq!(zscore(&pool, "live_activity_jobs", id).await, None);
+        assert!(
+            !exists(
+                &pool,
+                &format!(
+                    "live_activity_token_owner:{}",
+                    blake3::hash(reg.activity_token.as_bytes()).to_hex()
+                )
+            )
+            .await,
+            "the token binding must be removed"
+        );
+        assert!(
+            !exists(
+                &pool,
+                &format!(
+                    "live_activity_device:{}:{}",
+                    hex,
+                    blake3::hash(fcm.as_bytes()).to_hex()
+                )
+            )
+            .await,
+            "the device entry must be cleared"
+        );
+    }
+
+    // Deliberately kept: the replay fence for the removed token, and the
+    // bare per-event claim, which names no account.
+    assert!(
+        exists(
+            &pool,
+            &format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            )
+        )
+        .await,
+        "the device replay fence must survive the purge"
+    );
+    assert!(
+        exists(&pool, &format!("dedup:{event_id_hex}")).await,
+        "the bare per-event claim must survive the purge"
+    );
+
+    del(&pool, &keys).await;
+}
+
+/// Purging one account must never take another owner's mapping or metadata
+/// with it, even when corrupt state leaves the foreign-owned token in the
+/// deleted account's set.
+#[tokio::test]
+async fn purging_tokens_never_deletes_another_owners_mapping() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let deleted = Keys::generate().public_key();
+    let other = Keys::generate().public_key();
+    let token = unique_token("fcm");
+    let seeded_at = now_secs();
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        // Corrupt state: the token sits in the deleted account's set but
+        // maps to (and carries metadata for) another owner.
+        .sadd(format!("user_tokens:{}", deleted.to_hex()), &token)
+        .hset("token_to_pubkey", &token, other.to_hex())
+        .hset("token_release_metadata", &token, "{\"platform\":\"ios\"}")
+        .zadd("stale_tokens", &token, seeded_at)
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let summary = account_purge::purge_account(&pool, &deleted)
+        .await
+        .unwrap();
+    assert_eq!(summary.tokens, 1);
+
+    assert!(
+        !exists(&pool, &format!("user_tokens:{}", deleted.to_hex())).await,
+        "the set membership must be removed"
+    );
+    assert_eq!(
+        hget(&pool, "token_to_pubkey", &token).await,
+        Some(other.to_hex()),
+        "the other owner's mapping must survive"
+    );
+    assert_eq!(
+        hget(&pool, "token_release_metadata", &token).await,
+        Some("{\"platform\":\"ios\"}".to_string()),
+        "the other owner's device metadata must survive"
+    );
+    assert_eq!(
+        zscore(&pool, "stale_tokens", &token).await,
+        Some(seeded_at as f64),
+        "the other owner's sweep tracking must survive"
+    );
+
+    // The guard preserved the other owner's entries; remove what this test
+    // seeded so the shared structures are left as they were found.
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .atomic()
+        .zrem("stale_tokens", &token)
+        .hdel("token_to_pubkey", &token)
+        .hdel("token_release_metadata", &token)
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// Orphaned shared entries — metadata naming the deleted account with no set
+/// membership — survive the purge. This is the documented boundary in
+/// `src/account_purge.rs`: every writer keeps set membership and shared
+/// fields together in one atomic script, so the purge cannot orphan a token
+/// and neither can a registration racing it; whatever predates that
+/// invariant cannot be found without walking the shared hashes field by
+/// field, and it cannot route a push because delivery reads tokens through
+/// `user_tokens`.
+#[tokio::test]
+async fn orphaned_shared_entries_survive_the_purge_by_design() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let deleted = Keys::generate().public_key();
+    let orphan = unique_token("orphan");
+    let hex = deleted.to_hex();
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .hset("token_to_pubkey", &orphan, &hex)
+        .hset("token_release_metadata", &orphan, "{\"platform\":\"ios\"}")
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    account_purge::purge_account(&pool, &deleted).await.unwrap();
+
+    assert_eq!(
+        hget(&pool, "token_to_pubkey", &orphan).await,
+        Some(hex),
+        "the documented boundary: orphaned fields are out of the purge's reach"
+    );
+    assert_eq!(
+        hget(&pool, "token_release_metadata", &orphan).await,
+        Some("{\"platform\":\"ios\"}".to_string())
+    );
+
+    // Leave Redis as we found it.
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("HDEL")
+        .arg("token_to_pubkey")
+        .arg(&orphan)
+        .query_async(&mut *conn)
+        .await;
+    let _: redis::RedisResult<i64> = redis::cmd("HDEL")
+        .arg("token_release_metadata")
+        .arg(&orphan)
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// The vanish gate: the completion claim appears only after a successful
+/// purge, a crash or failure leaves the event retryable, concurrent purges
+/// of one account collapse, and repeat vanishes that would find nothing are
+/// throttled — unless the account re-registered tokens.
+#[tokio::test]
+async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let account = Keys::generate().public_key();
+    let hex = account.to_hex();
+    // Distinct seeds from every other test in this file: the bare
+    // `dedup:{event-id}` claims collide across tests, and another test's
+    // cleanup must not be able to delete this test's claim mid-flight.
+    let first = test_event_id(21);
+    let second = test_event_id(22);
+    let third = test_event_id(23);
+    let fourth = test_event_id(24);
+
+    // Fresh account: the first vanish runs and holds the lock.
+    assert_eq!(
+        redis_store::gate_account_purge(&pool, &first, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
+            .await
+            .unwrap(),
+        AccountPurgeGate::Run
+    );
+    assert!(
+        exists(&pool, &format!("account_purge:inprogress:{hex}")).await,
+        "the gate must hold the in-progress lock while the purge runs"
+    );
+
+    // A second vanish for the same account while the first is in flight is
+    // covered by it, and stays unclaimed so a replay can retry if needed.
+    assert_eq!(
+        redis_store::gate_account_purge(&pool, &second, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
+            .await
+            .unwrap(),
+        AccountPurgeGate::InProgress
+    );
+    assert!(!exists(&pool, &format!("dedup:{}", second.to_hex())).await);
+
+    // A failed purge abandons the lock and leaves the event unclaimed: the
+    // next replay of the same event id runs again.
+    redis_store::abandon_account_purge(&pool, &first, &account)
+        .await
+        .unwrap();
+    assert!(!exists(&pool, &format!("account_purge:inprogress:{hex}")).await);
+    assert!(!exists(&pool, &format!("dedup:{}", first.to_hex())).await);
+    assert_eq!(
+        redis_store::gate_account_purge(&pool, &first, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
+            .await
+            .unwrap(),
+        AccountPurgeGate::Run,
+        "an abandoned purge must be retryable by a replay"
+    );
+
+    // Completing the purge writes the claim and the done marker and clears
+    // the lock, all at once.
+    account_purge::purge_account(&pool, &account).await.unwrap();
+    redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS, TEST_CLAIM_SECS)
+        .await
+        .unwrap();
+    assert!(exists(&pool, &format!("dedup:{}", first.to_hex())).await);
+    assert!(exists(&pool, &format!("account_purge:done:{hex}")).await);
+    assert!(!exists(&pool, &format!("account_purge:inprogress:{hex}")).await);
+
+    assert_eq!(
+        redis_store::gate_account_purge(&pool, &first, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
+            .await
+            .unwrap(),
+        AccountPurgeGate::AlreadyCompleted,
+        "a completed vanish stays suppressed"
+    );
+
+    // A different event id for the same, now-empty account is throttled and
+    // claimed: it would re-walk the keyspace only to find nothing.
+    assert_eq!(
+        redis_store::gate_account_purge(&pool, &third, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
+            .await
+            .unwrap(),
+        AccountPurgeGate::RecentlyPurged
+    );
+    assert!(exists(&pool, &format!("dedup:{}", third.to_hex())).await);
+
+    // But the honest flow the throttle must not hurt: the account
+    // re-registers a token and vanishes again, so the gate passes.
+    let token = unique_token("fcm");
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(format!("user_tokens:{hex}"), &token)
+        .hset("token_to_pubkey", &token, &hex)
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    assert_eq!(
+        redis_store::gate_account_purge(&pool, &fourth, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
+            .await
+            .unwrap(),
+        AccountPurgeGate::Run,
+        "a re-registered account must be purgeable again"
+    );
+
+    redis_store::abandon_account_purge(&pool, &fourth, &account)
+        .await
+        .unwrap();
+    del(
+        &pool,
+        &[
+            format!("user_tokens:{hex}"),
+            format!("account_purge:inprogress:{hex}"),
+            format!("account_purge:done:{hex}"),
+            format!("dedup:{}", first.to_hex()),
+            format!("dedup:{}", third.to_hex()),
+        ],
+    )
+    .await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("HDEL")
+        .arg("token_to_pubkey")
+        .arg(&token)
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// Ending an account's Live Activities keeps the tombstones, so a replayed
+/// `active` registration cannot restart a card for the deleted account.
+#[tokio::test]
+async fn a_replayed_active_registration_cannot_restart_a_purged_activity() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let owner = Keys::generate().public_key();
+    let owner_hex = owner.to_hex();
+    let reg = live_activity_reg(&owner_hex, "d-a");
+    let fcm = unique_token("fcm");
+    let id = live_activity_id(&reg);
+
+    live_store::upsert_active(
+        &pool,
+        &owner_hex,
+        &fcm,
+        &reg,
+        now_secs(),
+        &test_event_id(7).to_hex(),
+        now_secs() * 1000 + 60_000,
+        PER_OWNER,
+        TOTAL,
+    )
+    .await
+    .unwrap();
+
+    let ended = live_store::purge_owner(&pool, &owner_hex).await.unwrap();
+    assert!(ended >= 1, "the activity must be counted: {ended}");
+
+    // The tombstone must refuse a replayed `active` for the same token.
+    let replay = live_store::upsert_active(
+        &pool,
+        &owner_hex,
+        &fcm,
+        &reg,
+        now_secs() + 30,
+        &test_event_id(8).to_hex(),
+        now_secs() * 1000 + 90_000,
+        PER_OWNER,
+        TOTAL,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay,
+        live_store::UpsertOutcome::Tombstoned,
+        "a replayed active registration must not restart a purged activity"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("live_activity:{id}"),
+            format!("live_activity_owner:{owner_hex}"),
+            format!(
+                "live_activity_token_owner:{}",
+                blake3::hash(reg.activity_token.as_bytes()).to_hex()
+            ),
+        ],
+    )
+    .await;
+}
