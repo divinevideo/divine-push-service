@@ -514,11 +514,13 @@ purges again.
 The same gate throttles repeat vanishes: after a completed purge, another
 vanish for the account is claimed and skipped only while the done marker lives
 *and every probed account-scoped family is empty* — tokens, preferences,
-campaign consent, bells and their reverse index, Live Activities — because an
+campaign consent, the bell list with its ordering stamp (an applied empty
+list writes the stamp too) and its reverse index, Live Activities — because an
 account that re-registered without a device token (a Live Activity card, a
 preference snapshot, a bell list) still has state a genuinely newer vanish
-must purge. The scan-swept families carry their own TTLs, so a skip cannot
-strand unbounded state. A global fixed-window counter
+must purge. The probe covers every account-scoped family without its own TTL;
+the scan-swept families carry their own TTLs, so a skip cannot strand
+unbounded state. A global fixed-window counter
 (`account_purge:rate`, `service.account_purge_max_per_hour`) bounds how many
 purges may be admitted per hour across all accounts, counting only admitted
 ones — a denial costs one O(1) gate script and cannot consume budget, so a
@@ -839,7 +841,7 @@ The canonical registration and removal rules live in the push specification's
 | `dedup:{event_id}:{recipient}` | String | Per-recipient content-delivery claim with TTL. Acquired before FCM, retained after any successful or ambiguous delivery, and released after confirmed retryable failure |
 | `dedup:34236:{type}:{owner}:{d-tag}:{recipient}` | String | Per-recipient video delivery decision, retained for the configured coordinate TTL (one year by default). `{type}` is the notification type (`newPost`, `mention`), so a bell and a mention for the same video coordinate keep independent records. A delivered mention writes both records, since naming the video already tells the recipient it exists; a delivered or rate-limited bell writes its own |
 | `account_purge:inprogress:{pubkey}` | String | Short-lived lock held while one replica purges a vanished account; the value is the vanish event id. Expires on its own if the replica dies mid-purge, so a replay retries. Serializes concurrent purges of one account |
-| `account_purge:done:{pubkey}` | String | Completed-purge marker, TTL `processed_event_ttl_secs`. While it lives and every probed account-scoped family (tokens, preferences, consent, bells and their reverse index, Live Activities) is empty, further unique vanish events for the account are claimed and skipped, bounding the keyspace walks one signer can force; a re-registration through any family makes a newer vanish a real purge |
+| `account_purge:done:{pubkey}` | String | Completed-purge marker, TTL `processed_event_ttl_secs`. While it lives and every probed account-scoped family (tokens, preferences, consent, the bell list with its ordering stamp and reverse index, Live Activities) is empty, further unique vanish events for the account are claimed and skipped, bounding the keyspace walks one signer can force; a re-registration through any family makes a newer vanish a real purge |
 | `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written when a purge starts (stamped with the vanish's publication instant minus a second, so the event's own retry after a failed purge is not subsumed) and raised to the Redis-time completion when it finishes. The vanish gate claims and skips vanish events older than it (a distinct stale event can never purge re-registered data, even after a restore), the notify-list replacement drops lists published before it and skips deleted creators, and the registration, preference, and Live Activity paths drop writes published before it from the moment the purge starts; a write published after it applies because it postdates the deletion — that is the restore |
 | `account_purge:rate` | String | Global fixed-window counter of purges admitted this hour, TTL one hour; the limit is `service.account_purge_max_per_hour`. Only admitted purges consume budget, so a flood of denials cannot starve real deletions; denied vanish events stay unclaimed and retry on the next fetch |
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |

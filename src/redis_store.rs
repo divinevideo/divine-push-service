@@ -1158,10 +1158,12 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   a Live Activity registration, a preference update, or a notify list —
 ///   has state in the other account-scoped families, and a genuinely newer
 ///   vanish must still purge it, so the marker only short-circuits when
-///   every probed family is empty. The probe list is the O(1)-keyed
-///   families (tokens, preferences, campaign consent, bells and their
-///   reverse index, Live Activities); the scan-swept families all carry
-///   their own TTLs, so a skip cannot strand unbounded state.
+///   every probed family is empty. The probe list is every account-scoped
+///   family without its own TTL — tokens, preferences, campaign consent,
+///   the bell list and its ordering stamp (an applied empty list writes
+///   the stamp too), the reverse watcher index, and Live Activities; the
+///   scan-swept families all carry their own TTLs, so a skip cannot strand
+///   unbounded state.
 /// - `account_purge:rate` is a global fixed-window counter, because the
 ///   per-account rules do not bound a signer with unlimited fresh pubkeys:
 ///   without it, one attacker can force unbounded keyspace walks and stall
@@ -1191,13 +1193,17 @@ pub async fn gate_account_purge(
         if redis.call('EXISTS', KEYS[3]) == 1 then
           -- The done marker may only short-circuit an account with nothing
           -- left to purge; a re-registration through any non-token family
-          -- makes a genuinely newer vanish a real purge.
+          -- makes a genuinely newer vanish a real purge. The probe covers
+          -- every account-scoped family without its own TTL, including the
+          -- bell list's ordering stamp, which an applied empty list also
+          -- writes.
           if redis.call('EXISTS', KEYS[4]) == 0
              and redis.call('EXISTS', KEYS[7]) == 0
              and redis.call('EXISTS', KEYS[8]) == 0
              and redis.call('EXISTS', KEYS[9]) == 0
              and redis.call('EXISTS', KEYS[10]) == 0
              and redis.call('EXISTS', KEYS[11]) == 0
+             and redis.call('EXISTS', KEYS[12]) == 0
           then
             redis.call('SET', KEYS[1], '1', 'EX', ARGV[2])
             return 4
@@ -1237,6 +1243,7 @@ pub async fn gate_account_purge(
         .key(build_notify_subs_key(pubkey))
         .key(format!("{}{}", NOTIFY_WATCHERS_PREFIX, pubkey.to_hex()))
         .key(format!("{}{}", crate::live_activity::store::OWNER_PREFIX, pubkey.to_hex()))
+        .key(build_notify_subs_ts_key(pubkey))
         .arg(lock_secs)
         .arg(claim_secs)
         .arg(event_id.to_hex())

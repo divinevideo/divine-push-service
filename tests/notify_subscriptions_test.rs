@@ -778,12 +778,25 @@ async fn test_watcher_pages_walk_to_full_coverage() {
     }
 }
 
-/// Seed the durable account-deletion tombstone the purge leaves behind,
-/// stamped with the purge-completion time.
+/// The account-deletion record key, computed inline rather than through
+/// `redis_store::account_purge_tombstone_key`: this test file deliberately
+/// references nothing the base commit lacks, so the parent verification can
+/// compile it per-target and demonstrate the guards' absence behaviorally
+/// instead of as a compile error. The format is `blake3(pubkey-hex)` hashed,
+/// the same convention the device ordering fences use.
+fn deletion_record_key(pubkey: &PublicKey) -> String {
+    format!(
+        "account_purge:tombstone:{}",
+        blake3::hash(pubkey.to_hex().as_bytes()).to_hex()
+    )
+}
+
+/// Seed the durable account-deletion record the purge leaves behind,
+/// stamped with the deletion instant.
 async fn seed_tombstone(pool: &redis_store::RedisPool, pubkey: &PublicKey, deleted_at: u64) {
     let mut conn = pool.get().await.expect("redis connection");
     let _: String = redis::cmd("SET")
-        .arg(redis_store::account_purge_tombstone_key(pubkey))
+        .arg(deletion_record_key(pubkey))
         .arg(deleted_at)
         .query_async(&mut *conn)
         .await
@@ -791,7 +804,7 @@ async fn seed_tombstone(pool: &redis_store::RedisPool, pubkey: &PublicKey, delet
 }
 
 async fn tombstone_exists(pool: &redis_store::RedisPool, pubkey: &PublicKey) -> bool {
-    key_exists(pool, &redis_store::account_purge_tombstone_key(pubkey)).await
+    key_exists(pool, &deletion_record_key(pubkey)).await
 }
 
 async fn key_exists(pool: &redis_store::RedisPool, key: &str) -> bool {
@@ -858,7 +871,7 @@ async fn a_replayed_pre_deletion_list_cannot_rebuild_a_deleted_accounts_bells() 
     cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(redis_store::account_purge_tombstone_key(&subscriber))
+        .arg(deletion_record_key(&subscriber))
         .query_async(&mut *conn)
         .await;
 }
@@ -1000,7 +1013,7 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
     cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(redis_store::account_purge_tombstone_key(&deleted_creator))
+        .arg(deletion_record_key(&deleted_creator))
         .query_async(&mut *conn)
         .await;
 }

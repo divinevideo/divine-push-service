@@ -1033,3 +1033,102 @@ async fn the_purge_sweeps_stray_new_post_rate_markers() {
         "the purge removes the bell list itself"
     );
 }
+
+/// An applied empty bell list is a supported restore: it names no creators,
+/// but its ordering stamp is still a per-pubkey record the purge owns. After
+/// a purge, the stamp is the only account-scoped key such a restore leaves,
+/// so the done-marker probe must see it: otherwise a genuinely newer vanish
+/// is skipped as an empty repeat and the stamp outlives the deletion.
+#[tokio::test]
+async fn an_empty_list_restore_keeps_the_account_purgeable() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let account = Keys::generate().public_key();
+    let hex = account.to_hex();
+
+    // The first deletion completes and leaves the done marker and the
+    // deletion record behind.
+    let first = test_event_id(41);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &first,
+            &account,
+            now_secs() - 200,
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+    );
+    account_purge::purge_account(&pool, &account).await.unwrap();
+    redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS, TEST_CLAIM_SECS)
+        .await
+        .unwrap();
+
+    // A post-deletion empty list applies: the account is alive again, the
+    // forward set stays empty, and only the ordering stamp records the
+    // restore.
+    let applied = redis_store::replace_notify_subscriptions(
+        &pool,
+        &account,
+        &[],
+        now_secs() + 100,
+        &test_event_id(42),
+    )
+    .await
+    .unwrap();
+    assert!(applied, "an empty post-deletion list must apply");
+    assert!(!exists(&pool, &format!("notify_subs:{hex}")).await);
+    assert!(
+        exists(&pool, &format!("notify_subs_ts:{hex}")).await,
+        "an applied empty list still writes the ordering stamp"
+    );
+
+    // A genuinely newer vanish must not be skipped as an empty repeat: the
+    // probe sees the stamp, the purge runs, and the stamp goes with it.
+    let second = test_event_id(43);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &second,
+            &account,
+            now_secs() + 200,
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+        "a newer vanish must purge the stamp an empty-list restore left"
+    );
+    account_purge::purge_account(&pool, &account).await.unwrap();
+    redis_store::complete_account_purge(
+        &pool,
+        &second,
+        &account,
+        TEST_CLAIM_SECS,
+        TEST_CLAIM_SECS,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !exists(&pool, &format!("notify_subs_ts:{hex}")).await,
+        "the second purge removes the surviving ordering stamp"
+    );
+
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&account),
+            format!("account_purge:done:{hex}"),
+            format!("dedup:{}", first.to_hex()),
+            format!("dedup:{}", second.to_hex()),
+        ],
+    )
+    .await;
+}

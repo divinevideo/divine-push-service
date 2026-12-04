@@ -389,7 +389,9 @@ route a push.
   run before the vanish fetch.
 - Services SHOULD also bound the purge's cost: throttle repeated vanish
   requests per account — a throttle based on "the account holds nothing to
-  purge" MUST probe every account-scoped family before skipping, or a
+  purge" MUST probe every account-scoped family before skipping, including
+  the ones a partial restore leaves behind (an applied empty bell list
+  writes its ordering stamp even though it names no creators), or a
   re-registration without a device token leaves state a real second deletion
   never reaches — and rate-limit purges globally against a flood of vanish
   events from unlimited fresh keys, deferring (unclaimed) anything past the
