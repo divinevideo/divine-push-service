@@ -192,6 +192,8 @@ results influence work.
 - `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` - Per-recipient video delivery, so a NIP-33 edit does not re-notify. Scoped by notification type so a bell does not suppress a later mention on the same video. The scoping is one-directional: a delivered mention also writes the `newPost` record, because naming the video already tells the recipient it exists
 - `account_purge:inprogress:{pubkey}` - Short-lived lock held while one replica runs the account purge; the value is the vanish event id, and expiry is the crash story that keeps an interrupted purge replayable
 - `account_purge:done:{pubkey}` - Completed-purge marker; while it lives and the account holds no re-registered tokens, further unique vanish events are claimed and skipped, bounding the keyspace walks one signer can force
+- `account_purge:tombstone:{pubkey}` - Durable record of a completed purge, stamped with its Redis-time completion: rejects vanish events older than the purge (a distinct stale event can never purge re-registered data), and the notify-list replacement drops lists published before it, skips deleted creators and clears it on the first post-deletion list
+- `account_purge:rate` - Global fixed-window counter of purges started this hour; the limit is `service.account_purge_max_per_hour` and a denied vanish stays unclaimed for the next fetch
 - `fanout:enqueued:{event_id}` - Initial durable new-post fan-out enqueue marker
 - `new_post_fanout_jobs` - Sorted set of durable cursor-page jobs, scored by availability or lease expiry
 - `notify_subs:{subscriber}` - Creators this user has belled

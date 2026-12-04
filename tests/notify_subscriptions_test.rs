@@ -777,3 +777,202 @@ async fn test_watcher_pages_walk_to_full_coverage() {
         cleanup(&pool, &keys_for(subscriber, &[creator])).await;
     }
 }
+
+/// Seed the durable account-deletion tombstone the purge leaves behind,
+/// carrying the purge-completion time it stamps.
+async fn seed_tombstone(pool: &redis_store::RedisPool, pubkey: &PublicKey, deleted_at: u64) {
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: String = redis::cmd("SET")
+        .arg(format!("account_purge:tombstone:{}", pubkey.to_hex()))
+        .arg(deleted_at)
+        .query_async(&mut *conn)
+        .await
+        .expect("seed tombstone");
+}
+
+async fn tombstone_exists(pool: &redis_store::RedisPool, pubkey: &PublicKey) -> bool {
+    let mut conn = pool.get().await.expect("redis connection");
+    let exists: i64 = redis::cmd("EXISTS")
+        .arg(format!("account_purge:tombstone:{}", pubkey.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .expect("tombstone existence");
+    exists == 1
+}
+
+async fn key_exists(pool: &redis_store::RedisPool, key: &str) -> bool {
+    let mut conn = pool.get().await.expect("redis connection");
+    let exists: i64 = redis::cmd("EXISTS")
+        .arg(key)
+        .query_async(&mut *conn)
+        .await
+        .expect("key existence");
+    exists == 1
+}
+
+/// A list published before the account's purge-completion time must never rebuild
+/// the deleted account's bells, however often the relays replay it — the
+/// startup replay refetches exactly this shape from relay history.
+///
+/// Regression test for the startup-replay-undoes-the-purge bug: the notify
+/// list apply consults the deletion tombstone and drops the pre-deletion
+/// list whole.
+#[tokio::test]
+async fn a_replayed_pre_deletion_list_cannot_rebuild_a_deleted_accounts_bells() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let creator = Keys::generate().public_key();
+    cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
+
+    // The purge for this account completed; its tombstone says the account
+    // was deleted at 1000.
+    seed_tombstone(&pool, &subscriber, 1000).await;
+
+    let applied = redis_store::replace_notify_subscriptions(
+        &pool,
+        &subscriber,
+        &[creator],
+        900,
+        &test_event_id(1),
+    )
+    .await
+    .expect("replace should succeed");
+    assert!(
+        !applied,
+        "a list published before the purge-completion time must be dropped"
+    );
+
+    assert!(
+        !key_exists(&pool, &format!("notify_subs:{}", subscriber.to_hex())).await,
+        "the deleted account's bell list must not be rebuilt"
+    );
+    assert!(
+        redis_store::get_notify_watchers(&pool, &creator)
+            .await
+            .expect("watchers lookup")
+            .is_empty(),
+        "the deleted account must not re-enter any creator's watchers set"
+    );
+    assert!(
+        tombstone_exists(&pool, &subscriber).await,
+        "an ignored replay leaves the deletion record in place"
+    );
+
+    cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg(format!("account_purge:tombstone:{}", subscriber.to_hex()))
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// A list published after the purge-completion time can only be signed by a live
+/// signer: it applies, and it retires the deletion record so the account's
+/// bells work again — the same-key re-registration healing path.
+#[tokio::test]
+async fn a_post_deletion_list_restores_the_account_and_retires_the_tombstone() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let creator = Keys::generate().public_key();
+    cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
+
+    seed_tombstone(&pool, &subscriber, 1000).await;
+
+    let applied = redis_store::replace_notify_subscriptions(
+        &pool,
+        &subscriber,
+        &[creator],
+        1100,
+        &test_event_id(1),
+    )
+    .await
+    .expect("replace should succeed");
+    assert!(applied, "a post-deletion list must apply");
+
+    assert_eq!(
+        redis_store::get_notify_watchers(&pool, &creator)
+            .await
+            .expect("watchers lookup"),
+        vec![subscriber],
+        "the restored account's bells must reach the reverse index"
+    );
+    assert!(
+        !tombstone_exists(&pool, &subscriber).await,
+        "restoring the account must retire the deletion record"
+    );
+
+    cleanup(&pool, &keys_for(&subscriber, &[creator])).await;
+}
+
+/// No list — not even another user's — may recreate the watchers set of a
+/// deleted account: the creator filter keeps the deleted pubkey out of the
+/// reverse index and out of the forward list while its tombstone stands, so
+/// a resurrection re-adds it as an ordinary addition later.
+#[tokio::test]
+async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let deleted_creator = Keys::generate().public_key();
+    let live_creator = Keys::generate().public_key();
+    cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;
+
+    seed_tombstone(&pool, &deleted_creator, 1000).await;
+
+    let applied = redis_store::replace_notify_subscriptions(
+        &pool,
+        &subscriber,
+        &[deleted_creator, live_creator],
+        1200,
+        &test_event_id(1),
+    )
+    .await
+    .expect("replace should succeed");
+    assert!(applied, "the list itself still applies");
+
+    assert!(
+        !key_exists(
+            &pool,
+            &format!("notify_watchers:{}", deleted_creator.to_hex())
+        )
+        .await,
+        "no replay may recreate a deleted account's own watcher set"
+    );
+    assert_eq!(
+        redis_store::get_notify_watchers(&pool, &live_creator)
+            .await
+            .expect("watchers lookup"),
+        vec![subscriber],
+        "live creators on the same list are unaffected"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let names_deleted_creator: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("notify_subs:{}", subscriber.to_hex()))
+        .arg(deleted_creator.to_hex())
+        .query_async(&mut *conn)
+        .await
+        .expect("forward membership");
+    drop(conn);
+    assert_eq!(
+        names_deleted_creator, 0,
+        "a deleted creator is dropped from the forward set so a later list re-adds it once it returns"
+    );
+
+    cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg(format!(
+            "account_purge:tombstone:{}",
+            deleted_creator.to_hex()
+        ))
+        .query_async(&mut *conn)
+        .await;
+}

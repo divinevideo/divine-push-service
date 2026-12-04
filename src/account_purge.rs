@@ -45,6 +45,14 @@
 //!   `windowEndsAt` + 30 minutes, so a replayed `active` registration cannot
 //!   restart a card for the deleted account; everything token-bearing in
 //!   that module is removed at once.
+//! - The `live_activity_token_owner` bindings of activities that ended before
+//!   the purge. Ending erases the id from the owner set and the token from
+//!   the hash, so the purge's walk over the account's records cannot name
+//!   their key, and deleting a binding at end time would instead free a
+//!   still-secret activity token for another signer before its horizon —
+//!   the anti-hijack binding deliberately outlives a tombstone. They hold
+//!   only the owner's pubkey and expire at their activity's horizon, a few
+//!   hours after the vanished account's last post at most.
 //! - Orphaned shared per-device entries: a `token_to_pubkey` field or
 //!   timezone/capability/release metadata naming this account with no
 //!   matching `user_tokens` membership. Every writer keeps the membership
@@ -62,8 +70,16 @@
 //! for this account except a replay that would have expired anyway. The
 //! handler runs it under the per-account in-progress lock of
 //! `redis_store::gate_account_purge`, which bounds how often one signer can
-//! force the keyspace walks and releases itself if a replica dies mid-purge;
-//! see that function and `handle_account_deletion` for the claim lifecycle.
+//! force the keyspace walks, rejects vanish events older than the recorded
+//! deletion, and enforces a global hourly budget against a flood of fresh
+//! keys; it releases itself if a replica dies mid-purge. Completing the purge
+//! also records a durable tombstone (`account_purge:tombstone:{pubkey}`)
+//! stamped with the purge's completion time: the notify-list replacement
+//! consults it so relay replays cannot rebuild the deleted account's bells,
+//! the gate consults it so a stale distinct vanish cannot purge a
+//! re-registered account, and a same-key account that re-registers is
+//! restored by its first post-deletion list. See `gate_account_purge` and
+//! `handle_account_deletion` for the full claim lifecycle.
 
 use crate::activity;
 use crate::coalesce;

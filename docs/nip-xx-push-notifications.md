@@ -268,6 +268,11 @@ Requirements:
   from relay history answers differently than what was served live. Tracking the
   last applied `created_at` alone is not enough for this; the id has to be kept
   alongside it.
+- A service that also honors account deletion MUST consult the deletion record
+  when applying lists, or the replay undoes the purge: history holds every list
+  ever published, so a deleted subscriber's list would rebuild its
+  subscriptions on every replay and a deleted author's entry would rebuild the
+  reverse index. See [Account deletion](#account-deletion-nip-62-request-to-vanish).
 
 Because the list is public, **who a user subscribes to is public**. Clients
 SHOULD surface that rather than implying the subscription is private.
@@ -312,7 +317,10 @@ Kept on purpose: the per-event processing claims (`dedup:<event id>`, which
 name no account and expire within the replay horizon), the per-token ordering
 fences (they keep a replayed device event fenced after the purge and expire
 the same way), the Live Activity tombstones (replay protection, expiring with
-the activity's window), and orphaned per-device metadata entries that name the
+the activity's window), the activity-token bindings of activities that ended
+before the purge (the purge cannot name them, and deleting a binding at end
+time would free a still-secret token for another signer; they expire with the
+activity's window), and orphaned per-device metadata entries that name the
 account but hold no set membership — every writer keeps the membership and the
 metadata together atomically, so a purge cannot create one, and they cannot
 route a push.
@@ -334,9 +342,26 @@ route a push.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
   that did not complete, while a completed purge stays suppressed — including
-  against an account that re-registered after deleting. Services SHOULD also
-  throttle repeated vanish requests per account, since each purge walks
-  storage that the event id alone does not bound.
+  against an account that re-registered after deleting. The completion also
+  records a durable tombstone carrying the completion time: a *distinct*
+  vanish event older than that time asks for a deletion that already
+  happened and is claimed and skipped, so a stale event fetched after a
+  re-registration cannot purge the re-registered data. Only a genuinely newer
+  vanish — a real second deletion — purges again.
+- The tombstone is also what keeps the deletion from being undone by replay:
+  notify lists are re-derived from relay history on every startup and
+  refetched live on reconnects, so the notify-list apply MUST refuse a list
+  published at or before the subscriber's purge-completion time and MUST NOT
+  re-add a deleted account to any subscriber index, or the replay simply
+  rebuilds what the purge removed. A list published after the completion time
+  can only be signed by a live signer: it applies and retires the tombstone,
+  restoring a same-key account that re-registered after deleting. Where a
+  service replays notify lists from history at startup, that replay SHOULD
+  run before the vanish fetch.
+- Services SHOULD also bound the purge's cost: throttle repeated vanish
+  requests per account, and rate-limit purges globally against a flood of
+  vanish events from unlimited fresh keys, deferring (unclaimed) anything
+  past the limit so the next fetch retries it.
 
 ## Notification Triggers
 

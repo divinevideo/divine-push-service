@@ -300,10 +300,17 @@ impl NostrListener {
             }
         }
 
-        self.fetch_account_deletions(event_tx, service_pubkey, token)
+        // Notify lists replay before the vanish fetch. The vanish purge
+        // removes bell state, and the notify-list replay re-derives it from
+        // relay history — so the replay must land first and the purge last,
+        // or a fresh-Redis startup would end with a deleted account's bells
+        // rebuilt (the tombstone the notify-list script consults cannot
+        // pre-exist a wiped Redis). Live delivery is unaffected either way:
+        // it only reads the finished state.
+        self.process_historical_notify_lists(event_tx, service_pubkey, token)
             .await?;
 
-        self.process_historical_notify_lists(event_tx, service_pubkey, token)
+        self.fetch_account_deletions(event_tx, service_pubkey, token)
             .await
     }
 
@@ -319,6 +326,10 @@ impl NostrListener {
     /// vanish published while the subscription was down — during a relay
     /// outage longer than [`LIVE_EVENT_LOOKBACK`] — would otherwise never be
     /// seen at all.
+    ///
+    /// At startup this runs *after* the notify-list replay, so the purge lands
+    /// after any bell state the replay rebuilds; see
+    /// [`NostrListener::process_historical_events`].
     ///
     /// A failed fetch is logged and survived, matching the startup control
     /// replay: the next reconnect or restart fetches the same window again.
@@ -1607,5 +1618,129 @@ mod tests {
         assert!(!is_owned_subscription(&SubscriptionId::new(
             "another-component"
         )));
+    }
+
+    /// Redis for [`startup_replay_runs_notify_lists_before_vanish_requests`]:
+    /// the listener's state carries a pool, and nothing this test does needs
+    /// the connection beyond keeping the state constructible.
+    async fn test_redis_pool() -> Option<crate::redis_store::RedisPool> {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let pool = crate::redis_store::create_pool(&url, 5).await.ok()?;
+        let mut conn = pool.get().await.ok()?;
+        let pong: std::result::Result<String, _> =
+            redis::cmd("PING").query_async(&mut *conn).await;
+        drop(conn);
+        pong.ok().map(|_| pool)
+    }
+
+    /// A notify list is replaceable, so the startup replay re-derives every
+    /// user's bells from relay history; a vanish purge removes exactly that
+    /// state. The vanish fetch must therefore run after the notify-list
+    /// replay, or a fresh-Redis startup — where the deletion tombstone the
+    /// notify-list script consults cannot pre-exist, because Redis was wiped
+    /// with everything else — would end with a deleted account's bells
+    /// rebuilt from its own replayed list and from other users' lists naming
+    /// it as a creator.
+    ///
+    /// Runs against a local mock relay seeded with both sides of that
+    /// scenario and asserts the fetch order directly from the event channel.
+    #[tokio::test]
+    async fn startup_replay_runs_notify_lists_before_vanish_requests() {
+        use nostr_relay_builder::prelude::{LocalRelay, MemoryDatabase, RelayBuilder};
+
+        let Some(pool) = test_redis_pool().await else {
+            println!("Skipping test: Redis not available");
+            return;
+        };
+
+        let user = Keys::generate();
+        let creator = Keys::generate();
+        let bell = |subscriber: &Keys, creator: &PublicKey, created_at: Timestamp| {
+            EventBuilder::new(Kind::from(KIND_NOTIFY_LIST), "")
+                .tag(Tag::identifier(crate::event_handler::NOTIFY_LIST_D_TAG))
+                .tag(Tag::public_key(*creator))
+                .custom_created_at(created_at)
+                .sign_with_keys(subscriber)
+                .unwrap()
+        };
+
+        // The deleted account's own bell list, another user's list naming the
+        // deleted account as a creator, and the vanish request itself.
+        let own_list = bell(&user, &creator.public_key(), Timestamp::now() - 120);
+        let other = Keys::generate();
+        let naming_list = bell(&other, &user.public_key(), Timestamp::now() - 90);
+        let vanish = EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account")
+            .tag(Tag::parse(["relay", "ALL_RELAYS"]).unwrap())
+            .custom_created_at(Timestamp::now())
+            .sign_with_keys(&user)
+            .unwrap();
+
+        // `MemoryDatabase::default()` is only an id tracker; the relay needs a
+        // full store for REQ to see the seeded events.
+        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        for event in [&own_list, &naming_list, &vanish] {
+            database.save_event(event).await.expect("seed relay event");
+        }
+
+        let relay = LocalRelay::new(RelayBuilder::default().database(database.clone()));
+        relay.run().await.expect("mock relay starts");
+        let relay_url = relay.url().await;
+
+        let nostr_client = Client::default();
+        nostr_client
+            .add_relay(relay_url.clone())
+            .await
+            .expect("add mock relay");
+        nostr_client.connect().await;
+        nostr_client
+            .wait_for_connection(Duration::from_secs(10))
+            .await;
+
+        let mut settings = crate::config::Settings::new().expect("default settings");
+        settings.nostr.relay_url = relay_url.to_string();
+        let state = Arc::new(crate::state::AppState {
+            settings,
+            redis_pool: pool,
+            fcm_client: Arc::new(crate::fcm_sender::FcmClient::new_with_impl(Box::new(
+                crate::fcm_sender::MockFcmSender::new(),
+            ))),
+            service_keys: Some(Keys::generate()),
+            crypto_service: None,
+            nostr_client: Arc::new(nostr_client),
+            profile_client: Arc::new(Client::default()),
+            mention_parser_service: None,
+        });
+        let listener = NostrListener::new(state);
+        let service_pubkey = Keys::generate().public_key();
+
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let token = CancellationToken::new();
+        listener
+            .process_historical_events(&event_tx, &service_pubkey, &token)
+            .await
+            .expect("historical replay");
+        drop(event_tx);
+        relay.shutdown();
+
+        let mut saw_list = false;
+        let mut saw_vanish = false;
+        while let Some((event, _context)) = event_rx.recv().await {
+            match event.kind.as_u16() {
+                KIND_NOTIFY_LIST => {
+                    saw_list = true;
+                    assert!(
+                        !saw_vanish,
+                        "a notify list was replayed after the vanish fetch"
+                    );
+                }
+                KIND_ACCOUNT_DELETE => saw_vanish = true,
+                _ => {}
+            }
+        }
+        assert!(saw_list, "the notify-list replay must have run");
+        assert!(saw_vanish, "the vanish fetch must have run");
     }
 }

@@ -328,6 +328,18 @@ pub struct ServiceSettings {
     /// horizon to match, so fetched events are honored whatever their age.
     #[serde(default = "default_account_deletion_window_days")]
     pub account_deletion_window_days: i64,
+    /// How many account purges may start per hour, across every replica.
+    ///
+    /// Each purge walks the keyspace several times on the single-threaded
+    /// handler loop. The per-account gate bounds repeated vanishes from one
+    /// signer, but not a flood of vanish events from unlimited fresh keys;
+    /// this global fixed-window limit does. A denied event is left
+    /// unclaimed, and the hourly reconnect fetch and every restart refetch
+    /// the same vanish window, so a legitimate event retried under a flood
+    /// still completes once budget frees up. Raise it for a planned
+    /// mass-deletion run.
+    #[serde(default = "default_account_purge_max_per_hour")]
+    pub account_purge_max_per_hour: u64,
     #[serde(default = "default_processed_event_ttl")]
     pub processed_event_ttl_secs: u64,
     /// Retention for successful per-recipient video-coordinate deliveries.
@@ -439,6 +451,10 @@ fn default_process_window_days() -> i64 {
 
 fn default_account_deletion_window_days() -> i64 {
     30
+}
+
+fn default_account_purge_max_per_hour() -> u64 {
+    60
 }
 
 fn default_processed_event_ttl() -> u64 {
@@ -745,7 +761,7 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 24] = [
+        let must_be_positive: [(&str, u64, &str); 25] = [
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -765,6 +781,11 @@ impl Settings {
                 "service.account_deletion_window_days",
                 self.service.account_deletion_window_days.max(0) as u64,
                 "the vanish replay fetches nothing, so deletions published while the service was down are never honored",
+            ),
+            (
+                "service.account_purge_max_per_hour",
+                self.service.account_purge_max_per_hour,
+                "no vanish could ever be purged, even the legitimate ones",
             ),
             (
                 "service.video_coordinate_dedup_ttl_secs",
@@ -1057,7 +1078,7 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 24] = [
+        let cases: [ZeroCase; 25] = [
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1069,6 +1090,9 @@ mod tests {
             }),
             ("service.account_deletion_window_days", |s| {
                 s.service.account_deletion_window_days = 0
+            }),
+            ("service.account_purge_max_per_hour", |s| {
+                s.service.account_purge_max_per_hour = 0
             }),
             ("service.video_coordinate_dedup_ttl_secs", |s| {
                 s.service.video_coordinate_dedup_ttl_secs = 0

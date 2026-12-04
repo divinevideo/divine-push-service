@@ -523,10 +523,15 @@ const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
 /// succeeds. A crash mid-purge, a purge error, or a failure while recording
 /// the completion all leave the event unclaimed, so the next replay retries
 /// the idempotent purge; only a purge that finished ever suppresses the
-/// event. The gate's done-marker check additionally throttles repeat
-/// vanishes for an account that holds no tokens, so one signer cannot keep
-/// forcing keyspace walks with unique event ids — see `gate_account_purge`
-/// for the exact rules.
+/// event. A completed purge also leaves a durable tombstone stamped with its
+/// completion time: older vanish events — a different id fetched after the
+/// account re-registered — are claimed and skipped instead of purging the
+/// re-registered data, and the notify-list replacement consults the same
+/// tombstone so relay replays cannot rebuild the deleted account's bells.
+/// The gate additionally throttles repeat vanishes for an account that holds
+/// no tokens and rate-limits purges globally, so neither repeated event ids
+/// nor a flood of fresh keys can keep forcing keyspace walks — see
+/// `gate_account_purge` for the exact rules.
 async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_ACCOUNT_DELETE);
 
@@ -559,8 +564,10 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
         &state.redis_pool,
         &event.id,
         &event.pubkey,
+        event.created_at.as_secs(),
         ACCOUNT_PURGE_LOCK_SECS,
         claim_ttl,
+        state.settings.service.account_purge_max_per_hour,
     )
     .await?
     {
@@ -579,10 +586,27 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
             );
             return Ok(());
         }
+        redis_store::AccountPurgeGate::SubsumedVanish => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping vanish request older than the completed deletion"
+            );
+            return Ok(());
+        }
         redis_store::AccountPurgeGate::RecentlyPurged => {
             debug!(
                 event_id = %event.id, pubkey = %event.pubkey,
                 "Skipping repeat vanish; the recent purge left no re-registered tokens"
+            );
+            return Ok(());
+        }
+        redis_store::AccountPurgeGate::RateLimited => {
+            // Deliberately unclaimed: the hourly reconnect fetch and every
+            // restart refetch the same thirty-day vanish window, so a
+            // denied event retries as soon as budget frees up.
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Deferring vanish request; the hourly purge budget is exhausted"
             );
             return Ok(());
         }
@@ -801,11 +825,16 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
             "Applied notify list update"
         );
     } else {
+        // Two refusals land here and they need the same operator response —
+        // leave it alone, a newer state or a completed deletion won: the
+        // ordering guard rejected this list as stale, or the deletion
+        // tombstone rejected it as published before the account's purge
+        // completed. Either way this list must not rebuild anything.
         debug!(
             event_id = %event.id,
             pubkey = %event.pubkey,
             created_at = %event.created_at,
-            "Ignoring notify list update older than the applied one"
+            "Ignoring notify list update; a newer applied list or a completed deletion wins"
         );
     }
 
@@ -2923,6 +2952,10 @@ mod tests {
         if settings.service.coalesce_immediate_limit == 0 {
             settings.service.coalesce_immediate_limit = 1;
         }
+        // The vanish gate's global hourly budget is shared state in Redis;
+        // tests must not race each other for it. The budget itself has its
+        // own integration test.
+        settings.service.account_purge_max_per_hour = 100_000;
         AppState {
             settings,
             redis_pool,
@@ -3181,6 +3214,14 @@ mod tests {
     }
 
     fn vanish_event(user_keys: &Keys, with_relay_tag: bool) -> Event {
+        vanish_event_created_at(user_keys, with_relay_tag, Timestamp::now())
+    }
+
+    fn vanish_event_created_at(
+        user_keys: &Keys,
+        with_relay_tag: bool,
+        created_at: Timestamp,
+    ) -> Event {
         let builder = EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account");
         let builder = if with_relay_tag {
             builder.tag(Tag::parse(["relay", "ALL_RELAYS"]).expect("relay tag should parse"))
@@ -3188,7 +3229,7 @@ mod tests {
             builder
         };
         builder
-            .custom_created_at(Timestamp::now())
+            .custom_created_at(created_at)
             .sign_with_keys(user_keys)
             .expect("test vanish request should sign")
     }
@@ -3517,6 +3558,193 @@ mod tests {
             .await
             .unwrap();
         preferences::delete_user_preferences(&pool, &user_hex)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_distinct_stale_vanish_leaves_reregistered_data_alone() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("vanish-stale-{}", user_hex);
+        let expected_preferences = UserPreferences { kinds: vec![16] };
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let now = Timestamp::now().as_secs();
+        let first = vanish_event_created_at(&user, true, Timestamp::from(now - 200));
+        route_event(&state, &first, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first vanish purges the account"
+        );
+
+        // The same key signing up again, then a *different* vanish event
+        // published before the re-registration but fetched only now: no
+        // dedup claim names it, so only the tombstone's recorded completion
+        // time can tell it apart from a real second deletion.
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        preferences::set_user_preferences(&pool, &user_hex, &expected_preferences)
+            .await
+            .unwrap();
+        let stale = vanish_event_created_at(&user, true, Timestamp::from(now - 100));
+        assert_ne!(
+            stale.id, first.id,
+            "the regression needs a distinct event id"
+        );
+        route_event(&state, &stale, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a vanish older than the completed deletion must not purge a re-registered account"
+        );
+        assert_eq!(
+            preferences::get_user_preferences(
+                &pool,
+                &user_hex,
+                &crate::config::DefaultPreferences { kinds: vec![1, 7] }
+            )
+            .await
+            .unwrap(),
+            expected_preferences,
+        );
+
+        // A genuinely newer vanish is a real second deletion and must purge.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
+        route_event(&state, &second, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a vanish newer than the completed deletion purges the re-registered account"
+        );
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "the second purge removes the re-registered preferences"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replayed_bell_lists_cannot_rebuild_a_deleted_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let creator = Keys::generate();
+        let other = Keys::generate();
+        let now = Timestamp::now().as_secs();
+
+        // The durable deletion record a completed purge leaves behind.
+        let mut conn = pool.get().await.unwrap();
+        let _: String = redis::cmd("SET")
+            .arg(format!("account_purge:tombstone:{user_hex}"))
+            .arg(now)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The deleted account's own pre-deletion list: exactly what the
+        // startup replay refetches from relay history.
+        let own_list = notify_list_event_at(
+            &user,
+            &[creator.public_key()],
+            Timestamp::from(now - 100),
+        );
+        route_event(&state, &own_list, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("notify_subs:{user_hex}")).await,
+            "a list published before the deletion must not rebuild the deleted account's bells"
+        );
+
+        // Another user's list naming the deleted account as a creator: the
+        // creator filter keeps the account out of every watchers set.
+        let naming_list = notify_list_event_at(
+            &other,
+            &[user.public_key()],
+            Timestamp::from(now - 50),
+        );
+        route_event(&state, &naming_list, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("notify_watchers:{user_hex}")).await,
+            "no replay may recreate the deleted account's own watcher set"
+        );
+        let mut conn = pool.get().await.unwrap();
+        let names_deleted_creator: i64 = redis::cmd("SISMEMBER")
+            .arg(format!("notify_subs:{}", other.public_key().to_hex()))
+            .arg(&user_hex)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            names_deleted_creator, 0,
+            "a deleted creator is dropped from the forward set, so a later list re-adds it as a normal addition once it returns"
+        );
+
+        // A list published after the purge's completion time can only come
+        // from the signer being alive again: it applies and retires the
+        // tombstone.
+        let restored_list = notify_list_event_at(
+            &user,
+            &[creator.public_key()],
+            Timestamp::from(now + 100),
+        );
+        route_event(&state, &restored_list, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            key_exists(&pool, &format!("notify_subs:{user_hex}")).await,
+            "a post-deletion list restores the account's bells"
+        );
+        assert!(
+            !key_exists(&pool, &format!("account_purge:tombstone:{user_hex}")).await,
+            "restoring the account clears the deletion record"
+        );
+
+        redis_store::remove_notify_subscriptions(&pool, &user.public_key())
+            .await
+            .unwrap();
+        redis_store::remove_notify_subscriptions(&pool, &other.public_key())
             .await
             .unwrap();
     }
@@ -5059,12 +5287,25 @@ mod tests {
 
     /// Build a `d=notify` list event tagging `creators`.
     fn notify_list_event(author: &Keys, creators: &[PublicKey]) -> Event {
+        notify_list_event_at(author, creators, Timestamp::now())
+    }
+
+    /// Build a `d=notify` list event with an explicit `created_at`, for
+    /// tests that need a list published before or after a given instant.
+    fn notify_list_event_at(
+        author: &Keys,
+        creators: &[PublicKey],
+        created_at: Timestamp,
+    ) -> Event {
         let mut builder =
             EventBuilder::new(Kind::from(30000), "").tag(Tag::identifier(NOTIFY_LIST_D_TAG));
         for creator in creators {
             builder = builder.tag(Tag::public_key(*creator));
         }
-        builder.sign_with_keys(author).unwrap()
+        builder
+            .custom_created_at(created_at)
+            .sign_with_keys(author)
+            .unwrap()
     }
 
     #[test]

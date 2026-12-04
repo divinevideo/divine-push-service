@@ -18,6 +18,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const TEST_CLAIM_SECS: u64 = 60;
 /// Lock TTL for gate tests; any positive value exercises the flow.
 const TEST_LOCK_SECS: u64 = 30;
+/// Serializes the tests that consume or reset the global purge-rate counter,
+/// which is shared state in Redis across the whole test binary.
+static GATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 const PER_OWNER: usize = 5;
 const TOTAL: usize = 100_000;
 
@@ -589,6 +593,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
+    let _gate_lock = GATE_LOCK.lock().await;
     let account = Keys::generate().public_key();
     let hex = account.to_hex();
     // Distinct seeds from every other test in this file: the bare
@@ -598,14 +603,34 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     let second = test_event_id(22);
     let third = test_event_id(23);
     let fourth = test_event_id(24);
+    let fifth = test_event_id(25);
+    // Event times around the completion of the first purge below: the
+    // tombstone records the Redis server time that purge finished, so
+    // `third` (before it) is subsumed and `fourth`/`fifth` (after it) are
+    // not.
+    let completed_at = now_secs();
+
+    async fn gate(
+        pool: &redis_store::RedisPool,
+        account: &PublicKey,
+        event: &EventId,
+        created_at: u64,
+    ) -> AccountPurgeGate {
+        redis_store::gate_account_purge(
+            pool,
+            event,
+            account,
+            created_at,
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap()
+    }
 
     // Fresh account: the first vanish runs and holds the lock.
-    assert_eq!(
-        redis_store::gate_account_purge(&pool, &first, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
-            .await
-            .unwrap(),
-        AccountPurgeGate::Run
-    );
+    assert_eq!(gate(&pool, &account, &first, completed_at - 200).await, AccountPurgeGate::Run);
     assert!(
         exists(&pool, &format!("account_purge:inprogress:{hex}")).await,
         "the gate must hold the in-progress lock while the purge runs"
@@ -613,12 +638,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
 
     // A second vanish for the same account while the first is in flight is
     // covered by it, and stays unclaimed so a replay can retry if needed.
-    assert_eq!(
-        redis_store::gate_account_purge(&pool, &second, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
-            .await
-            .unwrap(),
-        AccountPurgeGate::InProgress
-    );
+    assert_eq!(gate(&pool, &account, &second, completed_at - 200).await, AccountPurgeGate::InProgress);
     assert!(!exists(&pool, &format!("dedup:{}", second.to_hex())).await);
 
     // A failed purge abandons the lock and leaves the event unclaimed: the
@@ -629,43 +649,61 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     assert!(!exists(&pool, &format!("account_purge:inprogress:{hex}")).await);
     assert!(!exists(&pool, &format!("dedup:{}", first.to_hex())).await);
     assert_eq!(
-        redis_store::gate_account_purge(&pool, &first, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
-            .await
-            .unwrap(),
+        gate(&pool, &account, &first, completed_at - 200).await,
         AccountPurgeGate::Run,
         "an abandoned purge must be retryable by a replay"
     );
 
-    // Completing the purge writes the claim and the done marker and clears
-    // the lock, all at once.
+    // Completing the purge writes the claim, the done marker and the durable
+    // tombstone stamped with the completion time, and clears the lock, all
+    // at once.
     account_purge::purge_account(&pool, &account).await.unwrap();
-    redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS, TEST_CLAIM_SECS)
-        .await
-        .unwrap();
+    redis_store::complete_account_purge(
+        &pool,
+        &first,
+        &account,
+        TEST_CLAIM_SECS,
+        TEST_CLAIM_SECS,
+    )
+    .await
+    .unwrap();
     assert!(exists(&pool, &format!("dedup:{}", first.to_hex())).await);
     assert!(exists(&pool, &format!("account_purge:done:{hex}")).await);
+    assert!(
+        exists(&pool, &format!("account_purge:tombstone:{hex}")).await,
+        "a completed purge must record its completion time for the notify-list guard"
+    );
     assert!(!exists(&pool, &format!("account_purge:inprogress:{hex}")).await);
 
     assert_eq!(
-        redis_store::gate_account_purge(&pool, &first, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
-            .await
-            .unwrap(),
+        gate(&pool, &account, &first, completed_at - 200).await,
         AccountPurgeGate::AlreadyCompleted,
         "a completed vanish stays suppressed"
     );
 
-    // A different event id for the same, now-empty account is throttled and
-    // claimed: it would re-walk the keyspace only to find nothing.
+    // A *distinct* vanish published before the completed deletion is
+    // claimed and skipped even though no dedup claim named it: this is what
+    // keeps a stale event fetched after a re-registration from purging the
+    // re-registered data.
     assert_eq!(
-        redis_store::gate_account_purge(&pool, &third, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
-            .await
-            .unwrap(),
-        AccountPurgeGate::RecentlyPurged
+        gate(&pool, &account, &third, completed_at - 100).await,
+        AccountPurgeGate::SubsumedVanish,
+        "a vanish older than the completed deletion is subsumed by it"
     );
     assert!(exists(&pool, &format!("dedup:{}", third.to_hex())).await);
 
+    // A fresh-timestamp event for the same, now-empty account is throttled
+    // the done-marker way: it would re-walk the keyspace only to find
+    // nothing.
+    assert_eq!(
+        gate(&pool, &account, &fourth, completed_at + 100).await,
+        AccountPurgeGate::RecentlyPurged
+    );
+    assert!(exists(&pool, &format!("dedup:{}", fourth.to_hex())).await);
+
     // But the honest flow the throttle must not hurt: the account
-    // re-registers a token and vanishes again, so the gate passes.
+    // re-registers a token and vanishes again, so the gate passes — and a
+    // genuine second deletion updates the tombstone's instant.
     let token = unique_token("fcm");
     let mut conn = pool.get().await.expect("redis connection");
     redis::pipe()
@@ -678,14 +716,12 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     drop(conn);
 
     assert_eq!(
-        redis_store::gate_account_purge(&pool, &fourth, &account, TEST_LOCK_SECS, TEST_CLAIM_SECS)
-            .await
-            .unwrap(),
+        gate(&pool, &account, &fifth, completed_at + 200).await,
         AccountPurgeGate::Run,
-        "a re-registered account must be purgeable again"
+        "a re-registered account must be purgeable again by a newer vanish"
     );
 
-    redis_store::abandon_account_purge(&pool, &fourth, &account)
+    redis_store::abandon_account_purge(&pool, &fifth, &account)
         .await
         .unwrap();
     del(
@@ -694,8 +730,10 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
             format!("user_tokens:{hex}"),
             format!("account_purge:inprogress:{hex}"),
             format!("account_purge:done:{hex}"),
+            format!("account_purge:tombstone:{hex}"),
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", third.to_hex()),
+            format!("dedup:{}", fourth.to_hex()),
         ],
     )
     .await;
@@ -705,6 +743,71 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         .arg(&token)
         .query_async(&mut *conn)
         .await;
+}
+
+/// The global hourly budget bounds how many purges may start across all
+/// accounts: without it, a flood of vanish events from fresh pubkeys — each
+/// one a per-account first, invisible to every per-account rule — forces
+/// unbounded keyspace walks on the single-threaded handler. A denied event
+/// stays unclaimed, so the next fetch retries it.
+///
+/// The counter is shared state in Redis, so this test serializes against the
+/// other gate test in this binary and resets the counter it reads.
+#[tokio::test]
+async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = GATE_LOCK.lock().await;
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg("account_purge:rate")
+        .query_async(&mut *conn)
+        .await;
+    drop(conn);
+
+    let limit = 3u64;
+    let mut outcomes = Vec::new();
+    for seed in 31..35u64 {
+        let account = Keys::generate().public_key();
+        outcomes.push(
+            redis_store::gate_account_purge(
+                &pool,
+                &test_event_id(seed),
+                &account,
+                now_secs(),
+                TEST_LOCK_SECS,
+                TEST_CLAIM_SECS,
+                limit,
+            )
+            .await
+            .unwrap(),
+        );
+        // Each first-run gate holds its account's lock until the next call;
+        // release it so the counter is the only thing doing the denying.
+        redis_store::abandon_account_purge(&pool, &test_event_id(seed), &account)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        outcomes,
+        vec![
+            AccountPurgeGate::Run,
+            AccountPurgeGate::Run,
+            AccountPurgeGate::Run,
+            AccountPurgeGate::RateLimited,
+        ],
+        "the first `limit` purges of the hour run and the rest defer"
+    );
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg("account_purge:rate")
+        .query_async(&mut *conn)
+        .await;
+    drop(conn);
 }
 
 /// Ending an account's Live Activities keeps the tombstones, so a replayed

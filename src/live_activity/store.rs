@@ -759,12 +759,21 @@ static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
 /// both tokens, clears the owner and device entries and unschedules the id,
 /// while the tombstone hash deliberately survives until
 /// `window_ends_at` + [`TOMBSTONE_GRACE_SECS`] so a replayed `active` cannot
-/// restart a card for the deleted account.
+/// restart a card for the deleted account. The binding of each activity
+/// ended here — it holds nothing but the owner's pubkey — is deleted too,
+/// and the owner set key is removed last. The binding key embeds
+/// `blake3(activity_token)`, which the tombstone erases, so each token is
+/// read before its activity is finished.
 ///
-/// Each activity's `live_activity_token_owner` binding is deleted too — it
-/// holds nothing but the owner's pubkey — and the owner set key is removed
-/// last. The binding key embeds `blake3(activity_token)`, which the
-/// tombstone erases, so each token is read before its activity is finished.
+/// One residual is unreachable and deliberately kept: the token binding of
+/// an activity that ended *before* the purge. Ending erases the id from the
+/// owner set and the token from the hash, so no walk over the account's
+/// records can name the binding key, and deleting a binding at end time
+/// instead would free a still-secret activity token for another signer
+/// before its horizon — the anti-hijack binding deliberately outlives the
+/// tombstone (see the `tombstone` script). Such a binding holds only the
+/// owner's pubkey and expires at its activity's horizon, a few hours after
+/// the vanished account's last post at most.
 ///
 /// The walk is bounded by the per-owner cap, and a Live Activity registration
 /// that a relay replays *after* the purge can still create fresh state for
