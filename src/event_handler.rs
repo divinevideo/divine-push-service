@@ -1025,7 +1025,7 @@ async fn process_fanout_job(
     };
 
     if fanout_job_expired(&job, Timestamp::now().as_secs()) {
-        warn!(event_id = %event.id, series = job.series.as_deref().map(tracing::field::display), cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
+        warn!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
         redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         crate::metrics::new_post_fanout_retry("lifetime", "expired");
         return Ok(());
@@ -1050,7 +1050,7 @@ async fn process_fanout_job(
                 .await
         }
         (Some(stage), _) => {
-            error!(event_id = %event.id, series = %stage, "Discarding series fan-out page the video does not claim");
+            error!(event_id = %event.id, series = stage.as_str(), "Discarding series fan-out page the video does not claim");
             redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
             return Ok(());
         }
@@ -1058,7 +1058,7 @@ async fn process_fanout_job(
     let page = match page_result {
         Ok(page) => page,
         Err(e) => {
-            error!(event_id = %event.id, series = job.series.as_deref().map(tracing::field::display), cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
+            error!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
             // The rest of an unreadable set is unknown, but the next set is
             // not: if this page exhausts its retries, an episode still moves on
             // to its series' watchers instead of silencing them too.
@@ -1094,7 +1094,7 @@ async fn process_fanout_job(
     if !targets.is_empty() {
         info!(
             event_id = %event.id,
-            series = job.series.as_deref().map(tracing::field::display),
+            series = job.series.as_deref(),
             recipient_count = targets.len(),
             cursor = job.cursor,
             next_cursor = page.next_cursor,
@@ -1119,7 +1119,7 @@ async fn process_fanout_job(
             };
             let exhausted_next_job =
                 fanout_successor_job(&job, page.next_cursor, episode.as_ref(), &copy)?;
-            error!(event_id = %event.id, series = job.series.as_deref().map(tracing::field::display), cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
+            error!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
             schedule_fanout_retry(
                 state,
                 job_json,
@@ -1198,7 +1198,7 @@ async fn schedule_fanout_retry(
         crate::metrics::new_post_fanout_retry(reason, "exhausted");
         error!(
             event_id = %event_id,
-            series = job.series.as_deref().map(tracing::field::display),
+            series = job.series.as_deref(),
             cursor = job.cursor,
             attempts = MAX_FANOUT_ATTEMPTS,
             reason,
@@ -1274,7 +1274,7 @@ async fn is_video_watcher(state: &AppState, event: &Event, subscriber: &PublicKe
             error!(
                 event_id = %event.id,
                 target_pubkey = %subscriber,
-                series = %episode,
+                series = episode.as_str(),
                 error = %e,
                 "Failed to check bell fallback for muted video mention"
             );
@@ -9047,7 +9047,7 @@ mod tests {
         let failures = logs.lines_with(BELL_FALLBACK_FAILURE);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
-            failures[0].contains(&format!("series={}", series.as_str())),
+            failures[0].contains(&format!("series={:?}", series.as_str())),
             "the log names the series index that failed: {failures:?}"
         );
         assert!(
@@ -9160,9 +9160,70 @@ mod tests {
             "a creator page logs no series: {failures:?}"
         );
         assert!(
-            failures[1].contains(&format!("series={}", series.as_str())),
+            failures[1].contains(&format!("series={:?}", series.as_str())),
             "a series page names its series: {failures:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_fan_out_logs_escape_a_line_break_in_the_series_coordinate() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        // The d-tag comes from the event, and the coordinate grammar accepts
+        // any character in it.
+        let series = test_series(&creator, "line\nbreak");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        // A retryable failure makes the page log both its processing line and
+        // its retry.
+        mock.set_error_for_token(
+            &subscriber.1,
+            fcm_sender::FcmError::RetryableInternal(Duration::from_secs(1)),
+        );
+        let state = series_test_state(&pool, &mock);
+        let episode = episode_event(&creator, "line-break-1", series.as_str(), "episode");
+        let job_json = serde_json::to_string(&NewPostFanoutJob {
+            event_json: serde_json::to_string(&episode).unwrap(),
+            cursor: 0,
+            sender_name: Some("tester".to_string()),
+            attempt: 0,
+            expires_at: Timestamp::now().as_secs() + 3_600,
+            series: Some(series.as_str().to_string()),
+        })
+        .unwrap();
+
+        let logs = CapturedLogs::default();
+        {
+            let _capture = logs.capture();
+            process_fanout_job(&state, &job_json, CancellationToken::new())
+                .await
+                .expect("an incomplete page schedules a retry");
+        }
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        let escaped = format!("series={:?}", series.as_str());
+        for message in [
+            "Processing durable new-post notification page",
+            "Durable watcher page was incomplete",
+        ] {
+            let lines = logs.lines_with(message);
+            assert_eq!(lines.len(), 1, "{message}: {lines:?}");
+            assert!(
+                lines[0].contains(&escaped),
+                "the coordinate is quoted, with its line break escaped: {lines:?}"
+            );
+        }
     }
 
     #[tokio::test]
