@@ -1445,27 +1445,15 @@ async fn scan_watchers_page(
 
 /// Test whether `subscriber` watches `creator`.
 ///
-/// The membership question on its own. The bell fallback in
-/// `send_notification_to_user` asks it per muted-mention recipient, and it is
-/// the whole answer it needs, so it must not pay `get_notify_watchers`'s
-/// transfer-and-parse of a creator's entire watcher set. `SISMEMBER` answers
-/// in the server. Fan-out reads use `get_notify_watchers_page`.
+/// The bell fallback checks membership per muted-mention recipient.
+/// `SISMEMBER` avoids transferring the creator's entire watcher set.
+/// Fan-out reads use `get_notify_watchers_page`.
 pub async fn is_notify_watcher(
     pool: &RedisPool,
     creator: &PublicKey,
     subscriber: &PublicKey,
 ) -> Result<bool> {
-    let mut conn = pool
-        .get()
-        .await
-        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-
-    redis::cmd("SISMEMBER")
-        .arg(build_notify_watchers_key(creator))
-        .arg(subscriber.to_hex())
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)
+    watcher_set_contains(pool, build_notify_watchers_key(creator), subscriber).await
 }
 
 /// Test whether `subscriber` watches `series`.
@@ -1476,13 +1464,21 @@ pub async fn is_series_watcher(
     series: &SeriesCoordinate,
     subscriber: &PublicKey,
 ) -> Result<bool> {
+    watcher_set_contains(pool, build_notify_series_watchers_key(series), subscriber).await
+}
+
+async fn watcher_set_contains(
+    pool: &RedisPool,
+    key: String,
+    subscriber: &PublicKey,
+) -> Result<bool> {
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
     redis::cmd("SISMEMBER")
-        .arg(build_notify_series_watchers_key(series))
+        .arg(key)
         .arg(subscriber.to_hex())
         .query_async(&mut *conn)
         .await
