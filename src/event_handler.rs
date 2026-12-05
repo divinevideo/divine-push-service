@@ -907,8 +907,10 @@ async fn handle_video_content_event(
 /// names the set this page reads; `None` is the creator's. It is omitted from
 /// creator pages so they serialize exactly as before this stage existed.
 ///
-/// Both sets share the same per-recipient video claim and per-(subscriber,
-/// creator) rate limit, so overlapping subscriptions do not send two pushes.
+/// A subscriber in both sets is pushed at most once: the second walk finds the
+/// per-event recipient claim the first one took, whether or not that walk
+/// delivered. Both sets also share the per-recipient video claim and the
+/// per-(subscriber, creator) rate limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NewPostFanoutJob {
     event_json: String,
@@ -8717,6 +8719,62 @@ mod tests {
         assert_eq!(
             tokens, expected,
             "each subscriber is pushed exactly once, however many bells reach them"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_the_event_claim_stops_the_series_walk_when_the_creator_walk_sent_nothing() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "claim-only");
+        let both = series_test_subscriber(
+            &pool,
+            &[creator.public_key()],
+            std::slice::from_ref(&series),
+        )
+        .await;
+        let mock = MockFcmSender::new();
+        // A permanent FCM failure delivers nothing, so the creator walk writes
+        // no video-coordinate record and opens no rate window. Only its
+        // per-event recipient claim is left to stop the series walk.
+        mock.set_error_for_token(
+            &both.1,
+            fcm_sender::FcmError::InvalidRequest("rejected".to_string()),
+        );
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "claim-only-1", series.as_str(), "episode");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        let creator_page =
+            redis_store::claim_fanout_job(&pool, state.settings.service.new_post_fanout_lease_secs)
+                .await
+                .expect("claim durable page")
+                .expect("the creator page is queued first");
+        process_fanout_job(&state, &creator_page, CancellationToken::new())
+            .await
+            .expect("process the creator page");
+        // FCM accepts the token again before the series page runs.
+        mock.clear();
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&both),
+            &[&episode],
+        )
+        .await;
+
+        assert!(
+            sent.is_empty(),
+            "the series walk must not push a subscriber the creator walk already claimed"
         );
     }
 

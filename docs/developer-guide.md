@@ -567,10 +567,17 @@ tag naming someone else's series is ignored: anyone can put any coordinate on
 their own video.
 
 **One push per subscriber and video.** A subscriber who bells both the creator
-and the series is reached on both walks and receives at most one push. The
-second walk finds the first walk's per-recipient video-coordinate record or
-the open rate window shared by that subscriber and creator. Episode pushes use
-the `newPost` type and copy, and the same kind 34236 preference.
+and the series is reached on both walks and receives at most one push. What
+stops the second walk is the per-event recipient claim,
+`dedup:{event_id}:{recipient}`, which the first walk takes before it sends. The
+claim stays even when that walk sends nothing, for example because the delivery
+budget refused the push or FCM rejected every token outright; it is released
+only by a failure that sent nothing and leaves the page to be retried. A
+delivered push also writes the per-recipient video-coordinate record and opens
+the rate window shared by that subscriber and creator, and a push the window
+holds back writes the record. Those stop the second walk sooner when they
+exist, but they are what hold across NIP-33 edits and across videos. Episode
+pushes use the `newPost` type and copy, and the same kind 34236 preference.
 
 **Mention wins on overlap.** A user who both watches the creator and is mentioned
 in the video gets one push, typed `mention`, because that is the more specific
