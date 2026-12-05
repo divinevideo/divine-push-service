@@ -8741,6 +8741,8 @@ mod tests {
             std::slice::from_ref(&series),
         )
         .await;
+        // Pushed only by the series walk, which proves that walk ran.
+        let series_only = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
         let mock = MockFcmSender::new();
         // A permanent FCM failure delivers nothing, so the creator walk writes
         // no video-coordinate record and opens no rate window. Only its
@@ -8767,19 +8769,20 @@ mod tests {
         mock.clear();
         drain_fanout_jobs(&state).await;
 
-        let sent = mock.get_sent_messages();
+        let tokens = sent_tokens(&mock);
         cleanup_series_fanout(
             &pool,
             &creator.public_key(),
             &series,
-            std::slice::from_ref(&both),
+            &[both.clone(), series_only.clone()],
             &[&episode],
         )
         .await;
 
-        assert!(
-            sent.is_empty(),
-            "the series walk must not push a subscriber the creator walk already claimed"
+        assert_eq!(
+            tokens,
+            vec![series_only.1],
+            "the series walk ran and pushed only the subscriber the creator walk had not claimed"
         );
     }
 
