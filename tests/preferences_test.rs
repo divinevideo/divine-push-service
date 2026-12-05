@@ -58,7 +58,7 @@ async fn test_preferences_roundtrip() {
     let pubkey = test_pubkey();
 
     // Clean up first
-    let _ = preferences::delete_user_preferences(&pool, &pubkey, u64::MAX).await;
+    let _ = preferences::delete_user_preferences(&pool, &pubkey).await;
 
     // Get preferences before setting - should return defaults
     let prefs = preferences::get_user_preferences(&pool, &pubkey, &default_prefs())
@@ -89,7 +89,7 @@ async fn test_preferences_roundtrip() {
     assert!(!retrieved.kinds.contains(&3));
 
     // Clean up
-    let _ = preferences::delete_user_preferences(&pool, &pubkey, u64::MAX).await;
+    let _ = preferences::delete_user_preferences(&pool, &pubkey).await;
 }
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn test_preferences_delete() {
     assert!(retrieved.kinds.is_empty());
 
     // Delete preferences
-    preferences::delete_user_preferences(&pool, &pubkey, u64::MAX)
+    preferences::delete_user_preferences(&pool, &pubkey)
         .await
         .expect("Should delete preferences");
 
@@ -165,7 +165,7 @@ async fn test_preferences_update() {
     let pubkey = format!("{}_update", test_pubkey());
 
     // Clean up first
-    let _ = preferences::delete_user_preferences(&pool, &pubkey, u64::MAX).await;
+    let _ = preferences::delete_user_preferences(&pool, &pubkey).await;
 
     // Set initial preferences - all kinds enabled
     let initial = UserPreferences {
@@ -194,7 +194,7 @@ async fn test_preferences_update() {
     assert!(!retrieved.kinds.contains(&1));
 
     // Clean up
-    let _ = preferences::delete_user_preferences(&pool, &pubkey, u64::MAX).await;
+    let _ = preferences::delete_user_preferences(&pool, &pubkey).await;
 }
 
 #[test]

@@ -6,11 +6,18 @@
 //! and tokens, so tests can run in parallel against one Redis, and global
 //! structures (`stale_tokens`, `coalesce:due`, `live_activity_jobs`) are
 //! only ever touched through per-test-unique members.
+//!
+//! These tests import the purge APIs this change introduces, so they live
+//! in-crate under `#[cfg(test)]` rather than in `tests/`: the parent
+//! verification that demonstrates the fix behaviorally overlays only
+//! `tests/`, and every overlaid file must compile against the base commit,
+//! so the base-compatible behavioral tests there can run and fail on the
+//! missing behavior instead of failing to build.
 
-use divine_push_service::account_purge;
-use divine_push_service::live_activity::payload::{ActivityState, LiveActivityRegistration};
-use divine_push_service::live_activity::store as live_store;
-use divine_push_service::redis_store::{self, AccountPurgeGate, RedisPool};
+use crate::account_purge;
+use crate::live_activity::payload::{ActivityState, LiveActivityRegistration};
+use crate::live_activity::store as live_store;
+use crate::redis_store::{self, AccountPurgeGate, PURGE_GATE_TEST_LOCK, RedisPool};
 use nostr_sdk::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,10 +25,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const TEST_CLAIM_SECS: u64 = 60;
 /// Lock TTL for gate tests; any positive value exercises the flow.
 const TEST_LOCK_SECS: u64 = 30;
-/// Serializes the tests that consume or reset the global purge-rate counter,
-/// which is shared state in Redis across the whole test binary.
-static GATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 const PER_OWNER: usize = 5;
 const TOTAL: usize = 100_000;
 
@@ -868,7 +871,7 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
-    let _gate_lock = GATE_LOCK.lock().await;
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
     let account = Keys::generate().public_key();
     let hex = account.to_hex();
     // Distinct seeds from every other test in this file: the bare
@@ -1087,7 +1090,7 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
-    let _gate_lock = GATE_LOCK.lock().await;
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
 
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
@@ -1205,7 +1208,7 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
-    let _gate_lock = GATE_LOCK.lock().await;
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
 
     del(
         &pool,
@@ -1344,7 +1347,7 @@ async fn a_gate_start_never_lowers_a_standing_deletion_record() {
     let Some(pool) = create_test_pool().await else {
         return;
     };
-    let _gate_lock = GATE_LOCK.lock().await;
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
     let account = Keys::generate().public_key();
     let hex = account.to_hex();
     del(&pool, &["account_purge:rate".to_string()]).await;
@@ -1785,7 +1788,7 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
     // This test runs the gate twice and consumes the shared hourly budget;
     // hold the lock so its admissions cannot land inside the budget test's
     // window and skew which gate the limit denies.
-    let _gate_lock = GATE_LOCK.lock().await;
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
     let account = Keys::generate().public_key();
     let hex = account.to_hex();
 

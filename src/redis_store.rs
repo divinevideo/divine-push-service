@@ -1184,6 +1184,16 @@ pub async fn gate_account_write(
     }
 }
 
+/// Serializes the tests that consume or reset the global purge-rate
+/// counters (`account_purge:rate`, `account_purge:sweep_rate`): they are
+/// shared state in Redis across every test in the lib test binary that
+/// routes a real kind-62 event — the purge round-trip tests assert on the
+/// budgets, while the event-handler loop tests merely spend them — and
+/// neither may race the other.
+#[cfg(test)]
+pub(crate) static PURGE_GATE_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// What [`gate_account_purge`] decided a vanish request should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountPurgeGate {

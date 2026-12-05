@@ -16,7 +16,7 @@
 //!   dropping its stored FCM token, its device and owner entries and its
 //!   token binding (`live_activity::store::purge_owner`)
 //! - notification preferences, the preference version stamp and campaign
-//!   consent (`preferences::delete_user_preferences`)
+//!   consent (`preferences::delete_user_preferences_before`)
 //! - delivery budgets and visit generations for both delivery classes
 //!   (`notification_delivery::delete_delivery_state`)
 //! - visit state, presence, per-session records and work-generation markers
@@ -188,7 +188,8 @@ pub async fn purge_account(
     let tokens = redis_store::remove_account_tokens(pool, pubkey, vanish_created_at).await?;
     let live_activities =
         live_activity::store::purge_owner(pool, &owner, vanish_created_at).await?;
-    let preferences = preferences::delete_user_preferences(pool, &owner, vanish_created_at).await?;
+    let preferences =
+        preferences::delete_user_preferences_before(pool, &owner, vanish_created_at).await?;
     let delivery_state = notification_delivery::delete_delivery_state(pool, pubkey).await?;
     let activity_state = activity::delete_account_state(pool, pubkey).await?;
     let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at)
@@ -240,3 +241,17 @@ async fn delete_profile_cache(pool: &RedisPool, pubkey: &PublicKey) -> Result<u6
         .map_err(crate::error::ServiceError::Redis)?;
     Ok(deleted.max(0) as u64)
 }
+
+/// Redis round-trip tests for the purge and the vanish gate.
+///
+/// Compiled as an in-crate `#[cfg(test)]` module rather than a
+/// `tests/` integration binary on purpose: these tests exercise APIs
+/// this change introduces (the `account_purge` module, the gate, the
+/// guarded deletes), and the parent verification that demonstrates this
+/// fix behaviorally overlays only `tests/` — which must therefore carry
+/// files the base commit can compile, so the behavioral tests can run
+/// there and fail on the missing behavior instead of failing to build.
+/// The in-crate tests run under the same `cargo test` either way.
+#[cfg(test)]
+#[path = "account_purge_tests.rs"]
+mod account_purge_tests;

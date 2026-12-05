@@ -330,9 +330,34 @@ pub async fn set_user_preferences(
 /// Deletes an account's stored preference state: the kind list, the version
 /// stamp that orders its preference events, and the campaign consent flag.
 ///
-/// Part of the account-deletion purge; also used by tests for cleanup.
-/// Returns the number of keys removed.
-pub async fn delete_user_preferences(
+/// Unconditional, whatever instant the version stamp carries: the callers —
+/// tests cleaning up between cases, and any tooling with no publication
+/// instant to honor — want the state gone. The account-deletion purge
+/// instead keeps a snapshot published after the vanish, through
+/// [`delete_user_preferences_before`].
+pub async fn delete_user_preferences(pool: &RedisPool, pubkey: &str) -> Result<()> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let _: i64 = redis::cmd("DEL")
+        .arg(build_preference_version_key(pubkey))
+        .arg(build_preferences_key(pubkey))
+        .arg(build_campaign_consent_key(pubkey))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    Ok(())
+}
+
+/// Deletes an account's stored preference state for the account-deletion
+/// purge: the kind list, the version stamp that orders its preference
+/// events, and the campaign consent flag.
+///
+/// Part of the account-deletion purge. Returns the number of keys removed.
+pub async fn delete_user_preferences_before(
     pool: &RedisPool,
     pubkey: &str,
     vanish_created_at: u64,

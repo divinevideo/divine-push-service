@@ -3214,7 +3214,7 @@ mod tests {
         .unwrap();
         assert_eq!(stored_preferences, expected_preferences);
 
-        preferences::delete_user_preferences(&pool, &user.public_key().to_hex(), u64::MAX)
+        preferences::delete_user_preferences(&pool, &user.public_key().to_hex())
             .await
             .unwrap();
     }
@@ -3275,7 +3275,7 @@ mod tests {
         redis_store::remove_token(&pool, &current_owner.public_key(), &token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &first_user.public_key().to_hex(), u64::MAX)
+        preferences::delete_user_preferences(&pool, &first_user.public_key().to_hex())
             .await
             .unwrap();
     }
@@ -3323,6 +3323,10 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        // The vanish gate's hourly budgets are shared state across the test
+        // binary; the purge round-trip tests that assert on them hold the
+        // same lock.
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let creator = Keys::generate();
         let user_hex = user.public_key().to_hex();
@@ -3555,7 +3559,7 @@ mod tests {
         redis_store::remove_token(&pool, &user.public_key(), &token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &user_hex, u64::MAX)
+        preferences::delete_user_preferences(&pool, &user_hex)
             .await
             .unwrap();
     }
@@ -3565,6 +3569,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("vanish-replay-{}", user_hex);
@@ -3624,7 +3629,7 @@ mod tests {
         redis_store::remove_token(&pool, &user.public_key(), &token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &user_hex, u64::MAX)
+        preferences::delete_user_preferences(&pool, &user_hex)
             .await
             .unwrap();
     }
@@ -3634,6 +3639,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let service = Keys::generate();
         let user_hex = user.public_key().to_hex();
@@ -4040,6 +4046,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let token = format!("future-dated-{}", user.public_key().to_hex());
 
@@ -4145,6 +4152,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("late-vanish-{user_hex}");
@@ -4695,6 +4703,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let token = format!("vanish-loop-{}", user.public_key().to_hex());
         add_awake_test_token(&pool, &user.public_key(), &token)
@@ -7499,7 +7508,7 @@ mod tests {
             .unwrap();
 
         assert!(mock_sender.get_sent_messages().is_empty());
-        preferences::delete_user_preferences(&pool, &recipient.to_hex(), u64::MAX)
+        preferences::delete_user_preferences(&pool, &recipient.to_hex())
             .await
             .unwrap();
         redis_store::remove_token(&pool, &recipient, &fcm_token)
@@ -8900,7 +8909,7 @@ mod tests {
         redis_store::remove_token(&pool, &watcher.public_key(), &fcm_token)
             .await
             .unwrap();
-        preferences::delete_user_preferences(&pool, &watcher.public_key().to_hex(), u64::MAX)
+        preferences::delete_user_preferences(&pool, &watcher.public_key().to_hex())
             .await
             .unwrap();
         let mut conn = pool.get().await.unwrap();
