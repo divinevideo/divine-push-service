@@ -174,7 +174,7 @@ results influence work.
 - **3079**: Register push token (encrypted)
 - **3080**: Deregister push token (encrypted)
 - **3083**: Update notification preferences
-- **30000**: NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions (public, unencrypted)
+- **30000**: NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions (public, unencrypted): creators as `p` tags and, as a Divine extension, series as `a` tags holding a kind 30005 coordinate
 
 ### Redis Keys
 - `user_tokens:{pubkey}` - Set of FCM tokens registered for a pubkey
@@ -194,6 +194,8 @@ results influence work.
 - `notify_subs:{subscriber}` - Creators this user has belled
 - `notify_subs_ts:{subscriber}` - `created_at:event_id` of the last applied notify list (out-of-order guard). The id resolves a `created_at` tie by NIP-01's lowest-id rule; a bare integer from an earlier build still reads as a timestamp with no known id
 - `notify_watchers:{creator}` - Subscribers watching this creator (hot read path)
+- `notify_series_subs:{subscriber}` - Series (`30005:<creator>:<d-tag>` coordinates) this user has belled; replaced in the same script and under the same `notify_subs_ts` guard as `notify_subs`
+- `notify_series_watchers:{coordinate}` - Subscribers watching this series; walked after `notify_watchers:{author}` when a video is an episode of it
 - `notify_rate:{subscriber}:{creator}` - New-post rate-limit window marker
 - `coalesce:g:{type}:{owner}:{target}:{bucket}` - Like/repost bucket group (pending/immediate counts, first actor, routing fields, flush lease, absolute `expires_at`). Physical TTL `coalesce_group_ttl_secs + coalesce_logical_expiry_grace_secs` once it has buffered work, window + grace while immediate-only; the flush and retry paths delete and count it at `expires_at` while it is still readable
 - `coalesce:hll:{type}:{owner}:{target}:{bucket}` - HyperLogLog of distinct buffered actors for one group
@@ -225,7 +227,7 @@ results influence work.
 | Comment | 1111 | NIP-22 comments on a user's video or article |
 | Mention | 30023, 34236 | Long-form content or videos mentioning a user |
 | Repost | 16 | Reposts of user's notes |
-| NewPost | 34236 | A belled creator published a video (recipients from `notify_watchers`, not `p` tags) |
+| NewPost | 34236 | A belled creator published a video, or an episode of a belled series (recipients from `notify_watchers` and `notify_series_watchers`, not `p` tags; one push per recipient and video) |
 | Campaign | n/a | Approved campaign notifications collected from the campaign tool. Not triggered by a Nostr event; off by default. |
 | activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts (default) |
 | Live Activity update | 3079 (`liveActivity`) | Not a notification and not a delivery class. An iOS Live Activity for a just-published post is registered by a 3079 carrying `liveActivity` (ended by a 3079 with `state: "ended"`, never a 3080), updated through Firebase every 180 s until its window ends. Outside the caps, gap, quiet hours, app-active refusal and kind 3083 preferences; off by default (`live_activity.enabled`). See `docs/notification-delivery.md` |

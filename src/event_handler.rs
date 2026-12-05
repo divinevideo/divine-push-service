@@ -14,6 +14,7 @@ use crate::{
     models::FcmPayload,
     preferences::{self, NotificationType, UserPreferences},
     redis_store,
+    series::{self, SeriesCoordinate},
     state::AppState,
 };
 use futures_util::{stream, StreamExt};
@@ -43,7 +44,8 @@ const KIND_PREFERENCES_UPDATE: u16 = 3083;
 const KIND_VIDEO: u16 = 34236;
 const MAX_FANOUT_ATTEMPTS: u16 = 12;
 
-/// NIP-51 people list carrying new-post ("bell") subscriptions.
+/// NIP-51 people list carrying new-post ("bell") subscriptions: creators as
+/// `p` tags and, as a Divine extension, series as `a` tags.
 const KIND_NOTIFY_LIST: u16 = 30000;
 
 /// Reserved `d` tag identifying a notify list among the user's kind 30000 lists.
@@ -578,10 +580,10 @@ fn collect_notify_creators(event: &Event, max_creators: usize) -> Vec<PublicKey>
 
 /// Handle a notify-list update (kind 30000, `d=notify`).
 ///
-/// Rebuilds this subscriber's slice of the reverse index from the replacement
-/// list. The list is public and unencrypted by design — the service has to be
-/// able to read it — so there is no decryption step here, unlike the control
-/// events above.
+/// Rebuilds this subscriber's slice of both reverse indexes, creators from `p`
+/// tags and series from `a` tags, from the replacement list. The list is public
+/// and unencrypted by design — the service has to be able to read it — so there
+/// is no decryption step here, unlike the control events above.
 async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_NOTIFY_LIST);
 
@@ -601,13 +603,18 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
     }
 
     let creators = collect_notify_creators(event, state.settings.service.notify_list_max_creators);
+    let series =
+        series::collect_notify_series(event, state.settings.service.notify_list_max_series);
 
     // An empty list is legitimate: the user unbelled everyone. It must clear
-    // the index rather than be treated as malformed and skipped.
-    let applied = redis_store::replace_notify_subscriptions(
+    // the index rather than be treated as malformed and skipped. The same holds
+    // for each half: a list with `p` tags and no `a` tags clears every series
+    // bell, and the other way round.
+    let applied = redis_store::replace_notify_list(
         &state.redis_pool,
         &event.pubkey,
         &creators,
+        &series,
         event.created_at.as_secs(),
         &event.id,
     )
@@ -618,6 +625,7 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
             event_id = %event.id,
             pubkey = %event.pubkey,
             creator_count = creators.len(),
+            series_count = series.len(),
             "Applied notify list update"
         );
     } else {
@@ -877,6 +885,7 @@ async fn handle_video_content_event(
         expires_at: Timestamp::now()
             .as_secs()
             .saturating_add(state.settings.service.processed_event_ttl_secs),
+        series: None,
     };
     let job_json = serde_json::to_string(&job)?;
     let enqueued = redis_store::enqueue_initial_fanout_job(
@@ -891,6 +900,16 @@ async fn handle_video_content_event(
     mention_result
 }
 
+/// One durable page of new-post fan-out.
+///
+/// A video's fan-out walks the creator's watchers first and then, when the
+/// video is an episode, the series' watchers, as one chain of pages. `series`
+/// names the set this page reads; `None` is the creator's. It is omitted from
+/// creator pages so they serialize exactly as before this stage existed.
+///
+/// A subscriber in both sets is reached twice and pushed once: the per-recipient
+/// video claim and the per-creator rate limit are both keyed by the video and
+/// its author, not by the set that reached the subscriber.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NewPostFanoutJob {
     event_json: String,
@@ -898,6 +917,8 @@ struct NewPostFanoutJob {
     sender_name: Option<String>,
     attempt: u16,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    series: Option<String>,
 }
 
 /// Runs durable cursor-paged new-post fan-out outside the event-handler loop.
@@ -1004,18 +1025,48 @@ async fn process_fanout_job(
         return Ok(());
     }
 
-    let page = match redis_store::get_notify_watchers_page(
-        &state.redis_pool,
-        &event.pubkey,
-        job.cursor,
-        state.settings.service.new_post_fanout_page_size,
-    )
-    .await
-    {
+    // Recomputed from the event rather than trusted from the job, so the
+    // author check in `episode_series` governs every series page.
+    let episode = series::episode_series(&event);
+    let page_size = state.settings.service.new_post_fanout_page_size;
+    let page_result = match (&job.series, &episode) {
+        (None, _) => {
+            redis_store::get_notify_watchers_page(
+                &state.redis_pool,
+                &event.pubkey,
+                job.cursor,
+                page_size,
+            )
+            .await
+        }
+        (Some(stage), Some(episode)) if stage == episode.as_str() => {
+            redis_store::get_series_watchers_page(&state.redis_pool, episode, job.cursor, page_size)
+                .await
+        }
+        (Some(stage), _) => {
+            error!(event_id = %event.id, series = %stage, "Discarding series fan-out page the video does not claim");
+            redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
+            return Ok(());
+        }
+    };
+    let page = match page_result {
         Ok(page) => page,
         Err(e) => {
             error!(event_id = %event.id, cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
-            schedule_fanout_retry(state, job_json, &job, 0, "watcher_page_read", None).await?;
+            // The rest of an unreadable set is unknown, but the next set is
+            // not: if this page exhausts its retries, an episode still moves on
+            // to its series' watchers instead of silencing them too.
+            let next_stage =
+                fanout_successor_job(&job, 0, episode.as_ref(), &LazyEventCopy::for_targets(&[]))?;
+            schedule_fanout_retry(
+                state,
+                job_json,
+                &job,
+                0,
+                "watcher_page_read",
+                next_stage.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -1058,7 +1109,8 @@ async fn process_fanout_job(
                 crate::error::ServiceError::RetryableDelivery(delay) => delay.as_secs(),
                 _ => 0,
             };
-            let exhausted_next_job = fanout_successor_job(&job, page.next_cursor, &copy)?;
+            let exhausted_next_job =
+                fanout_successor_job(&job, page.next_cursor, episode.as_ref(), &copy)?;
             error!(event_id = %event.id, cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
             schedule_fanout_retry(
                 state,
@@ -1073,28 +1125,37 @@ async fn process_fanout_job(
         }
     }
 
-    let next_job = fanout_successor_job(&job, page.next_cursor, &copy)?;
+    let next_job = fanout_successor_job(&job, page.next_cursor, episode.as_ref(), &copy)?;
     redis_store::complete_fanout_job(&state.redis_pool, job_json, next_job.as_deref()).await
 }
 
+/// The page that follows `job`, if any.
+///
+/// Continues the current set while SSCAN has more, then moves from the
+/// creator's watchers to the episode's series watchers, starting that set at
+/// cursor 0. A series page that finishes ends the chain.
 fn fanout_successor_job(
     job: &NewPostFanoutJob,
     next_cursor: u64,
+    episode: Option<&SeriesCoordinate>,
     copy: &LazyEventCopy,
 ) -> Result<Option<String>> {
-    if next_cursor == 0 {
-        return Ok(None);
-    }
+    let (series, cursor) = match (next_cursor, &job.series, episode) {
+        (0, None, Some(episode)) => (Some(episode.as_str().to_string()), 0),
+        (0, _, _) => return Ok(None),
+        (cursor, stage, _) => (stage.clone(), cursor),
+    };
 
     let next = NewPostFanoutJob {
         event_json: job.event_json.clone(),
-        cursor: next_cursor,
+        cursor,
         sender_name: job
             .sender_name
             .clone()
             .or_else(|| copy.cell.get().map(|resolved| resolved.sender_name.clone())),
         attempt: 0,
         expires_at: job.expires_at,
+        series,
     };
     Ok(Some(serde_json::to_string(&next)?))
 }
@@ -1172,6 +1233,20 @@ fn fanout_retry_delay(base_secs: u64, attempt: u16, minimum_delay_secs: u64) -> 
 
 fn fanout_job_expired(job: &NewPostFanoutJob, now: u64) -> bool {
     now >= job.expires_at
+}
+
+/// Whether `subscriber` would receive this video's new-post push: they bell its
+/// author, or the video is an episode of a series they bell.
+async fn is_video_watcher(state: &AppState, event: &Event, subscriber: &PublicKey) -> Result<bool> {
+    if redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, subscriber).await? {
+        return Ok(true);
+    }
+    match series::episode_series(event) {
+        Some(episode) => {
+            redis_store::is_series_watcher(&state.redis_pool, &episode, subscriber).await
+        }
+        None => Ok(false),
+    }
 }
 
 /// Find recipients for a reaction event (kind 7)
@@ -1874,9 +1949,7 @@ async fn send_notification_trigger_to_user(
             let event = trigger
                 .nostr_event()
                 .expect("video notifications always originate from a Nostr event");
-            match redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, target_pubkey)
-                .await
-            {
+            match is_video_watcher(state, event, target_pubkey).await {
                 Ok(is_watcher) => is_watcher,
                 Err(e) => {
                     error!(
@@ -6046,6 +6119,7 @@ mod tests {
             sender_name: Some("tester".to_string()),
             attempt: 0,
             expires_at: Timestamp::now().as_secs() + 3600,
+            series: None,
         };
         let job_json = serde_json::to_string(&job).unwrap();
         let mut conn = pool.get().await.unwrap();
@@ -6562,6 +6636,7 @@ mod tests {
             sender_name: Some("Alice".to_string()),
             attempt: 0,
             expires_at: 1_000,
+            series: None,
         };
 
         let (first, first_delay) = next_fanout_retry(&initial, 5, 0, 0).unwrap();
@@ -6585,6 +6660,7 @@ mod tests {
             sender_name: None,
             attempt: 0,
             expires_at: 1_000,
+            series: None,
         };
 
         for expected_attempt in 1..MAX_FANOUT_ATTEMPTS {
@@ -6604,6 +6680,7 @@ mod tests {
             sender_name: None,
             attempt: 0,
             expires_at: 10_000,
+            series: None,
         };
 
         let (_, provider_delay) = next_fanout_retry(&job, 5, 3_600, 100).unwrap();
@@ -6630,6 +6707,7 @@ mod tests {
             sender_name: None,
             attempt: MAX_FANOUT_ATTEMPTS - 1,
             expires_at: Timestamp::now().as_secs().saturating_add(3_600),
+            series: None,
         };
         let successor = NewPostFanoutJob {
             cursor: 23,
@@ -6694,6 +6772,7 @@ mod tests {
             sender_name: None,
             attempt: 9,
             expires_at: 100,
+            series: None,
         };
 
         assert!(!fanout_job_expired(&job, 99));
@@ -8308,5 +8387,630 @@ mod tests {
         redis_store::remove_token(&pool, &owner, &token)
             .await
             .unwrap();
+    }
+
+    // =========================================================================
+    // Series (episode) subscriptions
+    // =========================================================================
+
+    fn test_series(creator: &Keys, d_tag: &str) -> SeriesCoordinate {
+        SeriesCoordinate::parse(&format!(
+            "30005:{}:{}",
+            creator.public_key().to_hex(),
+            d_tag
+        ))
+        .expect("canonical series coordinate")
+    }
+
+    /// A kind 34236 video that names `series` as the series it belongs to.
+    fn episode_event(author: &Keys, d_tag: &str, series: &str, content: &str) -> Event {
+        EventBuilder::new(Kind::from(KIND_VIDEO), content)
+            .tag(Tag::identifier(d_tag))
+            .tag(Tag::parse(["a", series, "", series::SERIES_TAG_MARKER]).unwrap())
+            .sign_with_keys(author)
+            .unwrap()
+    }
+
+    /// Runs every queued fan-out page to completion. Callers hold
+    /// `fanout_test_lock`, so the queue holds only their own pages.
+    async fn drain_fanout_jobs(state: &AppState) {
+        for _ in 0..100 {
+            let Some(job_json) = redis_store::claim_fanout_job(
+                &state.redis_pool,
+                state.settings.service.new_post_fanout_lease_secs,
+            )
+            .await
+            .expect("claim durable page") else {
+                return;
+            };
+            process_fanout_job(state, &job_json, CancellationToken::new())
+                .await
+                .expect("process durable page");
+        }
+        panic!("fan-out did not drain within 100 pages");
+    }
+
+    /// Removes everything a series fan-out test can leave in Redis.
+    async fn cleanup_series_fanout(
+        pool: &redis_store::RedisPool,
+        creator: &PublicKey,
+        series: &SeriesCoordinate,
+        subscribers: &[(PublicKey, String)],
+        events: &[&Event],
+    ) {
+        for (subscriber, token) in subscribers {
+            let _ = redis_store::remove_token(pool, subscriber, token).await;
+            let _ = preferences::delete_user_preferences(pool, &subscriber.to_hex()).await;
+        }
+        let mut conn = pool.get().await.unwrap();
+        let mut del = redis::cmd("DEL");
+        del.arg(format!("notify_watchers:{}", creator.to_hex()))
+            .arg(format!("notify_series_watchers:{}", series.as_str()))
+            .arg("new_post_fanout_jobs");
+        for (subscriber, _) in subscribers {
+            del.arg(format!("notify_subs:{}", subscriber.to_hex()))
+                .arg(format!("notify_subs_ts:{}", subscriber.to_hex()))
+                .arg(format!("notify_series_subs:{}", subscriber.to_hex()))
+                .arg(redis_store::build_notify_rate_key(subscriber, creator));
+            for event in events {
+                del.arg(format!(
+                    "dedup:{}:{}",
+                    event.id.to_hex(),
+                    subscriber.to_hex()
+                ));
+                if let Some(claim) =
+                    video_recipient_claim_key(event, subscriber, NotificationType::NewPost)
+                {
+                    del.arg(format!("dedup:{claim}"));
+                }
+            }
+        }
+        for event in events {
+            del.arg(format!("fanout:enqueued:{}", event.id.to_hex()));
+        }
+        del.query_async::<()>(&mut *conn).await.unwrap();
+    }
+
+    /// A subscriber with an awake device and the given bells.
+    async fn series_test_subscriber(
+        pool: &redis_store::RedisPool,
+        creators: &[PublicKey],
+        series: &[SeriesCoordinate],
+    ) -> (PublicKey, String) {
+        let subscriber = Keys::generate().public_key();
+        let token = format!("series-token-{}", subscriber.to_hex());
+        add_awake_test_token(pool, &subscriber, &token)
+            .await
+            .expect("register token");
+        redis_store::replace_notify_list(
+            pool,
+            &subscriber,
+            creators,
+            series,
+            1_000,
+            &test_event_id(1_000),
+        )
+        .await
+        .expect("apply notify list");
+        (subscriber, token)
+    }
+
+    fn sent_tokens(mock: &MockFcmSender) -> Vec<String> {
+        let mut tokens: Vec<String> = mock
+            .get_sent_messages()
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
+        tokens.sort();
+        tokens
+    }
+
+    fn series_test_state(pool: &redis_store::RedisPool, mock: &MockFcmSender) -> AppState {
+        test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_a_series_subscriber_is_notified_of_a_new_episode() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "episode-push");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "episode-push-1", series.as_str(), "episode one");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert_eq!(sent.len(), 1, "the series subscriber gets the episode");
+        assert_eq!(sent[0].0, subscriber.1);
+        assert_eq!(
+            sent[0].1.data.as_ref().and_then(|data| data.get("type")),
+            Some(&"newPost".to_string()),
+            "episodes reuse the new-post payload the app already routes to the video"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_episode_claiming_another_creators_series_notifies_no_one() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let impostor = Keys::generate();
+        let series = test_series(&creator, "hijacked");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        // Anyone can tag their own video with any coordinate.
+        let video = episode_event(&impostor, "not-an-episode", series.as_str(), "spam");
+        handle_video_content_event(&state, &video, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&video],
+        )
+        .await;
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!(
+                "notify_watchers:{}",
+                impostor.public_key().to_hex()
+            ))
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+
+        assert!(
+            sent.is_empty(),
+            "a video by someone else must not reach the series' subscribers"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_series_subscriber_with_new_posts_disabled_is_not_notified() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "muted-series");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        preferences::set_user_preferences(
+            &pool,
+            &subscriber.0.to_hex(),
+            &UserPreferences { kinds: vec![7] },
+        )
+        .await
+        .unwrap();
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "muted-series-1", series.as_str(), "episode");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert!(
+            sent.is_empty(),
+            "kind 34236 missing from the subscriber's preferences turns episode pushes off too"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_subscriber_belling_creator_and_series_gets_one_push() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "both-bells");
+        let both = series_test_subscriber(
+            &pool,
+            &[creator.public_key()],
+            std::slice::from_ref(&series),
+        )
+        .await;
+        let creator_only = series_test_subscriber(&pool, &[creator.public_key()], &[]).await;
+        let series_only = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "both-bells-1", series.as_str(), "episode");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        // Close each rate window as soon as it opens, so only the delivery
+        // claims (per event and recipient, and per video coordinate) can stop
+        // the series walk from pushing `both` a second time.
+        for _ in 0..100 {
+            let Some(job_json) = redis_store::claim_fanout_job(
+                &pool,
+                state.settings.service.new_post_fanout_lease_secs,
+            )
+            .await
+            .expect("claim durable page") else {
+                break;
+            };
+            process_fanout_job(&state, &job_json, CancellationToken::new())
+                .await
+                .expect("process durable page");
+            let mut conn = pool.get().await.unwrap();
+            let mut del = redis::cmd("DEL");
+            for (subscriber, _) in [&both, &creator_only, &series_only] {
+                del.arg(redis_store::build_notify_rate_key(
+                    subscriber,
+                    &creator.public_key(),
+                ));
+            }
+            del.query_async::<()>(&mut *conn).await.unwrap();
+        }
+
+        let tokens = sent_tokens(&mock);
+        let subscribers = [both.clone(), creator_only.clone(), series_only.clone()];
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            &subscribers,
+            &[&episode],
+        )
+        .await;
+
+        let mut expected = vec![both.1, creator_only.1, series_only.1];
+        expected.sort();
+        assert_eq!(
+            tokens, expected,
+            "each subscriber is pushed exactly once, however many bells reach them"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_episode_edit_does_not_renotify_series_subscribers() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "edited-episode");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mut settings = crate::config::Settings::new().unwrap();
+        // Take the rate limit out of the picture: only the coordinate claim may
+        // stop the edit.
+        settings.service.new_post_rate_limit_secs = 1;
+        let mock = MockFcmSender::new();
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+
+        let published = episode_event(&creator, "edited-episode-1", series.as_str(), "first cut");
+        handle_video_content_event(&state, &published, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+        let rate_key = redis_store::build_notify_rate_key(&subscriber.0, &creator.public_key());
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(&rate_key)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let edited = episode_event(&creator, "edited-episode-1", series.as_str(), "final cut");
+        assert_ne!(published.id, edited.id);
+        handle_video_content_event(&state, &edited, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&published, &edited],
+        )
+        .await;
+
+        assert_eq!(
+            sent.len(),
+            1,
+            "a NIP-33 edit of an episode does not push again"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_series_pushes_share_the_creators_rate_limit() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "rate-limited-series");
+        let other_series = test_series(&creator, "rate-limited-other-series");
+        let subscriber =
+            series_test_subscriber(&pool, &[], &[series.clone(), other_series.clone()]).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let first = episode_event(&creator, "rate-limited-1", series.as_str(), "episode one");
+        handle_video_content_event(&state, &first, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        // An episode of the creator's other series inside the window: a
+        // different video in a different series, so no claim stops it, only
+        // the per-(subscriber, creator) rate limit.
+        let second = episode_event(
+            &creator,
+            "rate-limited-2",
+            other_series.as_str(),
+            "other series, episode one",
+        );
+        handle_video_content_event(&state, &second, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&first, &second],
+        )
+        .await;
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!("notify_series_watchers:{}", other_series.as_str()))
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sent.len(),
+            1,
+            "the window is per creator, so another series of theirs is held back too"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_muted_video_mention_falls_back_to_a_series_bell() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "mention-fallback-series");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        preferences::set_user_preferences(
+            &pool,
+            &subscriber.0.to_hex(),
+            &UserPreferences { kinds: vec![34236] },
+        )
+        .await
+        .unwrap();
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let mut episode_tags = vec![Tag::public_key(subscriber.0)];
+        episode_tags
+            .push(Tag::parse(["a", series.as_str(), "", series::SERIES_TAG_MARKER]).unwrap());
+        let episode = EventBuilder::new(Kind::from(KIND_VIDEO), "mentions the subscriber")
+            .tag(Tag::identifier("mention-fallback-series-1"))
+            .tags(episode_tags)
+            .sign_with_keys(&creator)
+            .unwrap();
+
+        send_notification_to_user(
+            &state,
+            &episode,
+            &subscriber.0,
+            NotificationType::Mention,
+            &test_copy(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1.data.as_ref().and_then(|data| data.get("type")),
+            Some(&"newPost".to_string()),
+            "a muted mention still delivers the series bell the subscriber enabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notify_list_events_index_and_clear_series() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let subscriber = Keys::generate();
+        let creator = Keys::generate();
+        let series = test_series(&creator, "indexed-series");
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let list_at = |created_at: u64, tags: Vec<Tag>| {
+            EventBuilder::new(Kind::from(KIND_NOTIFY_LIST), "")
+                .tag(Tag::identifier(NOTIFY_LIST_D_TAG))
+                .tags(tags)
+                .custom_created_at(Timestamp::from(created_at))
+                .sign_with_keys(&subscriber)
+                .unwrap()
+        };
+        let series_tag = Tag::parse(["a", series.as_str()]).unwrap();
+        let creator_tag = Tag::public_key(creator.public_key());
+
+        handle_notify_list_update(&state, &list_at(1_000, vec![series_tag.clone()]))
+            .await
+            .unwrap();
+        let indexed = redis_store::is_series_watcher(&pool, &series, &subscriber.public_key())
+            .await
+            .unwrap();
+
+        // A newer revision that keeps the creator bell but drops the series.
+        handle_notify_list_update(&state, &list_at(2_000, vec![creator_tag]))
+            .await
+            .unwrap();
+        let cleared = redis_store::is_series_watcher(&pool, &series, &subscriber.public_key())
+            .await
+            .unwrap();
+
+        // The older revision arriving late must not bring the series back.
+        handle_notify_list_update(&state, &list_at(1_500, vec![series_tag]))
+            .await
+            .unwrap();
+        let after_stale = redis_store::is_series_watcher(&pool, &series, &subscriber.public_key())
+            .await
+            .unwrap();
+        let creator_kept =
+            redis_store::is_notify_watcher(&pool, &creator.public_key(), &subscriber.public_key())
+                .await
+                .unwrap();
+
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            &[(subscriber.public_key(), String::new())],
+            &[],
+        )
+        .await;
+
+        assert!(
+            indexed,
+            "an a tag in the notify list subscribes to the series"
+        );
+        assert!(!cleared, "a revision without the a tag unsubscribes");
+        assert!(!after_stale, "an out-of-order older revision is ignored");
+        assert!(creator_kept, "the newest revision's creator bell stands");
+    }
+
+    fn successor(
+        job: &NewPostFanoutJob,
+        next_cursor: u64,
+        episode: Option<&SeriesCoordinate>,
+    ) -> Option<NewPostFanoutJob> {
+        fanout_successor_job(job, next_cursor, episode, &test_copy())
+            .unwrap()
+            .map(|json| serde_json::from_str(&json).unwrap())
+    }
+
+    fn creator_stage_job(cursor: u64) -> NewPostFanoutJob {
+        NewPostFanoutJob {
+            event_json: "{}".to_string(),
+            cursor,
+            sender_name: None,
+            attempt: 3,
+            expires_at: 10_000,
+            series: None,
+        }
+    }
+
+    #[test]
+    fn test_fan_out_moves_from_creator_watchers_to_the_episode_series() {
+        let series = test_series(&Keys::generate(), "chain");
+
+        let next = successor(&creator_stage_job(42), 0, Some(&series))
+            .expect("an episode continues into its series' watchers");
+        assert_eq!(next.series.as_deref(), Some(series.as_str()));
+        assert_eq!(next.cursor, 0, "the series set starts from its first page");
+        assert_eq!(next.attempt, 0);
+        assert_eq!(next.expires_at, 10_000);
+
+        let within = successor(&next, 17, Some(&series)).expect("more series pages");
+        assert_eq!(within.series.as_deref(), Some(series.as_str()));
+        assert_eq!(within.cursor, 17);
+
+        assert!(
+            successor(&within, 0, Some(&series)).is_none(),
+            "the last series page ends the chain"
+        );
+    }
+
+    #[test]
+    fn test_fan_out_of_a_non_episode_ends_with_the_creator_watchers() {
+        let still_paging = successor(&creator_stage_job(0), 9, None).expect("more creator pages");
+        assert_eq!(still_paging.series, None);
+        assert_eq!(still_paging.cursor, 9);
+
+        assert!(successor(&creator_stage_job(9), 0, None).is_none());
+    }
+
+    #[test]
+    fn test_creator_fan_out_pages_keep_their_existing_wire_shape() {
+        let json = serde_json::to_string(&creator_stage_job(5)).unwrap();
+        assert!(
+            !json.contains("series"),
+            "creator pages serialize as before, so a replica still on the previous build reads them unchanged"
+        );
+
+        let legacy =
+            r#"{"event_json":"{}","cursor":5,"sender_name":null,"attempt":0,"expires_at":1}"#;
+        let parsed: NewPostFanoutJob = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed.series, None,
+            "a queued page from before is a creator page"
+        );
     }
 }

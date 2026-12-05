@@ -2,6 +2,7 @@
 // ABOUTME: Skips cleanly when Redis is unavailable, per the dedup_test convention.
 
 use divine_push_service::redis_store;
+use divine_push_service::series::SeriesCoordinate;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
 
@@ -775,5 +776,275 @@ async fn test_watcher_pages_walk_to_full_coverage() {
 
     for subscriber in &subscribers {
         cleanup(&pool, &keys_for(subscriber, &[creator])).await;
+    }
+}
+
+// =============================================================================
+// Series bells (`a` tags on the same list)
+// =============================================================================
+
+fn series_of(creator: &PublicKey, d_tag: &str) -> SeriesCoordinate {
+    SeriesCoordinate::parse(&format!("30005:{}:{}", creator.to_hex(), d_tag))
+        .expect("canonical series coordinate")
+}
+
+fn series_keys_for(subscriber: &PublicKey, series: &[SeriesCoordinate]) -> Vec<String> {
+    let mut keys = vec![format!("notify_series_subs:{}", subscriber.to_hex())];
+    for coordinate in series {
+        keys.push(format!("notify_series_watchers:{}", coordinate.as_str()));
+    }
+    keys
+}
+
+/// Every subscriber watching `series`, walked page by page.
+async fn series_watchers(
+    pool: &redis_store::RedisPool,
+    series: &SeriesCoordinate,
+) -> HashSet<PublicKey> {
+    let mut cursor = 0;
+    let mut watchers = HashSet::new();
+    loop {
+        let page = redis_store::get_series_watchers_page(pool, series, cursor, 10)
+            .await
+            .expect("series watcher page");
+        watchers.extend(page.watchers);
+        if page.next_cursor == 0 {
+            return watchers;
+        }
+        cursor = page.next_cursor;
+    }
+}
+
+#[tokio::test]
+async fn test_a_list_indexes_creators_and_series_together() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let creator = Keys::generate().public_key();
+    let series = series_of(&Keys::generate().public_key(), "show");
+    let mut keys = keys_for(&subscriber, &[creator]);
+    keys.extend(series_keys_for(&subscriber, std::slice::from_ref(&series)));
+    cleanup(&pool, &keys).await;
+
+    let applied = redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[creator],
+        std::slice::from_ref(&series),
+        1000,
+        &test_event_id(1000),
+    )
+    .await
+    .expect("replace");
+    assert!(applied);
+
+    assert_eq!(
+        redis_store::get_notify_watchers(&pool, &creator)
+            .await
+            .expect("watchers lookup"),
+        vec![subscriber]
+    );
+    assert_eq!(
+        series_watchers(&pool, &series).await,
+        HashSet::from([subscriber])
+    );
+    assert!(redis_store::is_series_watcher(&pool, &series, &subscriber)
+        .await
+        .expect("membership"));
+
+    cleanup(&pool, &keys).await;
+}
+
+#[tokio::test]
+async fn test_a_revision_replaces_the_series_set_and_an_empty_one_clears_it() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let kept = series_of(&Keys::generate().public_key(), "kept");
+    let dropped = series_of(&Keys::generate().public_key(), "dropped");
+    let keys = series_keys_for(&subscriber, &[kept.clone(), dropped.clone()]);
+    let mut all_keys = keys_for(&subscriber, &[]);
+    all_keys.extend(keys);
+    cleanup(&pool, &all_keys).await;
+
+    redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        &[kept.clone(), dropped.clone()],
+        1000,
+        &test_event_id(1000),
+    )
+    .await
+    .expect("initial replace");
+
+    redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        std::slice::from_ref(&kept),
+        2000,
+        &test_event_id(2000),
+    )
+    .await
+    .expect("shrink");
+    assert_eq!(
+        series_watchers(&pool, &kept).await,
+        HashSet::from([subscriber])
+    );
+    assert!(
+        series_watchers(&pool, &dropped).await.is_empty(),
+        "a series missing from the newer revision is unsubscribed"
+    );
+
+    // A creator-only revision is a list with no `a` tags: it clears them.
+    redis_store::replace_notify_subscriptions(&pool, &subscriber, &[], 3000, &test_event_id(3000))
+        .await
+        .expect("clear");
+    assert!(series_watchers(&pool, &kept).await.is_empty());
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let forward_exists: bool = redis::cmd("EXISTS")
+        .arg(format!("notify_series_subs:{}", subscriber.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .expect("exists");
+    assert!(
+        !forward_exists,
+        "the forward set empties with the reverse one"
+    );
+
+    cleanup(&pool, &all_keys).await;
+}
+
+#[tokio::test]
+async fn test_an_older_revision_does_not_resurrect_a_series() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let series = series_of(&Keys::generate().public_key(), "unsubscribed");
+    let mut keys = keys_for(&subscriber, &[]);
+    keys.extend(series_keys_for(&subscriber, std::slice::from_ref(&series)));
+    cleanup(&pool, &keys).await;
+
+    redis_store::replace_notify_list(&pool, &subscriber, &[], &[], 2000, &test_event_id(2000))
+        .await
+        .expect("newer, empty list");
+
+    let applied = redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        std::slice::from_ref(&series),
+        1000,
+        &test_event_id(1000),
+    )
+    .await
+    .expect("stale replace");
+    assert!(!applied, "an older created_at must be rejected");
+    assert!(series_watchers(&pool, &series).await.is_empty());
+
+    // A tie resolves by the lower id for series as it does for creators.
+    let applied = redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        std::slice::from_ref(&series),
+        2000,
+        &test_event_id(2001),
+    )
+    .await
+    .expect("tie with a higher id");
+    assert!(!applied, "a tie with a higher id loses");
+    assert!(series_watchers(&pool, &series).await.is_empty());
+
+    cleanup(&pool, &keys).await;
+}
+
+#[tokio::test]
+async fn test_a_list_published_before_series_support_is_indexed_on_replay() {
+    // The app has been writing `a` tags since before this service read them. A
+    // build that ignored them stamped the list as applied; the startup replay of
+    // the same event must still index its series.
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    let subscriber = Keys::generate().public_key();
+    let creator = Keys::generate().public_key();
+    let series = series_of(&creator, "early");
+    let mut keys = keys_for(&subscriber, &[creator]);
+    keys.extend(series_keys_for(&subscriber, std::slice::from_ref(&series)));
+    cleanup(&pool, &keys).await;
+
+    redis_store::replace_notify_subscriptions(
+        &pool,
+        &subscriber,
+        &[creator],
+        1000,
+        &test_event_id(1000),
+    )
+    .await
+    .expect("applied by an earlier build");
+
+    let applied = redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[creator],
+        std::slice::from_ref(&series),
+        1000,
+        &test_event_id(1000),
+    )
+    .await
+    .expect("exact replay");
+    assert!(applied);
+    assert_eq!(
+        series_watchers(&pool, &series).await,
+        HashSet::from([subscriber])
+    );
+
+    cleanup(&pool, &keys).await;
+}
+
+#[tokio::test]
+async fn test_series_watcher_pages_walk_to_full_coverage() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+
+    // Above `set-max-listpack-entries` so SSCAN actually pages.
+    let subscribers: Vec<PublicKey> = (0..150).map(|_| Keys::generate().public_key()).collect();
+    let series = series_of(&Keys::generate().public_key(), "popular");
+
+    for (idx, subscriber) in subscribers.iter().enumerate() {
+        redis_store::replace_notify_list(
+            &pool,
+            subscriber,
+            &[],
+            std::slice::from_ref(&series),
+            1000 + idx as u64,
+            &test_event_id(1000 + idx as u64),
+        )
+        .await
+        .expect("replace");
+    }
+
+    let first = redis_store::get_series_watchers_page(&pool, &series, 0, 10)
+        .await
+        .expect("first page");
+    assert_ne!(first.next_cursor, 0, "the set must be large enough to page");
+    let expected: HashSet<PublicKey> = subscribers.iter().copied().collect();
+    assert_eq!(series_watchers(&pool, &series).await, expected);
+
+    for subscriber in &subscribers {
+        let mut keys = keys_for(subscriber, &[]);
+        keys.extend(series_keys_for(subscriber, std::slice::from_ref(&series)));
+        cleanup(&pool, &keys).await;
     }
 }

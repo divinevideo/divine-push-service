@@ -37,7 +37,7 @@ sequenceDiagram
 | 3079 | Client → Relay → Service | Register FCM push token (NIP-44 encrypted) |
 | 3080 | Client → Relay → Service | Deregister push token (NIP-44 encrypted) |
 | 3083 | Client → Relay → Service | Update notification preferences (optional) |
-| 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions. Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
+| 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions: creators as `p` tags and series as `a` tags (a Divine extension). Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
 
@@ -54,7 +54,7 @@ authenticated internal hook; all other rows are watched in production config.
 | Mention | 34236 | Addressable video tagging user (p-tag) |
 | Repost | 16 | Repost of user's note (p-tag) |
 | DirectMessage | 1059 | Triggered only by the authenticated internal hook. The relay listener deliberately does not ingest gift wraps because a raw wrap does not reveal whether it is chat, a sender self-copy, a reaction, or a file message |
-| NewPost | 34236 | A creator the user belled published a video. The only type whose recipients do not come from a `p` tag — see [New-post subscriptions](#new-post-subscriptions-bells) |
+| NewPost | 34236 | A creator the user belled published a video, or a series the user belled got a new episode. The only type whose recipients do not come from a `p` tag on the trigger event — see [New-post subscriptions](#new-post-subscriptions-bells) |
 | activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts; replaces per-event Like and Repost pushes by default — see [Like and Repost coalescing](#like-and-repost-coalescing) |
 
 > **Note:** Divine video comments are NIP-22 `kind:1111`, not `kind:1`. They notify both the **root author** (uppercase `P` — the video owner, so they hear about comments on their video) and the **direct parent author** (lowercase `p` — for a reply, the parent comment's author). The two coincide for a top-level comment and are deduplicated. Every such push carries the authoritative root-video coordinate (see [Routing & attribution contract](#routing--attribution-contract)), so a reply to someone else's comment still routes to the correct video instead of a guessed one. The service does not subscribe to kind-1 text notes because Divine does not surface them in the notification Inbox.
@@ -427,8 +427,8 @@ time.
 
 Every other notification type is triggered by someone acting on the recipient's
 content, so recipients are read off the trigger event's `p` tags. New-post
-notifications invert that: the recipient subscribed to a creator's output, and
-the trigger event says nothing about who wants it.
+notifications invert that: the recipient subscribed to a creator's output, or to
+one series of it, and the trigger event says nothing about who wants it.
 
 ### Source of truth
 
@@ -441,10 +441,19 @@ identified by a reserved `d` tag:
   "tags": [
     ["d", "notify"],
     ["title", "Notify"],
-    ["p", "<creator-pubkey-hex>"]
+    ["p", "<creator-pubkey-hex>"],
+    ["a", "30005:<creator-pubkey-hex>:<series-d-tag>"]
   ]
 }
 ```
+
+`p` tags bell a creator: every video they publish. `a` tags bell a series, a
+kind 30005 list owned by its creator: only videos that name it as their series
+with `["a", "30005:<creator>:<d-tag>", "", "series"]`. The `a` tags are a Divine
+extension; NIP-51 defines kind 30000 with `p` tags only, and other clients
+ignore them. Only canonical kind 30005 coordinates (64 lowercase hex, non-empty
+`d` tag) are read; other `a` tags are ignored. The protocol contract is in
+[the protocol doc](nip-xx-push-notifications.md#series-subscriptions-divine-extension).
 
 It is replaceable and unencrypted — the service has to be able to read it, so
 there is no decryption step, unlike the kind 3079/3080/3083 control events. Any
@@ -466,17 +475,26 @@ Two properties are load-bearing:
   Without historical replay, a restart against a fresh Redis silently drops
   every bell until each user republishes.
 - **Notify lists are idempotent without an event claim.**
-  `replace_notify_subscriptions` already rejects stale list state and reapplies
+  `replace_notify_list` already rejects stale list state and reapplies
   an exact replay as repair. Content events use per-recipient delivery claims,
   while registration, deregistration, and preference events retain coarse
   per-event claims.
 - **An empty `p` list is legitimate**, not malformed. It means the user unbelled
   everyone, and it must clear the forward set and remove them from every reverse
-  index.
+  index. The same goes for `a` tags: a list without them clears every series
+  bell.
+- **Series ride on the same event.** A list published before this service read
+  `a` tags was already stamped as applied, so its series were never indexed. The
+  startup replay re-applies that exact event (see the tie-break note below) and
+  indexes them then; nothing has to be republished.
 
-`replace_notify_subscriptions` applies the diff in a single Lua script keyed on
-the subscriber, because `notify_subs` and `notify_watchers` are two views of one
-relation and must move together. The script re-checks the stored `created_at`
+`replace_notify_list` applies the diff in a single Lua script keyed on the
+subscriber, because `notify_subs` and `notify_watchers` are two views of one
+relation and must move together, and so are `notify_series_subs` and
+`notify_series_watchers`. Both relations come from one replaceable event, so the
+one script replaces both under one `notify_subs_ts` guard: a stale revision is
+rejected for creators and series alike. The ordering and recovery notes below
+apply to each relation in the same way. The script re-checks the stored `created_at`
 internally — a relay can deliver an older replacement after a newer one, and an
 advisory check in the caller would still race.
 
@@ -518,7 +536,8 @@ is also applied as an idempotent repair path, so startup replay can reassert
 guard survived.
 
 Because the script runs as one blocking unit and Redis is single-threaded, the
-creator list is bounded by `notify_list_max_creators` before it reaches Redis —
+creator list is bounded by `notify_list_max_creators`, and the series list by
+`notify_list_max_series`, before it reaches Redis —
 otherwise one user with an absurd number of bells stalls the instance for
 everyone. Excess creators are dropped with a warning rather than the whole list
 being rejected, so the user keeps the bells that fit instead of losing all of
@@ -539,7 +558,18 @@ key layout.
 
 On each incoming kind 34236, the handler sends the video's mention targets first,
 then walks `notify_watchers:{author}` with paged `SSCAN` reads and bounded
-delivery for each page.
+delivery for each page. When the video is an episode — it carries a marked
+series `a` tag whose coordinate belongs to the video's author — the same job
+chain then walks `notify_series_watchers:{coordinate}` from cursor 0. A marked
+tag naming someone else's series is ignored: anyone can put any coordinate on
+their own video.
+
+**One push per subscriber and video.** A subscriber who bells both the creator
+and the series is reached on both walks and pushed once. Nothing new enforces
+that: the per-recipient video-coordinate record and the per-(subscriber,
+creator) rate limit are both keyed by the video and its author, so the second
+walk finds the first walk's record (or the open rate window) and skips. Episode
+pushes use the `newPost` type and copy, and the same kind 34236 preference.
 
 **Mention wins on overlap.** A user who both watches the creator and is mentioned
 in the video gets one push, typed `mention`, because that is the more specific
@@ -600,8 +630,8 @@ sees all six. That is intended.
 
 ### Subscription retention on deregistration
 
-Nothing removes a subscriber. `notify_subs:*`, `notify_subs_ts:*` and
-`notify_watchers:*` carry no TTL, `handle_deregistration` does not touch them,
+Nothing removes a subscriber. `notify_subs:*`, `notify_subs_ts:*`,
+`notify_watchers:*` and their series counterparts carry no TTL, `handle_deregistration` does not touch them,
 and the cleanup service does not sweep them. A user who deregisters their push
 token leaves their bell subscriptions in place indefinitely.
 
@@ -642,6 +672,8 @@ The canonical registration and removal rules live in the push specification's
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
 | `notify_subs_ts:{subscriber}` | String | `created_at:event_id` of the last applied notify list. Guards against out-of-order relay delivery of a replaceable event, and carries the id so a `created_at` tie resolves by NIP-01's lowest-id rule. Exact-id replays apply idempotently for repair. A bare integer written by an earlier build is read as a timestamp with no known id, which only makes the guard more conservative. |
 | `notify_watchers:{creator}` | Set | Subscribers watching this creator. The hot read path walks this set with paged `SSCAN` reads. |
+| `notify_series_subs:{subscriber}` | Set | Series coordinates (`30005:<creator>:<d-tag>`) this user has belled. Diffed against each incoming list in the same script as `notify_subs`. |
+| `notify_series_watchers:{coordinate}` | Set | Subscribers watching this series. Walked with paged `SSCAN` reads after `notify_watchers:{author}` when a video is an episode of the series. |
 | `notify_rate:{subscriber}:{creator}` | String | New-post rate-limit window marker, TTL `new_post_rate_limit_secs` (one hour by default). |
 | `coalesce:g:{type}:{owner}:{target}:{bucket}` | Hash | One bucket's like/repost group: deadline, pending and immediate counts, first buffered actor/event, latest timestamp, routing reference fields, and the current flush lease token. TTL `coalesce_window_secs + coalesce_logical_expiry_grace_secs` |
 | `coalesce:g:activity:{owner}:{generation}:{bucket}` | Hash | One account digest: deadline, `generation`, `likes`/`reposts` counts and their `_lower_bound` flags, up to 1024 hashed action identities per category, first event, latest timestamp, and the flush lease token. Its dispositions live as long as the group, because a cooldown can hold it past its bucket |
