@@ -8984,15 +8984,32 @@ mod tests {
         }
     }
 
+    /// Keeps a `CapturedLogs` subscriber as this thread's default.
+    ///
+    /// It also keeps a second dispatcher registered. While only one is
+    /// registered, tracing caches a callsite's interest from the default of
+    /// whichever thread reaches the callsite first, so a parallel test with no
+    /// subscriber could switch off the very line being captured. With two or
+    /// more registered, the interest comes from all of them.
+    struct LogCapture {
+        _default: tracing::subscriber::DefaultGuard,
+        _second_dispatcher: tracing::Dispatch,
+    }
+
     impl CapturedLogs {
-        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        fn capture(&self) -> LogCapture {
             let writer = self.clone();
-            tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_writer(move || writer.clone())
-                    .with_ansi(false)
-                    .finish(),
-            )
+            LogCapture {
+                _second_dispatcher: tracing::Dispatch::new(
+                    tracing::subscriber::NoSubscriber::default(),
+                ),
+                _default: tracing::subscriber::set_default(
+                    tracing_subscriber::fmt()
+                        .with_writer(move || writer.clone())
+                        .with_ansi(false)
+                        .finish(),
+                ),
+            }
         }
 
         fn lines_with(&self, message: &str) -> Vec<String> {
