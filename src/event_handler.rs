@@ -906,6 +906,11 @@ async fn handle_video_content_event(
 /// video is an episode, the series' watchers, as one chain of pages. `series`
 /// names the set this page reads; `None` is the creator's. It is omitted from
 /// creator pages so they serialize exactly as before this stage existed.
+/// Series pages are not readable that way: a replica built before this field
+/// ignores it, walks a series page as a creator page, and never queues the
+/// series stage itself. While old and new replicas share the queue, during a
+/// rolling deploy or a rollback, an episode's series watchers can be skipped;
+/// nobody is pushed twice.
 ///
 /// A subscriber in both sets is pushed at most once: the second walk finds the
 /// per-event recipient claim the first one took, whether or not that walk

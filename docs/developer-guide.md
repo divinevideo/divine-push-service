@@ -566,6 +566,11 @@ chain then walks `notify_series_watchers:{coordinate}` from cursor 0. A marked
 tag naming someone else's series is ignored: anyone can put any coordinate on
 their own video.
 
+A replica built before series support reads a series page as a creator page
+and never queues the series stage. While old and new replicas share the queue,
+during a rolling deploy or a rollback, episodes can miss their series
+subscribers; nobody is pushed twice, and creator bells are unaffected.
+
 **One push per subscriber and video.** A subscriber who bells both the creator
 and the series is reached on both walks and receives at most one push. What
 stops the second walk is the per-event recipient claim,
