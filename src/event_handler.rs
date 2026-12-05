@@ -9221,6 +9221,17 @@ mod tests {
         // any character in it.
         let series = test_series(&creator, "line\nbreak");
         let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        // A member that is not a pubkey, as only a foreign write could leave,
+        // is skipped with a log naming its set.
+        let series_key = format!("notify_series_watchers:{}", series.as_str());
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SADD")
+            .arg(&series_key)
+            .arg("not\na pubkey")
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
         let mock = MockFcmSender::new();
         // A retryable failure makes the page log both its processing line and
         // its retry.
@@ -9268,6 +9279,13 @@ mod tests {
                 "the coordinate is quoted, with its line break escaped: {lines:?}"
             );
         }
+        let skipped = logs.lines_with("Skipping unparseable notify watcher");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].contains(&format!("key={series_key:?}"))
+                && skipped[0].contains(&format!("member={:?}", "not\na pubkey")),
+            "the set key and member are quoted, with line breaks escaped: {skipped:?}"
+        );
     }
 
     #[tokio::test]

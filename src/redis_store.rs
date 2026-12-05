@@ -1429,8 +1429,8 @@ async fn scan_watchers_page(
                 }
             }
             Err(e) => tracing::warn!(
-                key = %key,
-                member = %member,
+                key = key.as_str(),
+                member = member.as_str(),
                 error = %e,
                 "Skipping unparseable notify watcher"
             ),
