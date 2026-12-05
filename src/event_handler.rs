@@ -1236,20 +1236,38 @@ fn fanout_job_expired(job: &NewPostFanoutJob, now: u64) -> bool {
 
 /// Whether `subscriber` would receive this video's new-post push: they bell its
 /// author, or the video is an episode of a series they bell.
-async fn is_video_watcher(state: &AppState, event: &Event, subscriber: &PublicKey) -> Result<bool> {
-    let creator_watcher =
-        redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, subscriber).await;
-    if matches!(creator_watcher, Ok(true)) {
-        return Ok(true);
+///
+/// Only the muted-mention fallback asks, and there a lookup that fails counts
+/// as no bell. A bell confirmed by the other index still counts. Each failure
+/// is logged with the index it read, so the log points at the key that failed.
+async fn is_video_watcher(state: &AppState, event: &Event, subscriber: &PublicKey) -> bool {
+    match redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, subscriber).await {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(e) => error!(
+            event_id = %event.id,
+            target_pubkey = %subscriber,
+            creator = %event.pubkey,
+            error = %e,
+            "Failed to check bell fallback for muted video mention"
+        ),
     }
-    // A matching series bell is sufficient even if the creator index could
-    // not be read. If neither lookup confirms a bell, preserve any read error.
-    if let Some(episode) = series::episode_series(event) {
-        if redis_store::is_series_watcher(&state.redis_pool, &episode, subscriber).await? {
-            return Ok(true);
+    let Some(episode) = series::episode_series(event) else {
+        return false;
+    };
+    match redis_store::is_series_watcher(&state.redis_pool, &episode, subscriber).await {
+        Ok(is_watcher) => is_watcher,
+        Err(e) => {
+            error!(
+                event_id = %event.id,
+                target_pubkey = %subscriber,
+                series = %episode,
+                error = %e,
+                "Failed to check bell fallback for muted video mention"
+            );
+            false
         }
     }
-    creator_watcher
 }
 
 /// Find recipients for a reaction event (kind 7)
@@ -1952,19 +1970,7 @@ async fn send_notification_trigger_to_user(
             let event = trigger
                 .nostr_event()
                 .expect("video notifications always originate from a Nostr event");
-            match is_video_watcher(state, event, target_pubkey).await {
-                Ok(is_watcher) => is_watcher,
-                Err(e) => {
-                    error!(
-                        event_id = %event_id,
-                        target_pubkey = %target_pubkey,
-                        creator = %event.pubkey,
-                        error = %e,
-                        "Failed to check bell fallback for muted video mention"
-                    );
-                    false
-                }
-            }
+            is_video_watcher(state, event, target_pubkey).await
         } else {
             false
         };
@@ -8888,6 +8894,144 @@ mod tests {
             sent[0].1.data.as_ref().and_then(|data| data.get("type")),
             Some(&"newPost".to_string()),
             "a muted mention still delivers the series bell the subscriber enabled"
+        );
+    }
+
+    /// Formatted log output from this thread while a `capture` guard lives.
+    /// Tokio tests run on a single thread, so it holds only the test's own
+    /// events.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            )
+        }
+
+        fn lines_with(&self, message: &str) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|line| line.contains(message))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    const BELL_FALLBACK_FAILURE: &str = "Failed to check bell fallback for muted video mention";
+
+    #[tokio::test]
+    async fn test_a_failed_series_bell_lookup_is_logged_against_the_series() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let creator = Keys::generate();
+        let series = test_series(&creator, "unreadable-series-index");
+        let subscriber = Keys::generate().public_key();
+        let series_key = format!("notify_series_watchers:{}", series.as_str());
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SET")
+            .arg(&series_key)
+            .arg("not-a-set")
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let state = series_test_state(&pool, &MockFcmSender::new());
+        let episode = episode_event(
+            &creator,
+            "unreadable-series-index-1",
+            series.as_str(),
+            "episode",
+        );
+
+        let logs = CapturedLogs::default();
+        let is_watcher = {
+            let _capture = logs.capture();
+            is_video_watcher(&state, &episode, &subscriber).await
+        };
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(&series_key)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+
+        assert!(!is_watcher, "an unreadable series index confirms no bell");
+        let failures = logs.lines_with(BELL_FALLBACK_FAILURE);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains(&format!("series={}", series.as_str())),
+            "the log names the series index that failed: {failures:?}"
+        );
+        assert!(
+            !failures[0].contains("creator="),
+            "the creator index was read without error: {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_creator_bell_lookup_is_logged_when_a_series_bell_matches() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "unreadable-creator-index");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SET")
+            .arg(format!("notify_watchers:{}", creator.public_key().to_hex()))
+            .arg("not-a-set")
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let state = series_test_state(&pool, &MockFcmSender::new());
+        let episode = episode_event(
+            &creator,
+            "unreadable-creator-index-1",
+            series.as_str(),
+            "episode",
+        );
+
+        let logs = CapturedLogs::default();
+        let is_watcher = {
+            let _capture = logs.capture();
+            is_video_watcher(&state, &episode, &subscriber.0).await
+        };
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert!(is_watcher, "the series bell still counts");
+        let failures = logs.lines_with(BELL_FALLBACK_FAILURE);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains(&format!("creator={}", creator.public_key().to_hex())),
+            "the creator index failure is logged even though the series bell matched: {failures:?}"
         );
     }
 
