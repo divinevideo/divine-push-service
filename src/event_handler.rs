@@ -9150,13 +9150,14 @@ mod tests {
         }
         drop(conn);
         let state = series_test_state(&pool, &MockFcmSender::new());
-        let page = |series: Option<&SeriesCoordinate>| {
+        let live = Timestamp::now().as_secs() + 3_600;
+        let page = |series: Option<&SeriesCoordinate>, attempt: u16, expires_at: u64| {
             serde_json::to_string(&NewPostFanoutJob {
                 event_json: serde_json::to_string(&episode).unwrap(),
                 cursor: 0,
                 sender_name: Some("tester".to_string()),
-                attempt: 0,
-                expires_at: Timestamp::now().as_secs() + 3_600,
+                attempt,
+                expires_at,
                 series: series.map(|series| series.as_str().to_string()),
             })
             .unwrap()
@@ -9165,23 +9166,46 @@ mod tests {
         let logs = CapturedLogs::default();
         {
             let _capture = logs.capture();
-            for job_json in [page(None), page(Some(&series))] {
+            for job_json in [
+                page(None, 0, live),
+                page(Some(&series), 0, live),
+                // On its last attempt, the read failure uses up the retry budget.
+                page(Some(&series), MAX_FANOUT_ATTEMPTS - 1, live),
+                // Past its lifetime, the page is discarded before any read.
+                page(Some(&series), 0, 1),
+            ] {
                 process_fanout_job(&state, &job_json, CancellationToken::new())
                     .await
-                    .expect("a page read failure schedules a retry");
+                    .expect("each page is retried or discarded");
             }
         }
         cleanup_series_fanout(&pool, &creator.public_key(), &series, &[], &[&episode]).await;
 
+        let series_field = format!("series={:?}", series.as_str());
         let failures = logs.lines_with("Failed to read durable watcher page");
-        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures.len(), 3, "{failures:?}");
         assert!(
             !failures[0].contains("series="),
             "a creator page logs no series: {failures:?}"
         );
         assert!(
-            failures[1].contains(&format!("series={:?}", series.as_str())),
+            failures[1..]
+                .iter()
+                .all(|line| line.contains(&series_field)),
             "a series page names its series: {failures:?}"
+        );
+        let exhausted = logs.lines_with("retry budget was exhausted");
+        assert_eq!(exhausted.len(), 1, "{exhausted:?}");
+        assert!(
+            exhausted[0].contains(&format!("event_id={}", episode.id))
+                && exhausted[0].contains(&series_field),
+            "the exhausted page names its event and series: {exhausted:?}"
+        );
+        let expired = logs.lines_with("Discarding expired durable fan-out page");
+        assert_eq!(expired.len(), 1, "{expired:?}");
+        assert!(
+            expired[0].contains(&series_field),
+            "the expired page names its series: {expired:?}"
         );
     }
 
