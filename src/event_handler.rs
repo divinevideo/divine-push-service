@@ -8717,22 +8717,17 @@ mod tests {
         let creator = Keys::generate();
         let series = test_series(&creator, "edited-episode");
         let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
-        let mut settings = crate::config::Settings::new().unwrap();
-        // Take the rate limit out of the picture: only the coordinate claim may
-        // stop the edit.
-        settings.service.new_post_rate_limit_secs = 1;
         let mock = MockFcmSender::new();
-        let state = test_app_state(
-            settings,
-            pool.clone(),
-            FcmClient::new_with_impl(Box::new(mock.clone())),
-        );
+        let state = series_test_state(&pool, &mock);
 
         let published = episode_event(&creator, "edited-episode-1", series.as_str(), "first cut");
         handle_video_content_event(&state, &published, CancellationToken::new())
             .await
             .expect("queue fan-out");
         drain_fanout_jobs(&state).await;
+        let after_publish = sent_tokens(&mock);
+
+        // Only the coordinate claim should stop the edit.
         let rate_key = redis_store::build_notify_rate_key(&subscriber.0, &creator.public_key());
         let mut conn = pool.get().await.unwrap();
         redis::cmd("DEL")
@@ -8749,7 +8744,7 @@ mod tests {
             .expect("queue fan-out");
         drain_fanout_jobs(&state).await;
 
-        let sent = mock.get_sent_messages();
+        let after_edit = sent_tokens(&mock);
         cleanup_series_fanout(
             &pool,
             &creator.public_key(),
@@ -8759,11 +8754,8 @@ mod tests {
         )
         .await;
 
-        assert_eq!(
-            sent.len(),
-            1,
-            "a NIP-33 edit of an episode does not push again"
-        );
+        assert_eq!(after_publish, vec![subscriber.1]);
+        assert_eq!(after_edit, after_publish, "the edit does not push again");
     }
 
     #[tokio::test]
@@ -8785,6 +8777,7 @@ mod tests {
             .await
             .expect("queue fan-out");
         drain_fanout_jobs(&state).await;
+        let after_first = sent_tokens(&mock);
 
         // An episode of the creator's other series inside the window: a
         // different video in a different series, so no claim stops it, only
@@ -8800,7 +8793,7 @@ mod tests {
             .expect("queue fan-out");
         drain_fanout_jobs(&state).await;
 
-        let sent = mock.get_sent_messages();
+        let after_second = sent_tokens(&mock);
         cleanup_series_fanout(
             &pool,
             &creator.public_key(),
@@ -8816,9 +8809,9 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(after_first, vec![subscriber.1]);
         assert_eq!(
-            sent.len(),
-            1,
+            after_second, after_first,
             "the window is per creator, so another series of theirs is held back too"
         );
     }
