@@ -1018,7 +1018,7 @@ async fn process_fanout_job(
     };
 
     if fanout_job_expired(&job, Timestamp::now().as_secs()) {
-        warn!(event_id = %event.id, cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
+        warn!(event_id = %event.id, series = job.series.as_deref().map(tracing::field::display), cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
         redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         crate::metrics::new_post_fanout_retry("lifetime", "expired");
         return Ok(());
@@ -1051,7 +1051,7 @@ async fn process_fanout_job(
     let page = match page_result {
         Ok(page) => page,
         Err(e) => {
-            error!(event_id = %event.id, cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
+            error!(event_id = %event.id, series = job.series.as_deref().map(tracing::field::display), cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
             // The rest of an unreadable set is unknown, but the next set is
             // not: if this page exhausts its retries, an episode still moves on
             // to its series' watchers instead of silencing them too.
@@ -1061,6 +1061,7 @@ async fn process_fanout_job(
                 state,
                 job_json,
                 &job,
+                &event.id,
                 0,
                 "watcher_page_read",
                 next_stage.as_deref(),
@@ -1086,6 +1087,7 @@ async fn process_fanout_job(
     if !targets.is_empty() {
         info!(
             event_id = %event.id,
+            series = job.series.as_deref().map(tracing::field::display),
             recipient_count = targets.len(),
             cursor = job.cursor,
             next_cursor = page.next_cursor,
@@ -1110,11 +1112,12 @@ async fn process_fanout_job(
             };
             let exhausted_next_job =
                 fanout_successor_job(&job, page.next_cursor, episode.as_ref(), &copy)?;
-            error!(event_id = %event.id, cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
+            error!(event_id = %event.id, series = job.series.as_deref().map(tracing::field::display), cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
             schedule_fanout_retry(
                 state,
                 job_json,
                 &job,
+                &event.id,
                 provider_delay,
                 "delivery",
                 exhausted_next_job.as_deref(),
@@ -1163,6 +1166,7 @@ async fn schedule_fanout_retry(
     state: &AppState,
     current_job: &str,
     job: &NewPostFanoutJob,
+    event_id: &EventId,
     minimum_delay_secs: u64,
     reason: &'static str,
     exhausted_next_job: Option<&str>,
@@ -1186,6 +1190,8 @@ async fn schedule_fanout_retry(
         }
         crate::metrics::new_post_fanout_retry(reason, "exhausted");
         error!(
+            event_id = %event_id,
+            series = job.series.as_deref().map(tracing::field::display),
             cursor = job.cursor,
             attempts = MAX_FANOUT_ATTEMPTS,
             reason,
@@ -6739,6 +6745,7 @@ mod tests {
             &state,
             &current_json,
             &current,
+            &test_event_id(17),
             0,
             "delivery",
             Some(&successor_json),
@@ -9032,6 +9039,66 @@ mod tests {
         assert!(
             failures[0].contains(&format!("creator={}", creator.public_key().to_hex())),
             "the creator index failure is logged even though the series bell matched: {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fan_out_page_logs_name_the_series_stage() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "logged-stage");
+        let episode = episode_event(&creator, "logged-stage-1", series.as_str(), "episode");
+        // Unreadable sets make each stage's first page log a read failure.
+        let mut conn = pool.get().await.unwrap();
+        for key in [
+            format!("notify_watchers:{}", creator.public_key().to_hex()),
+            format!("notify_series_watchers:{}", series.as_str()),
+        ] {
+            redis::cmd("SET")
+                .arg(key)
+                .arg("not-a-set")
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        let state = series_test_state(&pool, &MockFcmSender::new());
+        let page = |series: Option<&SeriesCoordinate>| {
+            serde_json::to_string(&NewPostFanoutJob {
+                event_json: serde_json::to_string(&episode).unwrap(),
+                cursor: 0,
+                sender_name: Some("tester".to_string()),
+                attempt: 0,
+                expires_at: Timestamp::now().as_secs() + 3_600,
+                series: series.map(|series| series.as_str().to_string()),
+            })
+            .unwrap()
+        };
+
+        let logs = CapturedLogs::default();
+        {
+            let _capture = logs.capture();
+            for job_json in [page(None), page(Some(&series))] {
+                process_fanout_job(&state, &job_json, CancellationToken::new())
+                    .await
+                    .expect("a page read failure schedules a retry");
+            }
+        }
+        cleanup_series_fanout(&pool, &creator.public_key(), &series, &[], &[&episode]).await;
+
+        let failures = logs.lines_with("Failed to read durable watcher page");
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            !failures[0].contains("series="),
+            "a creator page logs no series: {failures:?}"
+        );
+        assert!(
+            failures[1].contains(&format!("series={}", series.as_str())),
+            "a series page names its series: {failures:?}"
         );
     }
 
