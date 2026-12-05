@@ -1238,15 +1238,19 @@ fn fanout_job_expired(job: &NewPostFanoutJob, now: u64) -> bool {
 /// Whether `subscriber` would receive this video's new-post push: they bell its
 /// author, or the video is an episode of a series they bell.
 async fn is_video_watcher(state: &AppState, event: &Event, subscriber: &PublicKey) -> Result<bool> {
-    if redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, subscriber).await? {
+    let creator_watcher =
+        redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, subscriber).await;
+    if matches!(creator_watcher, Ok(true)) {
         return Ok(true);
     }
-    match series::episode_series(event) {
-        Some(episode) => {
-            redis_store::is_series_watcher(&state.redis_pool, &episode, subscriber).await
+    // A matching series bell is sufficient even if the creator index could
+    // not be read. If neither lookup confirms a bell, preserve any read error.
+    if let Some(episode) = series::episode_series(event) {
+        if redis_store::is_series_watcher(&state.redis_pool, &episode, subscriber).await? {
+            return Ok(true);
         }
-        None => Ok(false),
     }
+    creator_watcher
 }
 
 /// Find recipients for a reaction event (kind 7)
@@ -8821,6 +8825,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_muted_video_mention_falls_back_to_a_series_bell() {
+        assert_muted_mention_falls_back_to_series_bell(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_muted_video_mention_uses_series_bell_when_creator_index_is_unreadable() {
+        assert_muted_mention_falls_back_to_series_bell(true).await;
+    }
+
+    async fn assert_muted_mention_falls_back_to_series_bell(creator_index_unreadable: bool) {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
@@ -8829,6 +8842,15 @@ mod tests {
         let creator = Keys::generate();
         let series = test_series(&creator, "mention-fallback-series");
         let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        if creator_index_unreadable {
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(format!("notify_watchers:{}", creator.public_key().to_hex()))
+                .arg("not-a-set")
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+        }
         preferences::set_user_preferences(
             &pool,
             &subscriber.0.to_hex(),
