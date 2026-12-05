@@ -485,8 +485,10 @@ Two properties are load-bearing:
   bell.
 - **Series ride on the same event.** A list published before this service read
   `a` tags was already stamped as applied, so its series were never indexed. The
-  startup replay re-applies that exact event (see the tie-break note below) and
-  indexes them then; nothing has to be republished.
+  startup replay re-applies the exact event when the stored stamp includes its
+  ID, indexing its series without a republish. An older timestamp-only stamp
+  still requires a newer revision because the service cannot confirm an exact
+  replay.
 
 `replace_notify_list` applies the diff in a single Lua script keyed on the
 subscriber, because `notify_subs` and `notify_watchers` are two views of one
@@ -565,11 +567,10 @@ tag naming someone else's series is ignored: anyone can put any coordinate on
 their own video.
 
 **One push per subscriber and video.** A subscriber who bells both the creator
-and the series is reached on both walks and pushed once. Nothing new enforces
-that: the per-recipient video-coordinate record and the per-(subscriber,
-creator) rate limit are both keyed by the video and its author, so the second
-walk finds the first walk's record (or the open rate window) and skips. Episode
-pushes use the `newPost` type and copy, and the same kind 34236 preference.
+and the series is reached on both walks and receives at most one push. The
+second walk finds the first walk's per-recipient video-coordinate record or
+the open rate window shared by that subscriber and creator. Episode pushes use
+the `newPost` type and copy, and the same kind 34236 preference.
 
 **Mention wins on overlap.** A user who both watches the creator and is mentioned
 in the video gets one push, typed `mention`, because that is the more specific

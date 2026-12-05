@@ -1138,9 +1138,9 @@ pub async fn replace_notify_subscriptions(
 /// `notify_watchers`) and series (`a` tags, `notify_series_subs` and
 /// `notify_series_watchers`). Each pair is a forward and a reverse view of the
 /// same relation and must move together, and both relations come from one
-/// replaceable event, so the whole diff runs in one Lua script rather than a
-/// read-then-write from the caller. One `notify_subs_ts` stamp guards both:
-/// a revision replaces the creators and the series together or not at all.
+/// replaceable event, so one Lua script applies both diffs without interleaving
+/// another revision. One `notify_subs_ts` stamp guards both and advances only
+/// after both diffs finish.
 ///
 /// The script re-checks the stored `created_at` internally: a relay can deliver
 /// an older replacement after a newer one, and an advisory check in the caller

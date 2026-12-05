@@ -328,7 +328,7 @@ pub struct ServiceSettings {
     pub new_post_rate_limit_secs: u64,
     /// Cap on creators honored from a single notify list.
     ///
-    /// `replace_notify_subscriptions` applies the whole diff in one Lua script
+    /// `replace_notify_list` applies the whole diff in one Lua script
     /// and Redis is single-threaded, so an unbounded list would let one user
     /// stall the instance for everyone.
     #[serde(default = "default_notify_list_max_creators")]

@@ -254,8 +254,9 @@ Requirements:
 - `content` MUST be empty. Encrypting it would make the list unreadable to the
   service and defeat the mechanism.
 - `p` tags MUST carry full-length hex pubkeys.
-- An empty `p` set is **valid** and means "no subscriptions". Services MUST treat
-  it as a clearing update, not as a malformed event.
+- An empty `p` set is **valid** and clears the subscriber's author subscriptions.
+  Services MUST apply the update even when there are no `p` tags. Series
+  subscriptions are read independently from the same list's `a` tags.
 - Services MUST ignore kind 30000 events whose `d` tag is not exactly `notify`.
 - Services MUST NOT age these events out on a replay horizon. A list published
   long ago and never edited is still current.
@@ -324,10 +325,9 @@ Requirements:
   video's author: anyone can tag their own video with any coordinate, and
   honouring a foreign one would let a stranger push their videos to another
   creator's subscribers. When several marked tags qualify, the first one wins.
-- A series subscription notifies about new episodes only, not about every video
-  the creator publishes. A subscriber who reaches the same video through both an
-  author subscription and a series subscription MUST receive one notification,
-  not two.
+- A series subscription qualifies only for episodes of that series. When both
+  an author subscription and a series subscription qualify for the same
+  notification, services MUST deduplicate delivery per recipient and video.
 - Series notifications are author notifications: the same per-(subscriber,
   author) rate limit, the same preference category, and the same per-recipient
   deduplication across NIP-33 edits apply, keyed by the video's author.

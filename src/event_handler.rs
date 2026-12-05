@@ -543,7 +543,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
 /// Drops self-references (belling yourself is meaningless) and unparseable `p`
 /// tags, preserving the client's tag order otherwise.
 ///
-/// Bounded at `max_creators`. `replace_notify_subscriptions` applies the whole
+/// Bounded at `max_creators`. `replace_notify_list` applies the whole
 /// diff in a single Lua script and Redis is single-threaded, so an unbounded
 /// list would let one user with an absurd number of bells stall the instance for
 /// everyone. Truncating rather than rejecting degrades gracefully: the excess
@@ -907,9 +907,8 @@ async fn handle_video_content_event(
 /// names the set this page reads; `None` is the creator's. It is omitted from
 /// creator pages so they serialize exactly as before this stage existed.
 ///
-/// A subscriber in both sets is reached twice and pushed once: the per-recipient
-/// video claim and the per-creator rate limit are both keyed by the video and
-/// its author, not by the set that reached the subscriber.
+/// Both sets share the same per-recipient video claim and per-(subscriber,
+/// creator) rate limit, so overlapping subscriptions do not send two pushes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NewPostFanoutJob {
     event_json: String,
@@ -1541,7 +1540,7 @@ fn video_mention_targets(event: &Event) -> Vec<NotificationTarget> {
 
 /// Turn one page of bell watchers into new-post targets.
 ///
-/// Mention wins on overlap: someone who both watches `author` and is mentioned
+/// Mention wins on overlap: someone reached by a bell who is also mentioned
 /// in the video gets exactly one push, typed `Mention`, because that is the more
 /// specific signal. The mention pass runs first and hands its recipients here as
 /// `mentioned`, so watchers it already covered are dropped rather than belled.
