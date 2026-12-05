@@ -393,7 +393,8 @@ mod tests {
     }
 
     async fn test_redis_pool() -> Option<crate::redis_store::RedisPool> {
-        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
         crate::redis_store::create_pool(&url, 5).await.ok()
     }
 
@@ -403,7 +404,9 @@ mod tests {
     /// so a restored account's new kind-0 is cached like anyone else's.
     #[tokio::test]
     async fn a_kind0_published_after_the_deletion_is_cached_again() {
-        use nostr_relay_builder::prelude::{LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder};
+        use nostr_relay_builder::prelude::{
+            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
+        };
 
         let Some(pool) = test_redis_pool().await else {
             println!("Skipping test: Redis not available");
@@ -421,12 +424,16 @@ mod tests {
         // while the second has only its pre-deletion metadata at 1000.
         let mut conn = pool.get().await.expect("redis connection");
         let _: redis::RedisResult<()> = redis::cmd("SET")
-            .arg(crate::redis_store::account_purge_tombstone_key_hex(&user_hex))
+            .arg(crate::redis_store::account_purge_tombstone_key_hex(
+                &user_hex,
+            ))
             .arg(recorded)
             .query_async(&mut *conn)
             .await;
         let _: redis::RedisResult<()> = redis::cmd("SET")
-            .arg(crate::redis_store::account_purge_tombstone_key_hex(&other_hex))
+            .arg(crate::redis_store::account_purge_tombstone_key_hex(
+                &other_hex,
+            ))
             .arg(recorded)
             .query_async(&mut *conn)
             .await;
@@ -467,11 +474,8 @@ mod tests {
             .wait_for_connection(std::time::Duration::from_secs(10))
             .await;
 
-        let service = MentionParserService::new(
-            pool.clone(),
-            std::sync::Arc::new(nostr_client),
-            3600,
-        );
+        let service =
+            MentionParserService::new(pool.clone(), std::sync::Arc::new(nostr_client), 3600);
 
         let content = format!(
             "Hello nostr:{} and nostr:{}!",
@@ -517,8 +521,12 @@ mod tests {
         let _: redis::RedisResult<i64> = redis::pipe()
             .atomic()
             .del(format!("profile_cache:{user_hex}"))
-            .del(crate::redis_store::account_purge_tombstone_key_hex(&user_hex))
-            .del(crate::redis_store::account_purge_tombstone_key_hex(&other_hex))
+            .del(crate::redis_store::account_purge_tombstone_key_hex(
+                &user_hex,
+            ))
+            .del(crate::redis_store::account_purge_tombstone_key_hex(
+                &other_hex,
+            ))
             .query_async(&mut *conn)
             .await;
     }

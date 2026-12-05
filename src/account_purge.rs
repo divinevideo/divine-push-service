@@ -167,10 +167,17 @@ pub struct PurgeSummary {
 /// family whose stored instant postdates the vanish is *newer* state: a
 /// historical vanish fetched after the account re-registered must not
 /// delete the restore, and a live signer's write landing while the purge
-/// runs is kept the same way. Families with no per-write instant (delivery
-/// budgets, activity state, coalescing, claims, the orphan walk) are
-/// removed unconditionally: they are bookkeeping with their own TTLs, not
-/// restores.
+/// runs is kept the same way.
+///
+/// Families with no per-write instant (delivery budgets, activity state,
+/// coalescing, per-recipient delivery claims) are removed only when zero live
+/// post-vanish tokens or Live Activities survive: wiping dedup claims,
+/// coalescing state, or delivery budgets while live endpoints remain would
+/// cause reconnect lookback and NIP-33 video edits to re-send duplicate
+/// pushes. Likewise, author-side video claims are preserved when post-vanish
+/// endpoints or watchers survive so editing an existing `d-tag` video cannot
+/// re-spam followers, and the legacy `SCAN dedup:*` fallback only runs for
+/// accounts that held direct state in Redis.
 ///
 /// Idempotent: keys that are already gone are simply gone, so a replayed or
 /// concurrent purge produces the same end state.
@@ -188,15 +195,39 @@ pub async fn purge_account(
     let tokens = redis_store::remove_account_tokens(pool, pubkey, vanish_created_at).await?;
     let live_activities =
         live_activity::store::purge_owner(pool, &owner, vanish_created_at).await?;
+    let restored_recipient = redis_store::has_live_account_endpoints(pool, pubkey).await?;
     let preferences =
         preferences::delete_user_preferences_before(pool, &owner, vanish_created_at).await?;
-    let delivery_state = notification_delivery::delete_delivery_state(pool, pubkey).await?;
-    let activity_state = activity::delete_account_state(pool, pubkey).await?;
-    let subscriptions = redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at)
-        .await?;
-    let coalescing = coalesce::purge_recipient_state(pool, pubkey).await?;
-    let delivery_claims = redis_store::delete_recipient_delivery_claims(pool, pubkey).await?;
-    let author_claims = redis_store::delete_author_delivery_claims(pool, pubkey).await?;
+    let (delivery_state, activity_state, coalescing, delivery_claims) = if restored_recipient {
+        tracing::debug!(
+            pubkey = %owner,
+            "Preserving timestamp-less recipient bookkeeping and dedup state because post-vanish endpoints survived"
+        );
+        (0, 0, 0, 0)
+    } else {
+        let delivery_state = notification_delivery::delete_delivery_state(pool, pubkey).await?;
+        let activity_state = activity::delete_account_state(pool, pubkey).await?;
+        let coalescing = coalesce::purge_recipient_state(pool, pubkey).await?;
+        let delivery_claims = redis_store::delete_recipient_delivery_claims(pool, pubkey).await?;
+        (delivery_state, activity_state, coalescing, delivery_claims)
+    };
+    let subscriptions =
+        redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at).await?;
+    let restored_author =
+        restored_recipient || redis_store::has_notify_watchers(pool, pubkey).await?;
+    let had_direct_state = tokens > 0
+        || live_activities > 0
+        || preferences > 0
+        || delivery_state > 0
+        || activity_state > 0
+        || subscriptions > 0;
+    let author_claims = redis_store::delete_author_delivery_claims(
+        pool,
+        pubkey,
+        vanish_created_at,
+        had_direct_state && !restored_author,
+    )
+    .await?;
     let orphan_device_state = redis_store::remove_orphan_device_state(pool, pubkey).await?;
     let profile_cache = delete_profile_cache(pool, pubkey).await?;
 

@@ -17,7 +17,7 @@
 use crate::account_purge;
 use crate::live_activity::payload::{ActivityState, LiveActivityRegistration};
 use crate::live_activity::store as live_store;
-use crate::redis_store::{self, AccountPurgeGate, PURGE_GATE_TEST_LOCK, RedisPool};
+use crate::redis_store::{self, AccountPurgeGate, RedisPool, PURGE_GATE_TEST_LOCK};
 use nostr_sdk::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,10 +123,7 @@ async fn del(pool: &RedisPool, keys: &[String]) {
         return;
     }
     let mut conn = pool.get().await.expect("redis connection");
-    let _: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(keys)
-        .query_async(&mut *conn)
-        .await;
+    let _: redis::RedisResult<i64> = redis::cmd("DEL").arg(keys).query_async(&mut *conn).await;
 }
 
 fn owner_keys(pubkey: &PublicKey) -> Vec<String> {
@@ -190,7 +187,11 @@ async fn seed_account(
         .hset(format!("delivery_dm_budget:{hex}"), "ident-1", "gen-1")
         .hset(format!("delivery_dm_generations:{hex}"), "ident-1", "gen-1")
         .hset(format!("notification_activity:{hex}"), "generation", "1")
-        .zadd(format!("notification_active:{hex}"), "sess", now_secs() + 60)
+        .zadd(
+            format!("notification_active:{hex}"),
+            "sess",
+            now_secs() + 60,
+        )
         .zadd(
             format!("notification_activity_sessions:{hex}"),
             session,
@@ -208,10 +209,7 @@ async fn seed_account(
         .sadd(format!("notify_subs:{hex}"), creator.to_hex())
         .set(format!("notify_subs_ts:{hex}"), "1:abc")
         .sadd(format!("notify_watchers:{}", creator.to_hex()), &hex)
-        .set(
-            format!("notify_rate:{hex}:{}", creator.to_hex()),
-            "1",
-        )
+        .set(format!("notify_rate:{hex}:{}", creator.to_hex()), "1")
         .sadd(format!("notify_watchers:{hex}"), watcher.to_hex())
         .zadd(format!("coalesce:emitted:{hex}"), "e-1", now_secs())
         .hset(format!("coalesce:throttle:{hex}"), "tokens", "1")
@@ -239,19 +237,29 @@ async fn seed_account(
             format!("dedup:34236:{hex}:d-legacy:{}", creator.to_hex()),
             "1",
         )
-        .set(format!("dedup:16:{hex}:d-legacy-2:{}", creator.to_hex()), "1")
+        .set(
+            format!("dedup:16:{hex}:d-legacy-2:{}", creator.to_hex()),
+            "1",
+        )
         // Another author's video claim whose *d-tag* equals the deleted
         // pubkey: the glob shapes this walk used to match would have
         // deleted it, taking another author's delivery record with it.
         // The purge's key parse must keep it.
         .set(
-            format!("dedup:34236:newPost:{}:{hex}:{}", creator.to_hex(), creator.to_hex()),
+            format!(
+                "dedup:34236:newPost:{}:{hex}:{}",
+                creator.to_hex(),
+                creator.to_hex()
+            ),
             "1",
         )
         // Deliberately kept by the purge: the replay fence for the removed
         // token, and a bare per-event claim that names no account.
         .set(
-            format!("device_registration_order:{}", blake3::hash(token.as_bytes()).to_hex()),
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ),
             "{\"at\":1}",
         )
         .set(format!("dedup:{event_id_hex}"), "1");
@@ -270,13 +278,19 @@ async fn seed_account(
     keys.push(format!("coalesce:disp:{event_id_hex}:{hex}"));
     keys.push(format!("dedup:{event_id_hex}:{hex}"));
     keys.push(format!("dedup:{event_id_hex}"));
-    keys.push(format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()));
+    keys.push(format!(
+        "dedup:34236:newPost:{}:d-1:{hex}",
+        creator.to_hex()
+    ));
     keys.push(format!(
         "dedup:34236:newPost:{}:{hex}:{}",
         creator.to_hex(),
         creator.to_hex()
     ));
-    keys.push(format!("device_registration_order:{}", blake3::hash(token.as_bytes()).to_hex()));
+    keys.push(format!(
+        "device_registration_order:{}",
+        blake3::hash(token.as_bytes()).to_hex()
+    ));
     keys
 }
 
@@ -393,7 +407,9 @@ async fn purge_removes_every_account_scoped_family() {
         .unwrap();
     drop(conn);
 
-    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX).await.unwrap();
+    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(summary.tokens, 1, "one seeded token must be deregistered");
     assert!(
         summary.author_claims >= 4,
@@ -436,17 +452,17 @@ async fn purge_removes_every_account_scoped_family() {
         format!("live_activity_owner:{hex}"),
         format!("profile_cache:{hex}"),
     ] {
-        assert!(
-            !exists(&pool, &key).await,
-            "the purge must remove {key}"
-        );
+        assert!(!exists(&pool, &key).await, "the purge must remove {key}");
     }
 
     // Shared per-device entries and reverse index memberships.
     assert_eq!(hget(&pool, "token_to_pubkey", &token).await, None);
     assert_eq!(hget(&pool, "token_timezone_offsets", &token).await, None);
     assert_eq!(hget(&pool, "token_timezone_names", &token).await, None);
-    assert_eq!(hget(&pool, "token_campaign_target_types", &token).await, None);
+    assert_eq!(
+        hget(&pool, "token_campaign_target_types", &token).await,
+        None
+    );
     assert_eq!(hget(&pool, "token_release_metadata", &token).await, None);
     assert_eq!(hget(&pool, "token_dm_routing_owners", &token).await, None);
     assert_eq!(zscore(&pool, "stale_tokens", &token).await, None);
@@ -648,7 +664,11 @@ async fn a_device_registered_after_the_vanish_survives_the_purge() {
         .hset("token_timezone_offsets", &kept_token, 120)
         .hset("token_timezone_names", &kept_token, "Europe/Berlin")
         .hset("token_campaign_target_types", &kept_token, "[\"campaign\"]")
-        .hset("token_release_metadata", &kept_token, "{\"platform\":\"ios\"}")
+        .hset(
+            "token_release_metadata",
+            &kept_token,
+            "{\"platform\":\"ios\"}",
+        )
         .hset("token_dm_routing_owners", &kept_token, &hex)
         .set(
             format!(
@@ -690,7 +710,10 @@ async fn a_device_registered_after_the_vanish_survives_the_purge() {
         .query_async(&mut *conn)
         .await
         .unwrap();
-    assert_eq!(kept_member, 1, "the restored device keeps its set membership");
+    assert_eq!(
+        kept_member, 1,
+        "the restored device keeps its set membership"
+    );
     drop(conn);
     assert_eq!(
         hget(&pool, "token_to_pubkey", &kept_token).await,
@@ -729,7 +752,10 @@ async fn a_device_registered_after_the_vanish_survives_the_purge() {
 
     // The pre-vanish device and the true orphan are gone.
     assert_eq!(hget(&pool, "token_to_pubkey", &old_token).await, None);
-    assert_eq!(hget(&pool, "token_timezone_offsets", &old_token).await, None);
+    assert_eq!(
+        hget(&pool, "token_timezone_offsets", &old_token).await,
+        None
+    );
     assert_eq!(hget(&pool, "token_to_pubkey", &orphan).await, None);
     assert_eq!(hget(&pool, "token_timezone_offsets", &orphan).await, None);
     assert!(
@@ -800,14 +826,20 @@ async fn orphaned_shared_entries_are_removed_by_the_purge() {
         // Another owner's fields share the hashes and must survive.
         .hset("token_to_pubkey", &stranger, &other_hex)
         .hset("token_timezone_offsets", &stranger, -30)
-        .hset("token_release_metadata", &stranger, "{\"platform\":\"android\"}")
+        .hset(
+            "token_release_metadata",
+            &stranger,
+            "{\"platform\":\"android\"}",
+        )
         .zadd("stale_tokens", &stranger, 1)
         .query_async::<redis::Value>(&mut *conn)
         .await
         .unwrap();
     drop(conn);
 
-    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX).await.unwrap();
+    let summary = account_purge::purge_account(&pool, &deleted, u64::MAX)
+        .await
+        .unwrap();
 
     assert_eq!(
         hget(&pool, "token_to_pubkey", &orphan).await,
@@ -925,7 +957,10 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     }
 
     // An account with state: the first vanish runs and holds the lock.
-    assert_eq!(gate(&pool, &account, &first, completed_at - 200).await, AccountPurgeGate::Run);
+    assert_eq!(
+        gate(&pool, &account, &first, completed_at - 200).await,
+        AccountPurgeGate::Run
+    );
     assert!(
         exists(&pool, &format!("account_purge:inprogress:{hex}")).await,
         "the gate must hold the in-progress lock while the purge runs"
@@ -933,7 +968,10 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
 
     // A second vanish for the same account while the first is in flight is
     // covered by it, and stays unclaimed so a replay can retry if needed.
-    assert_eq!(gate(&pool, &account, &second, completed_at - 200).await, AccountPurgeGate::InProgress);
+    assert_eq!(
+        gate(&pool, &account, &second, completed_at - 200).await,
+        AccountPurgeGate::InProgress
+    );
     assert!(!exists(&pool, &format!("dedup:{}", second.to_hex())).await);
 
     // A failed purge abandons the lock and leaves the event unclaimed: the
@@ -973,7 +1011,9 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
     // clears the lock, and writes the event's completion claim last — so a
     // partial failure can never claim the event without the rest of the
     // record.
-    account_purge::purge_account(&pool, &account, u64::MAX).await.unwrap();
+    account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
     redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();
@@ -1212,7 +1252,10 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
 
     del(
         &pool,
-        &["account_purge:rate".to_string(), "account_purge:sweep_rate".to_string()],
+        &[
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
     )
     .await;
 
@@ -1280,7 +1323,11 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
     // *real-deletion* budget denies it: the record stands while the purge
     // waits, so a replayed pre-deletion write cannot rebuild the state.
     let budget_denied = Keys::generate().public_key();
-    set_exists(&pool, &format!("user_preferences:{}", budget_denied.to_hex())).await;
+    set_exists(
+        &pool,
+        &format!("user_preferences:{}", budget_denied.to_hex()),
+    )
+    .await;
     assert_eq!(
         redis_store::gate_account_purge(
             &pool,
@@ -1297,7 +1344,11 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
         "a zero budget defers an account with state"
     );
     assert!(
-        exists(&pool, &redis_store::account_purge_tombstone_key(&budget_denied)).await,
+        exists(
+            &pool,
+            &redis_store::account_purge_tombstone_key(&budget_denied)
+        )
+        .await,
         "a rate-deferred vanish for an account with state still fences its history"
     );
 
@@ -1428,7 +1479,9 @@ async fn a_replayed_active_registration_cannot_restart_a_purged_activity() {
     .await
     .unwrap();
 
-    let ended = live_store::purge_owner(&pool, &owner_hex, u64::MAX).await.unwrap();
+    let ended = live_store::purge_owner(&pool, &owner_hex, u64::MAX)
+        .await
+        .unwrap();
     assert!(ended >= 1, "the activity must be counted: {ended}");
 
     // The tombstone must refuse a replayed `active` for the same token.
@@ -1567,7 +1620,10 @@ async fn a_live_activity_registered_after_the_vanish_keeps_its_binding() {
         .await
         .unwrap();
     drop(conn);
-    assert_eq!(member, 1, "the restored card keeps its owner-set membership");
+    assert_eq!(
+        member, 1,
+        "the restored card keeps its owner-set membership"
+    );
     assert!(
         exists(
             &pool,
@@ -1644,20 +1700,16 @@ async fn the_purge_sweeps_stray_new_post_rate_markers() {
     let mut conn = pool.get().await.expect("redis connection");
     let _: () = redis::pipe()
         .atomic()
-        .set(
-            format!("notify_rate:{hex}:{}", belled.to_hex()),
-            "active",
-        )
-        .set(
-            format!("notify_rate:{hex}:{}", unbelled.to_hex()),
-            "active",
-        )
+        .set(format!("notify_rate:{hex}:{}", belled.to_hex()), "active")
+        .set(format!("notify_rate:{hex}:{}", unbelled.to_hex()), "active")
         .query_async(&mut *conn)
         .await
         .unwrap();
     drop(conn);
 
-    account_purge::purge_account(&pool, &user, u64::MAX).await.unwrap();
+    account_purge::purge_account(&pool, &user, u64::MAX)
+        .await
+        .unwrap();
 
     assert!(
         !exists(&pool, &format!("notify_rate:{hex}:{}", belled.to_hex())).await,
@@ -1721,7 +1773,10 @@ async fn a_late_fetched_vanish_keeps_followers_who_rebelled_the_restore() {
     let (rebel_member, stale_member): (i64, i64) = redis::pipe()
         .atomic()
         .sismember(format!("notify_watchers:{creator_hex}"), rebel.to_hex())
-        .sismember(format!("notify_watchers:{creator_hex}"), stale_follower.to_hex())
+        .sismember(
+            format!("notify_watchers:{creator_hex}"),
+            stale_follower.to_hex(),
+        )
         .query_async(&mut *conn)
         .await
         .unwrap();
@@ -1737,7 +1792,10 @@ async fn a_late_fetched_vanish_keeps_followers_who_rebelled_the_restore() {
     let (rebel_member, stale_member): (i64, i64) = redis::pipe()
         .atomic()
         .sismember(format!("notify_watchers:{creator_hex}"), rebel.to_hex())
-        .sismember(format!("notify_watchers:{creator_hex}"), stale_follower.to_hex())
+        .sismember(
+            format!("notify_watchers:{creator_hex}"),
+            stale_follower.to_hex(),
+        )
         .query_async(&mut *conn)
         .await
         .unwrap();
@@ -1810,7 +1868,9 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         .unwrap(),
         AccountPurgeGate::Run,
     );
-    account_purge::purge_account(&pool, &account, u64::MAX).await.unwrap();
+    account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
     redis_store::complete_account_purge(&pool, &first, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();
@@ -1852,7 +1912,9 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
         AccountPurgeGate::Run,
         "a newer vanish must purge the stamp an empty-list restore left"
     );
-    account_purge::purge_account(&pool, &account, u64::MAX).await.unwrap();
+    account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
     redis_store::complete_account_purge(&pool, &second, &account, TEST_CLAIM_SECS)
         .await
         .unwrap();
@@ -1868,6 +1930,328 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
             format!("dedup:{}", first.to_hex()),
             format!("dedup:{}", second.to_hex()),
             "account_purge:rate".to_string(),
+        ],
+    )
+    .await;
+}
+
+/// When a late-fetched historical vanish runs against an account that has
+/// already restored a post-vanish token, timestamp-less recipient bookkeeping
+/// (`delivery_state`, `activity_state`, `coalescing`, `recipient_delivery_claims`)
+/// and `author_delivery_claims` must be preserved so live endpoints do not
+/// receive duplicate pushes.
+#[tokio::test]
+async fn a_late_vanish_preserves_bookkeeping_and_claims_when_post_vanish_token_survives() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let account = Keys::generate().public_key();
+    let other = Keys::generate().public_key();
+    let hex = account.to_hex();
+    let other_hex = other.to_hex();
+    let kept_token = unique_token("fcm-restored");
+    let session = unique_token("session");
+    let event_id_hex = test_event_id(101).to_hex();
+    let vanish_at = now_secs() - 200;
+    let restored_at = now_secs() - 50;
+
+    let mut keys = seed_account(
+        &pool,
+        &account,
+        &other,
+        &other,
+        &kept_token,
+        &session,
+        "b-keep",
+        "t-keep",
+        &event_id_hex,
+    )
+    .await;
+
+    // Stamp the token's registration fence AFTER vanish_at so it survives.
+    let fence_key = format!(
+        "device_registration_order:{}",
+        blake3::hash(kept_token.as_bytes()).to_hex()
+    );
+    let indexed_author_claim = format!("dedup:34236:newPost:{hex}:d-indexed:{other_hex}");
+    redis_store::record_video_coordinate_claim(
+        &pool,
+        &account,
+        &indexed_author_claim,
+        restored_at,
+        3600,
+    )
+    .await
+    .unwrap();
+    keys.push(indexed_author_claim.clone());
+    keys.push(redis_store::build_author_video_claims_key(&account));
+    keys.push(format!("dedup:34236:newPost:{hex}:d-9:{other_hex}"));
+    keys.push(format!("dedup:7:like:{hex}:d-2:{other_hex}"));
+    keys.push(format!("dedup:34236:{hex}:d-legacy:{other_hex}"));
+    keys.push(format!("dedup:16:{hex}:d-legacy-2:{other_hex}"));
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::cmd("SET")
+        .arg(&fence_key)
+        .arg(
+            serde_json::json!({
+                "at": format!("{restored_at:020}"),
+                "id": test_event_id(102).to_hex(),
+                "owner": hex,
+                "operation": "register",
+            })
+            .to_string(),
+        )
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let summary = account_purge::purge_account(&pool, &account, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(summary.tokens, 0, "the post-vanish token must survive");
+    assert_eq!(
+        summary.delivery_state, 0,
+        "delivery_state must be preserved"
+    );
+    assert_eq!(
+        summary.activity_state, 0,
+        "activity_state must be preserved"
+    );
+    assert_eq!(summary.coalescing, 0, "coalescing state must be preserved");
+    assert_eq!(
+        summary.delivery_claims, 0,
+        "recipient delivery claims must be preserved"
+    );
+    assert_eq!(
+        summary.author_claims, 0,
+        "author delivery claims must be preserved"
+    );
+
+    for preserved in [
+        format!("user_tokens:{hex}"),
+        format!("delivery_budget:{hex}"),
+        format!("delivery_generations:{hex}"),
+        format!("notification_activity:{hex}"),
+        format!("coalesce:emitted:{hex}"),
+        format!("coalesce:throttle:{hex}"),
+        format!("coalesce:disp:{event_id_hex}:{hex}"),
+        format!("dedup:{event_id_hex}:{hex}"),
+        format!("dedup:34236:newPost:{other_hex}:d-1:{hex}"),
+        indexed_author_claim,
+        redis_store::build_author_video_claims_key(&account),
+    ] {
+        assert!(
+            exists(&pool, &preserved).await,
+            "restored account must keep {preserved}"
+        );
+    }
+
+    del(&pool, &keys).await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let group_id = format!("activity:{hex}:t-keep:b-keep");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .atomic()
+        .zrem("stale_tokens", &kept_token)
+        .hdel("token_to_pubkey", &kept_token)
+        .hdel("token_timezone_offsets", &kept_token)
+        .hdel("token_timezone_names", &kept_token)
+        .hdel("token_campaign_target_types", &kept_token)
+        .hdel("token_release_metadata", &kept_token)
+        .hdel("token_dm_routing_owners", &kept_token)
+        .zrem("coalesce:due", &group_id)
+        .zrem("coalesce:leases", &group_id)
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// Author video claims are indexed in `author_video_claims:{author}` so real
+/// authors bill `account_purge:rate` and delete their claims in O(k), while
+/// sweep-only fresh keys with zero direct state skip the legacy `SCAN dedup:*`
+/// fallback.
+#[tokio::test]
+async fn author_video_claims_index_avoids_legacy_scan_on_sweep_only_fresh_keys() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    del(
+        &pool,
+        &[
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+
+    let real_author = Keys::generate().public_key();
+    let watcher = Keys::generate().public_key();
+    let indexed_claim = format!(
+        "dedup:34236:newPost:{}:d-idx:{}",
+        real_author.to_hex(),
+        watcher.to_hex()
+    );
+    redis_store::record_video_coordinate_claim(
+        &pool,
+        &real_author,
+        &indexed_claim,
+        now_secs() - 60,
+        3600,
+    )
+    .await
+    .unwrap();
+    assert!(exists(&pool, &indexed_claim).await);
+    assert!(
+        exists(
+            &pool,
+            &redis_store::build_author_video_claims_key(&real_author)
+        )
+        .await
+    );
+
+    // An author with only `author_video_claims:{author}` is recognized as
+    // having direct state and bills `account_purge:rate` (not `sweep_rate`).
+    let real_event = test_event_id(103);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &real_event,
+            &real_author,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let real_budget: i64 = redis::cmd("GET")
+        .arg("account_purge:rate")
+        .query_async(&mut *conn)
+        .await
+        .unwrap_or(0);
+    let sweep_budget: i64 = redis::cmd("GET")
+        .arg("account_purge:sweep_rate")
+        .query_async(&mut *conn)
+        .await
+        .unwrap_or(0);
+    drop(conn);
+    assert_eq!(
+        real_budget, 1,
+        "indexed author must bill real-deletion budget"
+    );
+    assert_eq!(sweep_budget, 0, "indexed author must not bill sweep budget");
+
+    let summary = account_purge::purge_account(&pool, &real_author, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(summary.author_claims, 1);
+    assert!(!exists(&pool, &indexed_claim).await);
+    assert!(
+        !exists(
+            &pool,
+            &redis_store::build_author_video_claims_key(&real_author)
+        )
+        .await
+    );
+    redis_store::abandon_account_purge(&pool, &real_event, &real_author)
+        .await
+        .unwrap();
+
+    // A sweep-only fresh key with zero direct state must NOT run `SCAN dedup:*`:
+    // an unindexed legacy key seeded directly is untouched because no full scan ran.
+    let fresh_key = Keys::generate().public_key();
+    let unindexed_legacy = format!(
+        "dedup:34236:newPost:{}:d-unindexed:{}",
+        fresh_key.to_hex(),
+        watcher.to_hex()
+    );
+    set_exists(&pool, &unindexed_legacy).await;
+    let fresh_summary = account_purge::purge_account(&pool, &fresh_key, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh_summary.author_claims, 0,
+        "sweep-only fresh key must skip legacy SCAN dedup:*"
+    );
+    assert!(
+        exists(&pool, &unindexed_legacy).await,
+        "unindexed legacy key stays untouched when full SCAN dedup:* is skipped"
+    );
+
+    del(
+        &pool,
+        &[
+            unindexed_legacy,
+            redis_store::account_purge_tombstone_key(&real_author),
+            redis_store::account_purge_vanish_at_key(&real_author),
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+}
+
+/// Even when a restored author has no push tokens and no bell watchers (e.g. a
+/// web client publishing a video mentioning someone), `delete_author_delivery_claims`
+/// compares each indexed claim's `event_created_at` against `vanish_created_at`,
+/// deleting pre-vanish claims (`<= vanish_created_at`) while preserving
+/// post-vanish claims (`> vanish_created_at`).
+#[tokio::test]
+async fn author_video_claims_preserve_post_vanish_entries_without_endpoints_or_watchers() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let author = Keys::generate().public_key();
+    let mentioned = Keys::generate().public_key();
+    let vanish_at = now_secs() - 100;
+    let pre_claim = format!(
+        "dedup:34236:mention:{}:d-pre:{}",
+        author.to_hex(),
+        mentioned.to_hex()
+    );
+    let post_claim = format!(
+        "dedup:34236:mention:{}:d-post:{}",
+        author.to_hex(),
+        mentioned.to_hex()
+    );
+
+    redis_store::record_video_coordinate_claim(&pool, &author, &pre_claim, vanish_at - 10, 3600)
+        .await
+        .unwrap();
+    redis_store::record_video_coordinate_claim(&pool, &author, &post_claim, vanish_at + 10, 3600)
+        .await
+        .unwrap();
+
+    let summary = account_purge::purge_account(&pool, &author, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.author_claims, 1,
+        "only the pre-vanish claim must be removed"
+    );
+    assert!(
+        !exists(&pool, &pre_claim).await,
+        "pre-vanish author claim must be deleted"
+    );
+    assert!(
+        exists(&pool, &post_claim).await,
+        "post-vanish author claim must survive even without tokens or watchers"
+    );
+    assert!(
+        exists(&pool, &redis_store::build_author_video_claims_key(&author)).await,
+        "author_video_claims index must keep the surviving post-vanish member"
+    );
+
+    del(
+        &pool,
+        &[
+            pre_claim,
+            post_claim,
+            redis_store::build_author_video_claims_key(&author),
         ],
     )
     .await;

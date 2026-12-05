@@ -14,7 +14,8 @@ use divine_push_service::{
     crypto::CryptoService,
     event_handler::{self, EventContext},
     fcm_sender::{FcmClient, MockFcmSender},
-    redis_store, state::AppState,
+    redis_store,
+    state::AppState,
 };
 use nostr_sdk::prelude::*;
 use std::{sync::Arc, time::Duration};
@@ -25,8 +26,7 @@ async fn redis_pool() -> Option<redis_store::RedisPool> {
     let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let pool = redis_store::create_pool(&url, 5).await.ok()?;
     let mut conn = pool.get().await.ok()?;
-    let pong: std::result::Result<String, _> =
-        redis::cmd("PING").query_async(&mut *conn).await;
+    let pong: std::result::Result<String, _> = redis::cmd("PING").query_async(&mut *conn).await;
     drop(conn);
     pong.ok().map(|_| pool)
 }
@@ -148,10 +148,7 @@ async fn a_vanish_request_removes_the_accounts_push_state() {
     );
 
     cancellation.cancel();
-    handler
-        .await
-        .expect("handler join")
-        .expect("handler run");
+    handler.await.expect("handler join").expect("handler run");
 
     // Leave nothing behind: the gate's shared budget key, the account's
     // per-key records, and the events' claims. On a build without the

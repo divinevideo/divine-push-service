@@ -676,10 +676,9 @@ pub async fn remove_account_tokens(
     // post-vanish registration always still has one; a missing fence means
     // the registration predates the horizon and is safe to remove.
     let tokens: Vec<String> = {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut conn = pool.get().await.map_err(|e| {
+            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+        })?;
         redis::cmd("SMEMBERS")
             .arg(build_user_tokens_key(pubkey))
             .query_async(&mut *conn)
@@ -708,12 +707,10 @@ pub async fn remove_account_tokens(
         .arg(pubkey.to_hex())
         .arg(vanish_created_at);
     for token in &tokens {
-        invocation
-            .arg(token)
-            .arg(format!(
-                "device_registration_order:{}",
-                blake3::hash(token.as_bytes()).to_hex()
-            ));
+        invocation.arg(token).arg(format!(
+            "device_registration_order:{}",
+            blake3::hash(token.as_bytes()).to_hex()
+        ));
     }
 
     let (removed, kept): (i64, i64) = invocation
@@ -1056,6 +1053,171 @@ const ACCOUNT_PURGE_RATE_KEY: &str = "account_purge:rate";
 /// from fresh keys bills, so it cannot consume the budget real deletions
 /// need. Same window, same limit setting, separate counter.
 const ACCOUNT_PURGE_SWEEP_RATE_KEY: &str = "account_purge:sweep_rate";
+/// Durable deletion publication-instant record, keyed on
+/// `account_purge:vanish_at:{blake3(pubkey)}`. Holds the maximum clamped
+/// `vanish.created_at` seen for the account (never raised to the purge's
+/// wall-clock completion time), so content-event gating drops pre-deletion
+/// history (`<= vanish_created_at`) without retroactively dropping post-restore
+/// content or queued fan-out pages published between a historical vanish and
+/// its later backfill completion.
+const ACCOUNT_PURGE_VANISH_AT_PREFIX: &str = "account_purge:vanish_at:";
+/// Per-author ZSET index of `dedup:` video-coordinate claim keys written
+/// alongside `record_video_claims`. Members are `"{event_created_at}:{claim_key}"`
+/// scored by `expires_at` (Unix seconds), so expired entries are pruned on
+/// write and account purges delete only claims with `event_created_at <=
+/// vanish_created_at` in O(author_claims) without scanning the global `dedup:*`
+/// keyspace on sweep-only fresh keys.
+const AUTHOR_VIDEO_CLAIMS_PREFIX: &str = "author_video_claims:";
+
+/// Redis key for the per-author index of video-coordinate delivery claims.
+pub fn build_author_video_claims_key(author: &PublicKey) -> String {
+    format!("{}{}", AUTHOR_VIDEO_CLAIMS_PREFIX, author.to_hex())
+}
+
+/// Record one video-coordinate delivery claim and index it under its author.
+///
+/// Stores `"{event_created_at}:{claim_redis_key}"` in the `author_video_claims`
+/// ZSET scored by `now + ttl_seconds`, pruning up to 64 expired members on
+/// write so active creators do not accumulate unbounded stale index entries.
+pub async fn record_video_coordinate_claim(
+    pool: &RedisPool,
+    author: &PublicKey,
+    claim_redis_key: &str,
+    event_created_at: u64,
+    ttl_seconds: u64,
+) -> Result<()> {
+    const RECORD_SCRIPT: &str = r#"
+        local now = tonumber(redis.call('TIME')[1])
+        local ttl = tonumber(ARGV[2])
+        redis.call('SET', KEYS[1], '1', 'EX', ttl)
+        local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now, 'LIMIT', 0, 64)
+        if #expired > 0 then
+          redis.call('ZREM', KEYS[2], unpack(expired))
+        end
+        redis.call('ZADD', KEYS[2], now + ttl, ARGV[1])
+        redis.call('EXPIRE', KEYS[2], ttl)
+    "#;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+    let index_key = build_author_video_claims_key(author);
+    let member = format!("{event_created_at}:{claim_redis_key}");
+    let clamped_ttl = i64::try_from(ttl_seconds).unwrap_or(i64::MAX);
+    redis::Script::new(RECORD_SCRIPT)
+        .key(claim_redis_key)
+        .key(&index_key)
+        .arg(&member)
+        .arg(clamped_ttl)
+        .invoke_async::<()>(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(())
+}
+
+/// Key for the author's clamped `vanish_created_at` content horizon.
+pub fn account_purge_vanish_at_key(pubkey: &PublicKey) -> String {
+    account_purge_vanish_at_key_hex(&pubkey.to_hex())
+}
+
+/// [`account_purge_vanish_at_key`] for a hex pubkey.
+pub fn account_purge_vanish_at_key_hex(pubkey_hex: &str) -> String {
+    format!(
+        "{}{}",
+        ACCOUNT_PURGE_VANISH_AT_PREFIX,
+        blake3::hash(pubkey_hex.as_bytes()).to_hex()
+    )
+}
+
+/// Gate an author's content event against their deletion publication instant.
+///
+/// Consults `account_purge:vanish_at:{blake3(pubkey)}` (the clamped
+/// `vanish.created_at`, never bumped to backfill completion time) so a
+/// historical vanish processed after a restore cannot retroactively drop
+/// post-restore content or queued fan-out pages published before the backfill
+/// finished. Falls back to `account_purge:tombstone:{blake3(pubkey)}` if only
+/// the tombstone exists.
+pub async fn gate_author_content(
+    pool: &RedisPool,
+    pubkey: &PublicKey,
+    created_at: u64,
+) -> Result<AccountWriteGate> {
+    const AUTHOR_CONTENT_GATE_SCRIPT: &str = r#"
+        local vanish_at = redis.call('GET', KEYS[1])
+        if vanish_at then
+          if tonumber(ARGV[1]) <= tonumber(vanish_at) then
+            return 1
+          end
+          return 0
+        end
+        local tombstone = redis.call('GET', KEYS[2])
+        if tombstone and tonumber(ARGV[1]) <= tonumber(tombstone) then
+          return 1
+        end
+        return 0
+    "#;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+    let decision: i64 = redis::Script::new(AUTHOR_CONTENT_GATE_SCRIPT)
+        .key(account_purge_vanish_at_key(pubkey))
+        .key(account_purge_tombstone_key(pubkey))
+        .arg(created_at)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    match decision {
+        0 => Ok(AccountWriteGate::Apply),
+        1 => Ok(AccountWriteGate::DeletedAccount),
+        other => Err(ServiceError::Internal(format!(
+            "author content gate returned unknown code {other}"
+        ))),
+    }
+}
+
+/// Whether the account currently holds any live device token or Live Activity.
+///
+/// Checked inside `account_purge::purge_account` right after the token and
+/// Live Activity purge legs: if any post-vanish endpoint survived (or arrived
+/// concurrently), the account has already restored after the vanish being
+/// processed, so timestamp-less recipient bookkeeping and dedup families must
+/// be preserved to avoid duplicate pushes.
+pub async fn has_live_account_endpoints(pool: &RedisPool, pubkey: &PublicKey) -> Result<bool> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+    let hex = pubkey.to_hex();
+    let (token_count, activity_count): (i64, i64) = redis::pipe()
+        .scard(build_user_tokens_key(pubkey))
+        .scard(format!(
+            "{}{}",
+            crate::live_activity::store::OWNER_PREFIX,
+            hex
+        ))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(token_count > 0 || activity_count > 0)
+}
+
+/// Whether any follower currently watches `pubkey` in `notify_watchers:{pubkey}`.
+///
+/// Checked after `remove_notify_subscriptions`: surviving members are followers
+/// whose bell lists postdate the vanish being processed (a restored creator).
+pub async fn has_notify_watchers(pool: &RedisPool, pubkey: &PublicKey) -> Result<bool> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+    let count: i64 = redis::cmd("SCARD")
+        .arg(format!("{}{}", NOTIFY_WATCHERS_PREFIX, pubkey.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(count > 0)
+}
 
 /// The account-deletion record key for a pubkey.
 ///
@@ -1346,11 +1508,17 @@ pub async fn gate_account_purge(
         -- moved it backwards would reopen the window the completion closed.
         local function write_record()
           local now = redis.call('TIME')
-          local started_at = tonumber(ARGV[4])
-          if started_at > tonumber(now[1]) then started_at = tonumber(now[1]) end
+          local clamped = tonumber(ARGV[4])
+          if clamped > tonumber(now[1]) then clamped = tonumber(now[1]) end
+          local started_at = clamped
           if started_at > 0 then started_at = started_at - 1 end
           if (not recorded) or started_at > recorded then
             redis.call('SET', KEYS[4], started_at)
+          end
+          local prev_vanish = redis.call('GET', KEYS[21])
+          if prev_vanish then prev_vanish = tonumber(prev_vanish) end
+          if (not prev_vanish) or clamped > prev_vanish then
+            redis.call('SET', KEYS[21], clamped)
           end
         end
         -- The probe decides which budget the purge bills, not whether it
@@ -1373,10 +1541,11 @@ pub async fn gate_account_purge(
           and redis.call('EXISTS', KEYS[16]) == 0
           and redis.call('EXISTS', KEYS[17]) == 0
           and redis.call('EXISTS', KEYS[18]) == 0
+          and redis.call('EXISTS', KEYS[19]) == 0
         if not empty then
           write_record()
         end
-        local budget = KEYS[19]
+        local budget = KEYS[20]
         if not empty then budget = KEYS[5] end
         -- Count only admitted purges: a denial is O(1) work, and counting
         -- it would let a flood of fake vanishes saturate the window.
@@ -1413,7 +1582,11 @@ pub async fn gate_account_purge(
         .key(format!("campaign_consent:{}", hex))
         .key(build_notify_subs_key(pubkey))
         .key(format!("{}{}", NOTIFY_WATCHERS_PREFIX, hex))
-        .key(format!("{}{}", crate::live_activity::store::OWNER_PREFIX, hex))
+        .key(format!(
+            "{}{}",
+            crate::live_activity::store::OWNER_PREFIX,
+            hex
+        ))
         .key(build_notify_subs_ts_key(pubkey))
         .key(format!("{}{}", crate::activity::STATE_PREFIX, hex))
         .key(format!("{}{}", crate::activity::ACTIVE_PREFIX, hex))
@@ -1422,7 +1595,9 @@ pub async fn gate_account_purge(
         .key(format!("delivery_dm_budget:{}", hex))
         .key(format!("delivery_generations:{}", hex))
         .key(format!("delivery_dm_generations:{}", hex))
+        .key(build_author_video_claims_key(pubkey))
         .key(ACCOUNT_PURGE_SWEEP_RATE_KEY)
+        .key(account_purge_vanish_at_key(pubkey))
         .arg(lock_secs)
         .arg(claim_secs)
         .arg(event_id.to_hex())
@@ -1478,7 +1653,11 @@ pub async fn complete_account_purge(
 
     redis::Script::new(COMPLETE_SCRIPT)
         .key(format!("dedup:{}", event_id.to_hex()))
-        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
+        .key(format!(
+            "{}{}",
+            ACCOUNT_PURGE_INPROGRESS_PREFIX,
+            pubkey.to_hex()
+        ))
         .key(account_purge_tombstone_key(pubkey))
         .arg(claim_secs)
         .arg(event_id.to_hex())
@@ -1510,7 +1689,11 @@ pub async fn abandon_account_purge(
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
     redis::Script::new(ABANDON_SCRIPT)
-        .key(format!("{}{}", ACCOUNT_PURGE_INPROGRESS_PREFIX, pubkey.to_hex()))
+        .key(format!(
+            "{}{}",
+            ACCOUNT_PURGE_INPROGRESS_PREFIX,
+            pubkey.to_hex()
+        ))
         .arg(event_id.to_hex())
         .invoke_async::<()>(&mut *conn)
         .await
@@ -1639,43 +1822,127 @@ pub async fn delete_recipient_delivery_claims(
 /// Part of the account-deletion purge. A video-coordinate claim names the
 /// author as its `owner` segment and can live as long as the coordinate's
 /// one-year TTL, so it is a per-pubkey identifier the account asked to have
-/// forgotten. Both shapes are matched: the current
-/// `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` key places the owner
-/// third, and the legacy `dedup:{kind}:{owner}:{d-tag}:{recipient}` key
-/// places it second. Every claim naming the account as author is removed;
-/// the per-recipient claims are handled by
-/// [`delete_recipient_delivery_claims`], and the bare `dedup:{event-id}`
-/// processing claims name no account and stay.
+/// forgotten.
 ///
-/// The match is made by parsing the key's segments, not by a glob: Redis
-/// `*` spans colons, so a pattern like `dedup:*:*:{hex}:*` also matches a
-/// coordinate whose *d-tag* — or any other non-owner segment — equals the
-/// pubkey, and would delete another author's delivery record. Parsing stays
-/// unambiguous even when a d-tag contains colons, because the two shapes
-/// differ in their second segment: the current shape's is the
-/// notification-type word, the legacy shape's is the owner's 64-hex
-/// pubkey, and one can never be mistaken for the other. A d-tag's colons
-/// only add segments *after* the owner position.
-pub async fn delete_author_delivery_claims(pool: &RedisPool, author: &PublicKey) -> Result<u64> {
+/// Every claim written through [`record_video_coordinate_claim`] is indexed in
+/// the `author_video_claims:{author}` ZSET as `"{event_created_at}:{claim_key}"`
+/// scored by `expires_at`. This function scans that ZSET incrementally in
+/// batches: expired entries are pruned, claims with
+/// `event_created_at <= vanish_created_at` are deleted and `ZREM`'d, and
+/// post-vanish claims (`event_created_at > vanish_created_at`) are preserved
+/// even when the restored author holds no push tokens or watchers.
+///
+/// When `scan_legacy` is true (an un-restored account that held direct state in
+/// Redis), a fallback scan over `dedup:*` also removes any pre-index claims in
+/// both `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` and legacy
+/// `dedup:{kind}:{owner}:{d-tag}:{recipient}` shapes. Sweep-only fresh keys
+/// with zero direct state pass `scan_legacy = false`, eliminating full-keyspace
+/// `SCAN dedup:*` amplification from `account_purge:sweep_rate`.
+pub async fn delete_author_delivery_claims(
+    pool: &RedisPool,
+    author: &PublicKey,
+    vanish_created_at: u64,
+    scan_legacy: bool,
+) -> Result<u64> {
+    const DELETE_BATCH_SIZE: usize = 500;
     let hex = author.to_hex();
+    let index_key = build_author_video_claims_key(author);
+    let mut total_deleted = 0u64;
+
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let (now_secs, _): (u64, u64) = redis::cmd("TIME")
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    // Walk the per-author ZSET incrementally via ZSCAN so large claim histories
+    // are processed in bounded memory and concurrent post-vanish writes are
+    // never clobbered by a whole-key DEL.
+    let mut cursor: u64 = 0;
+    loop {
+        let (next_cursor, batch): (u64, Vec<(String, f64)>) = redis::cmd("ZSCAN")
+            .arg(&index_key)
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(DELETE_BATCH_SIZE)
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+
+        let mut claim_keys_to_delete: Vec<String> = Vec::new();
+        let mut members_to_remove: Vec<String> = Vec::new();
+
+        for (member, expires_at) in batch {
+            if expires_at <= now_secs as f64 {
+                members_to_remove.push(member);
+                continue;
+            }
+            if let Some((created_str, claim_key)) = member.split_once(':') {
+                let claim_created_at = created_str.parse::<u64>().unwrap_or(0);
+                if claim_created_at <= vanish_created_at && is_author_video_claim(claim_key, &hex) {
+                    claim_keys_to_delete.push(claim_key.to_string());
+                    members_to_remove.push(member);
+                }
+            } else if is_author_video_claim(&member, &hex) {
+                // Legacy un-timestamped member shape: remove only if it predates or has no timestamp.
+                claim_keys_to_delete.push(member.clone());
+                members_to_remove.push(member);
+            }
+        }
+
+        for chunk in claim_keys_to_delete.chunks(DELETE_BATCH_SIZE) {
+            let deleted: i64 = redis::cmd("DEL")
+                .arg(chunk)
+                .query_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            total_deleted += deleted.max(0) as u64;
+        }
+        for chunk in members_to_remove.chunks(DELETE_BATCH_SIZE) {
+            let _: i64 = redis::cmd("ZREM")
+                .arg(&index_key)
+                .arg(chunk)
+                .query_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+        }
+
+        cursor = next_cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
+
+    if !scan_legacy {
+        return Ok(total_deleted);
+    }
+
+    drop(conn);
     let keys = scan_keys_matching(pool, "dedup:*").await?;
     let matching: Vec<&String> = keys
         .iter()
         .filter(|key| is_author_video_claim(key, &hex))
         .collect();
     if matching.is_empty() {
-        return Ok(0);
+        return Ok(total_deleted);
     }
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-    let deleted: i64 = redis::cmd("DEL")
-        .arg(matching)
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
-    Ok(deleted.max(0) as u64)
+    for chunk in matching.chunks(DELETE_BATCH_SIZE) {
+        let deleted: i64 = redis::cmd("DEL")
+            .arg(chunk)
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        total_deleted += deleted.max(0) as u64;
+    }
+    Ok(total_deleted)
 }
 
 /// Whether a `dedup:` key is a video-coordinate claim naming `author_hex`
@@ -1795,10 +2062,9 @@ pub async fn remove_orphan_device_state(pool: &RedisPool, owner: &PublicKey) -> 
     let mut orphans: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut cursor: u64 = 0;
     loop {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut conn = pool.get().await.map_err(|e| {
+            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+        })?;
         let (next, fields): (u64, Vec<String>) = redis::cmd("HSCAN")
             .arg(TOKEN_TO_PUBKEY_HASH)
             .arg(cursor)
@@ -1827,10 +2093,9 @@ pub async fn remove_orphan_device_state(pool: &RedisPool, owner: &PublicKey) -> 
     let tokens: Vec<String> = orphans.into_iter().collect();
     let mut removed = 0u64;
     for chunk in tokens.chunks(64) {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut conn = pool.get().await.map_err(|e| {
+            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+        })?;
         let mut invocation = REMOVE_ORPHAN_STATE_SCRIPT.prepare_invoke();
         invocation
             .key(build_user_tokens_key(owner))
@@ -2352,7 +2617,9 @@ pub async fn replace_notify_subscriptions(
         .arg(subscriber.to_hex())
         .arg(event_id.to_hex());
     for creator in creators {
-        invocation.arg(creator.to_hex()).arg(account_purge_tombstone_key(creator));
+        invocation
+            .arg(creator.to_hex())
+            .arg(account_purge_tombstone_key(creator));
     }
 
     let applied: i64 = invocation
@@ -2499,17 +2766,13 @@ pub async fn remove_notify_subscriptions(
 
     // Strays from creators unbelled before the purge, on top of the
     // in-script removals above.
-    let stray_rate_markers = scan_keys_matching(
-        pool,
-        &format!("notify_rate:{}:*", subscriber.to_hex()),
-    )
-    .await?;
+    let stray_rate_markers =
+        scan_keys_matching(pool, &format!("notify_rate:{}:*", subscriber.to_hex())).await?;
     let mut swept = 0u64;
     if !stray_rate_markers.is_empty() {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut conn = pool.get().await.map_err(|e| {
+            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+        })?;
         let deleted: i64 = redis::cmd("DEL")
             .arg(stray_rate_markers)
             .query_async(&mut *conn)
@@ -2787,7 +3050,10 @@ mod tests {
         assert!(looks_like_pubkey_hex(&hex64));
         assert!(looks_like_pubkey_hex(&"0".repeat(64)));
         for word in ["newPost", "mention", "like", "comment", "repost"] {
-            assert!(!looks_like_pubkey_hex(word), "{word} must not parse as a pubkey");
+            assert!(
+                !looks_like_pubkey_hex(word),
+                "{word} must not parse as a pubkey"
+            );
         }
         assert!(!looks_like_pubkey_hex(&hex64[..63]));
         assert!(!looks_like_pubkey_hex("zzzz"));

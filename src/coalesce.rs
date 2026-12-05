@@ -986,8 +986,7 @@ pub async fn purge_recipient_state(pool: &RedisPool, recipient: &PublicKey) -> R
 
     // Dispositions key the event first and the recipient last, so the suffix
     // glob cannot match another recipient's disposition.
-    deleted +=
-        redis_store::delete_keys_matching(pool, &format!("{DISP_PREFIX}*:{owner}")).await?;
+    deleted += redis_store::delete_keys_matching(pool, &format!("{DISP_PREFIX}*:{owner}")).await?;
 
     Ok(deleted)
 }
@@ -3091,7 +3090,7 @@ mod tests {
             &pool,
             &owner,
             0.0,
-            (Timestamp::now().as_secs() as u64 * 1000).saturating_sub(5000),
+            (Timestamp::now().as_secs() * 1000).saturating_sub(5000),
         )
         .await;
 

@@ -461,7 +461,20 @@ every account-scoped key the service holds for the signer:
 - delivery claims that name the account as the *author* of a video — the
   `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` keys, which otherwise
   survive for the coordinate's one-year TTL and keep naming the deleted
-  pubkey
+  pubkey. Video-coordinate claims are indexed in the `author_video_claims:{owner}`
+  ZSET as `"{event_created_at}:{claim_key}"` scored by `expires_at` (with
+  bounded expired-entry pruning on write) so the purge removes pre-vanish
+  claims (`<= vanish_created_at`) directly in bounded batches without scanning
+  `dedup:*` while preserving post-vanish claims (`> vanish_created_at`) even
+  when a restored author holds no push tokens or watchers; a legacy
+  `SCAN dedup:*` fallback runs only for un-restored accounts that held direct
+  state in Redis, never for sweep-only fresh keys. Content-event notification
+  fanout (including durable new-post fanout pages) checks the author's
+  `account_purge:vanish_at:{blake3(pubkey)}` horizon (falling back to
+  `account_purge:tombstone:{blake3(pubkey)}` when absent) and drops events with
+  `created_at <= vanish_at` as pre-deletion history without retroactively
+  dropping post-restore content or queued fan-out pages published before a
+  historical vanish backfill finishes
 - orphaned per-device entries: fields in the shared hashes
   (`token_to_pubkey`, timezone, campaign targeting, release metadata, DM
   routing) and `stale_tokens` members that name the deleted account with no
@@ -544,15 +557,15 @@ runs several full-keyspace scans, and the scan-swept families — delivery
 claims, coalescing groups — are reachable only through those scans, so the
 probe decides *which budget* a purge bills, not whether it runs: a vanish for
 an account whose direct families are all empty still runs the full purge, and
-it bills the sweep budget instead of the real-deletion budget. Every direct
-account-scoped family is probed — tokens, preferences, campaign consent, the
+it bills the sweep budget instead of the real-deletion budget. Every direct account-scoped family is probed — tokens, preferences, campaign consent, the
 bell list with its ordering stamp (an applied empty list writes the stamp
 too) and its reverse index, Live Activities, the visit and activity keys,
-and the delivery budgets and generations — so an account that re-registered
+the delivery budgets and generations, and `author_video_claims:{pubkey}` — so an account that re-registered
 without a device token — a Live Activity card, a preference snapshot, a bell
-list, a recent visit — still bills the real-deletion budget, while a flood of
+list, a recent visit — or an author with indexed video claims still bills the real-deletion budget, while a flood of
 vanish events minted from fresh keys is capped at the sweep window and can
-never consume the budget a real deletion needs. Two global fixed-window
+never consume the budget a real deletion needs or trigger full-keyspace
+`SCAN dedup:*` walks for author claims. Two global fixed-window
 counters (`account_purge:rate` and `account_purge:sweep_rate`, both
 `service.account_purge_max_per_hour`) count only admitted purges, so a
 sustained flood of denials cannot saturate either window. A rate-denied event
@@ -594,9 +607,14 @@ list was published after the vanish and names the deleted account as a
 creator keeps its `notify_watchers` membership, while followers whose lists
 predate the vanish are removed. The comparisons live inside the same atomic scripts as the
 removals, so a write racing the purge is kept or removed as a unit. The
-TTL'd bookkeeping families — delivery budgets, visit state, coalescing
-groups, claims — have no per-write instant and are removed unconditionally:
-they expire on their own and are not restores. A genuinely newer vanish — a
+TTL'd recipient bookkeeping families — delivery budgets, visit state,
+coalescing groups, and per-recipient delivery claims — have no per-write
+instant and are removed only when zero live post-vanish tokens or Live
+Activities survive: wiping them while live endpoints remain would cause
+reconnect lookback and NIP-33 video edits to re-send duplicate pushes.
+Author-side video claims are likewise preserved when post-vanish endpoints or
+watchers survive so editing an existing `d-tag` video cannot re-spam
+followers. A genuinely newer vanish — a
 real second deletion — still purges everything, including the restore.
 
 Delivery state for a deleted account stops accumulating at the claim itself:

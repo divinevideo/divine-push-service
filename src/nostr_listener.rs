@@ -413,7 +413,14 @@ impl NostrListener {
         token: &CancellationToken,
     ) -> Result<()> {
         let deletion_window_duration = Duration::from_secs(
-            self.state.settings.service.account_deletion_window_days.max(0) as u64 * 24 * 60 * 60,
+            self.state
+                .settings
+                .service
+                .account_deletion_window_days
+                .max(0) as u64
+                * 24
+                * 60
+                * 60,
         );
         let since_timestamp = Timestamp::now() - deletion_window_duration;
         let limit = self.state.settings.service.account_deletion_history_limit;
@@ -545,7 +552,10 @@ impl NostrListener {
             }
         }
 
-        info!(count = total, "Finished processing historical vanish requests");
+        info!(
+            count = total,
+            "Finished processing historical vanish requests"
+        );
 
         Ok(())
     }
@@ -1860,11 +1870,11 @@ mod tests {
     /// the listener's state carries a pool, and nothing this test does needs
     /// the connection beyond keeping the state constructible.
     async fn test_redis_pool() -> Option<crate::redis_store::RedisPool> {
-        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
         let pool = crate::redis_store::create_pool(&url, 5).await.ok()?;
         let mut conn = pool.get().await.ok()?;
-        let pong: std::result::Result<String, _> =
-            redis::cmd("PING").query_async(&mut *conn).await;
+        let pong: std::result::Result<String, _> = redis::cmd("PING").query_async(&mut *conn).await;
         drop(conn);
         pong.ok().map(|_| pool)
     }
@@ -1906,7 +1916,12 @@ mod tests {
         // REQ below the page size may still hold older events.
         let oldest = Timestamp::from(400);
         assert_eq!(
-            next_page_cursor(Some(Timestamp::from(500)), oldest, 0, Some(Timestamp::from(100))),
+            next_page_cursor(
+                Some(Timestamp::from(500)),
+                oldest,
+                0,
+                Some(Timestamp::from(100))
+            ),
             Some(Timestamp::from(399))
         );
         assert_eq!(
@@ -1958,12 +1973,7 @@ mod tests {
         );
         // The same floor holds for the since-less notify-list walk.
         assert_eq!(
-            next_page_cursor(
-                Some(Timestamp::from(499)),
-                Timestamp::from(500),
-                0,
-                None
-            ),
+            next_page_cursor(Some(Timestamp::from(499)), Timestamp::from(500), 0, None),
             None
         );
     }
@@ -2051,7 +2061,13 @@ mod tests {
             events: true,
             max_events: None,
         });
-        for event in [&own_list, &naming_list, &oldest_vanish, &older_vanish, &newer_vanish] {
+        for event in [
+            &own_list,
+            &naming_list,
+            &oldest_vanish,
+            &older_vanish,
+            &newer_vanish,
+        ] {
             database.save_event(event).await.expect("seed relay event");
         }
 

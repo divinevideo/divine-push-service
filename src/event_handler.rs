@@ -348,12 +348,8 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
     // Activity route is gated here too: its card writes carry the device's
     // FCM token independent of `user_tokens`, so the purge has to fence them
     // as well.
-    if redis_store::gate_account_write(
-        &state.redis_pool,
-        &event.pubkey,
-        event.created_at.as_secs(),
-    )
-    .await?
+    if redis_store::gate_account_write(&state.redis_pool, &event.pubkey, event.created_at.as_secs())
+        .await?
         == redis_store::AccountWriteGate::DeletedAccount
     {
         debug!(
@@ -928,6 +924,24 @@ async fn handle_content_event(
         return Ok(());
     }
 
+    if matches!(
+        redis_store::gate_author_content(
+            &state.redis_pool,
+            &event.pubkey,
+            event.created_at.as_secs(),
+        )
+        .await?,
+        redis_store::AccountWriteGate::DeletedAccount
+    ) {
+        debug!(
+            event_id = %event_id,
+            kind = %event_kind,
+            author = %event.pubkey,
+            "Skipping pre-deletion content event from vanished author"
+        );
+        return Ok(());
+    }
+
     // A single event can now yield more than one notification type, so the log
     // carries the per-type breakdown rather than one type for the whole event.
     // A bare count would leave the type most likely to need operational
@@ -1111,6 +1125,24 @@ async fn handle_video_content_event(
     event: &Event,
     token: CancellationToken,
 ) -> Result<()> {
+    if matches!(
+        redis_store::gate_author_content(
+            &state.redis_pool,
+            &event.pubkey,
+            event.created_at.as_secs(),
+        )
+        .await?,
+        redis_store::AccountWriteGate::DeletedAccount
+    ) {
+        debug!(
+            event_id = %event.id,
+            kind = %event.kind,
+            author = %event.pubkey,
+            "Skipping pre-deletion video event from vanished author"
+        );
+        return Ok(());
+    }
+
     let mention_targets = deliverable_targets(video_mention_targets(event), &event.pubkey);
     // Mentions remain inline and small. The resolved sender name, when mentions
     // needed it, is carried into the durable watcher job so later pages do not
@@ -1262,6 +1294,25 @@ async fn process_fanout_job(
         warn!(event_id = %event.id, cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
         redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         crate::metrics::new_post_fanout_retry("lifetime", "expired");
+        return Ok(());
+    }
+
+    if matches!(
+        redis_store::gate_author_content(
+            &state.redis_pool,
+            &event.pubkey,
+            event.created_at.as_secs(),
+        )
+        .await?,
+        redis_store::AccountWriteGate::DeletedAccount
+    ) {
+        debug!(
+            event_id = %event.id,
+            author = %event.pubkey,
+            cursor = job.cursor,
+            "Discarding pre-deletion durable fan-out page for vanished author"
+        );
+        redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         return Ok(());
     }
 
@@ -1898,10 +1949,11 @@ async fn record_video_claims(
             return;
         };
         let redis_key = format!("dedup:{claim_key}");
-        if let Err(e) = redis_store::set_cached_string(
+        if let Err(e) = redis_store::record_video_coordinate_claim(
             &state.redis_pool,
+            &event.pubkey,
             &redis_key,
-            "1",
+            event.created_at.as_secs(),
             state.settings.service.video_coordinate_dedup_ttl_secs,
         )
         .await
@@ -3405,8 +3457,14 @@ mod tests {
             .hset(format!("coalesce:g:{group_id}"), "pending", 1)
             .set(format!("coalesce:hll:{group_id}"), "unused")
             .zadd("coalesce:due", &group_id, 1)
-            .set(format!("coalesce:disp:{}:{user_hex}", disposition_id.to_hex()), "b:1")
-            .set(format!("dedup:{}:{user_hex}", recipient_claim.to_hex()), "claimed")
+            .set(
+                format!("coalesce:disp:{}:{user_hex}", disposition_id.to_hex()),
+                "b:1",
+            )
+            .set(
+                format!("dedup:{}:{user_hex}", recipient_claim.to_hex()),
+                "claimed",
+            )
             .set(format!("dedup:{}", control_claim.to_hex()), "1")
             .query_async::<()>(&mut *conn)
             .await
@@ -3546,9 +3604,7 @@ mod tests {
             preferences::get_user_preferences(
                 &pool,
                 &user_hex,
-                &crate::config::DefaultPreferences {
-                    kinds: vec![1, 7]
-                }
+                &crate::config::DefaultPreferences { kinds: vec![1, 7] }
             )
             .await
             .unwrap(),
@@ -3685,9 +3741,14 @@ mod tests {
             }),
             Timestamp::from(restored_at),
         );
-        route_event(&state, &re_registration, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &re_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -3726,9 +3787,14 @@ mod tests {
 
         // A genuinely newer vanish is a real second deletion and must purge.
         let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
-        route_event(&state, &second, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -3775,14 +3841,16 @@ mod tests {
 
         // The deleted account's own pre-deletion list: exactly what the
         // startup replay refetches from relay history.
-        let own_list = notify_list_event_at(
-            &user,
-            &[creator.public_key()],
-            Timestamp::from(now - 100),
-        );
-        route_event(&state, &own_list, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        let own_list =
+            notify_list_event_at(&user, &[creator.public_key()], Timestamp::from(now - 100));
+        route_event(
+            &state,
+            &own_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             !key_exists(&pool, &format!("notify_subs:{user_hex}")).await,
             "a list published before the deletion must not rebuild the deleted account's bells"
@@ -3790,14 +3858,16 @@ mod tests {
 
         // Another user's list naming the deleted account as a creator: the
         // creator filter keeps the account out of every watchers set.
-        let naming_list = notify_list_event_at(
-            &other,
-            &[user.public_key()],
-            Timestamp::from(now - 50),
-        );
-        route_event(&state, &naming_list, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        let naming_list =
+            notify_list_event_at(&other, &[user.public_key()], Timestamp::from(now - 50));
+        route_event(
+            &state,
+            &naming_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             !key_exists(&pool, &format!("notify_watchers:{user_hex}")).await,
             "no replay may recreate the deleted account's own watcher set"
@@ -3818,21 +3888,26 @@ mod tests {
         // A list published after the recorded deletion can only come from the
         // signer being alive again: it applies, and the deletion record
         // deliberately stays so the account's replayed history stays dropped.
-        let restored_list = notify_list_event_at(
-            &user,
-            &[creator.public_key()],
-            Timestamp::from(now + 100),
-        );
-        route_event(&state, &restored_list, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        let restored_list =
+            notify_list_event_at(&user, &[creator.public_key()], Timestamp::from(now + 100));
+        route_event(
+            &state,
+            &restored_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             key_exists(&pool, &format!("notify_subs:{user_hex}")).await,
             "a post-deletion list restores the account's bells"
         );
         assert!(
-            key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
-                .await,
+            key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
             "the deletion record stays after a restore, guarding the account's replayed history"
         );
 
@@ -3878,9 +3953,14 @@ mod tests {
             }),
             Timestamp::from(now - 400),
         );
-        route_event(&state, &registration, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -3889,9 +3969,14 @@ mod tests {
         );
 
         let vanish = vanish_event_created_at(&user, true, Timestamp::from(now - 300));
-        route_event(&state, &vanish, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -3910,9 +3995,14 @@ mod tests {
             }),
             Timestamp::from(now - 200),
         );
-        route_event(&state, &delayed_registration, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &delayed_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -3923,15 +4013,16 @@ mod tests {
 
         // A preference snapshot published before the deletion, delivered
         // late.
-        let delayed_preferences = preference_event_at(
-            &user,
-            &service,
-            vec![7, 16],
-            Timestamp::from(now - 200),
-        );
-        route_event(&state, &delayed_preferences, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        let delayed_preferences =
+            preference_event_at(&user, &service, vec![7, 16], Timestamp::from(now - 200));
+        route_event(
+            &state,
+            &delayed_preferences,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
             "a preference update published before the deletion must not recreate preferences"
@@ -3954,9 +4045,14 @@ mod tests {
             }),
             Timestamp::from(now + 50),
         );
-        route_event(&state, &re_registration, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &re_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -3965,8 +4061,11 @@ mod tests {
             "a registration published after the deletion restores the account"
         );
         assert!(
-            key_exists(&pool, &redis_store::account_purge_tombstone_key(&user.public_key()))
-                .await,
+            key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
             "the deletion record stays after a restore, guarding the account's replayed history"
         );
 
@@ -4005,9 +4104,14 @@ mod tests {
         // The account comes back without a device token: a post-deletion
         // preference snapshot applies and restores it.
         let restore = preference_event_at(&user, &service, vec![7, 16], Timestamp::from(now + 10));
-        route_event(&state, &restore, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &restore,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
             "a post-deletion preference update restores the account"
@@ -4023,9 +4127,14 @@ mod tests {
         // A genuinely newer vanish must purge the restored state; the
         // empty-account probe alone may not treat the account as empty.
         let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
-        route_event(&state, &second, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
             "a second deletion after a non-token restore must purge the restored state"
@@ -4068,9 +4177,14 @@ mod tests {
         // the record to the current Redis time instead of trusting the
         // stamp.
         let vanish = vanish_event_created_at(&user, true, Timestamp::from(now + 200));
-        route_event(&state, &vanish, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4105,9 +4219,14 @@ mod tests {
             }),
             Timestamp::from(now + 10),
         );
-        route_event(&state, &re_registration, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &re_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4120,9 +4239,14 @@ mod tests {
         // vanished event's real instant but before its future stamp — must
         // not be subsumed by the record.
         let second = vanish_event_created_at(&user, true, Timestamp::from(now + 50));
-        route_event(&state, &second, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4178,9 +4302,14 @@ mod tests {
             }),
             Timestamp::from(now - 10),
         );
-        route_event(&state, &restore, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &restore,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4194,9 +4323,14 @@ mod tests {
         // and runs the purge — with the vanish's publication instant, so the
         // registration fence postdating it keeps the restore alive.
         let historical = vanish_event_created_at(&user, true, Timestamp::from(now - 50));
-        route_event(&state, &historical, EventContext::Historical, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &historical,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4245,9 +4379,14 @@ mod tests {
 
         // A genuine second deletion — newer than everything — still purges.
         let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
-        route_event(&state, &second, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4262,6 +4401,575 @@ mod tests {
             .del(redis_store::account_purge_tombstone_key(&user.public_key()))
             .del(format!("dedup:{}", historical.id.to_hex()))
             .del(format!("dedup:{}", second.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// When an account vanishes at `t1`, re-registers a token at `t2 > t1` and
+    /// receives pushes (populating `dedup:*:{recipient}` and coalescing state),
+    /// and the 30-day backfill later processes the `t1` vanish, the post-vanish
+    /// token, `dedup:*:{recipient}` claims, and coalescing state must survive so
+    /// replaying the content events sends 0 duplicate pushes.
+    #[tokio::test]
+    async fn a_late_vanish_backfill_preserves_dedup_and_coalescing_for_restored_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let author = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let author_hex = author.public_key().to_hex();
+        let token = format!("restore-dedup-{user_hex}");
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+        settings.service.coalesce_immediate_limit = 0;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+        let t1_vanish = now - 120;
+        let t2_restore = now - 60;
+        let t3_content = now - 30;
+
+        // 1. Account re-registers at t2 > t1 (before the service has seen the t1 vanish).
+        let restore = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(t2_restore),
+        );
+        route_event(
+            &state,
+            &restore,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 2. Account receives a kind-34236 video mention (sent via FCM, writing
+        //    per-recipient event and video-coordinate dedup claims) and a kind-7
+        //    like (writing per-recipient dedup + coalescing disposition/group).
+        let video_d_tag = format!("restore-vid-{user_hex}");
+        let video = EventBuilder::new(Kind::from(KIND_VIDEO), "check this out")
+            .tag(Tag::parse(["d", video_d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .custom_created_at(Timestamp::from(t3_content))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "initial video mention push must be delivered"
+        );
+
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::parse(["e", &"e".repeat(64)]).unwrap())
+            .tag(Tag::parse(["a", &format!("34236:{user_hex}:liked-vid")]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .custom_created_at(Timestamp::from(t3_content))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            2,
+            "initial video mention and immediate like pushes must be delivered"
+        );
+
+        let video_event_claim = format!("dedup:{}:{user_hex}", video.id.to_hex());
+        let video_coord_claim =
+            format!("dedup:34236:mention:{author_hex}:{video_d_tag}:{user_hex}");
+        let like_event_claim = format!("dedup:{}:{user_hex}", like.id.to_hex());
+        let like_disp_key = format!("coalesce:disp:{}:{user_hex}", like.id.to_hex());
+        assert!(key_exists(&pool, &video_event_claim).await);
+        assert!(key_exists(&pool, &video_coord_claim).await);
+        assert!(key_exists(&pool, &like_event_claim).await);
+        assert!(key_exists(&pool, &like_disp_key).await);
+
+        // 3. The 30-day backfill processes the historical t1 vanish.
+        let historical_vanish = vanish_event_created_at(&user, true, Timestamp::from(t1_vanish));
+        route_event(
+            &state,
+            &historical_vanish,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // Post-vanish token, dedup claims, and coalescing state must all survive.
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "post-vanish token must survive historical vanish"
+        );
+        assert!(
+            key_exists(&pool, &video_event_claim).await,
+            "per-event recipient dedup claim must survive"
+        );
+        assert!(
+            key_exists(&pool, &video_coord_claim).await,
+            "video-coordinate dedup claim must survive"
+        );
+        assert!(
+            key_exists(&pool, &like_event_claim).await,
+            "like per-event recipient dedup claim must survive"
+        );
+        assert!(
+            key_exists(&pool, &like_disp_key).await,
+            "coalescing disposition must survive"
+        );
+
+        // 4. Replaying the video mention, a NIP-33 edit of the same d-tag, and
+        //    the like must send 0 duplicate pushes.
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        let video_edit = EventBuilder::new(Kind::from(KIND_VIDEO), "edited caption")
+            .tag(Tag::parse(["d", video_d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .custom_created_at(Timestamp::from(now + 10))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(
+            &state,
+            &video_edit,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        route_event(&state, &like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            2,
+            "replaying content or editing the same video d-tag must send 0 duplicate pushes"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &user.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(format!("dedup:{}", historical_vanish.id.to_hex()))
+            .del(format!("dedup:{}", restore.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video_edit.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// After an author vanishes and their `dedup:34236:...:{author}:*` claims
+    /// are deleted, replaying a pre-deletion video (or pre-deletion edit, or
+    /// processing a queued fanout page for a pre-deletion video) must be dropped
+    /// against `account_purge:tombstone:{blake3(author)}` and send 0 pushes.
+    #[tokio::test]
+    async fn pre_deletion_video_replay_is_dropped_after_author_vanishes() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let author = Keys::generate();
+        let watcher = Keys::generate();
+        let service = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let watcher_hex = watcher.public_key().to_hex();
+        let watcher_token = format!("watcher-tok-{watcher_hex}");
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // Register watcher token.
+        let watcher_reg = encrypted_registration_event_at(
+            &watcher,
+            &service,
+            serde_json::json!({
+                "token": watcher_token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 100),
+        );
+        route_event(
+            &state,
+            &watcher_reg,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // Author publishes a video mentioning the watcher before vanishing.
+        let d_tag = format!("vanished-vid-{author_hex}");
+        let video = EventBuilder::new(Kind::from(KIND_VIDEO), "hello")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now - 50))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(mock_sender.get_sent_messages().len(), 1);
+
+        let coord_claim = format!("dedup:34236:mention:{author_hex}:{d_tag}:{watcher_hex}");
+        assert!(key_exists(&pool, &coord_claim).await);
+        assert!(
+            key_exists(
+                &pool,
+                &redis_store::build_author_video_claims_key(&author.public_key())
+            )
+            .await
+        );
+
+        // Author vanishes: purge removes the author's video claims and writes tombstone.
+        let vanish = vanish_event_created_at(&author, true, Timestamp::from(now - 10));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !key_exists(&pool, &coord_claim).await,
+            "author vanish must remove author video-coordinate claims"
+        );
+        assert!(
+            !key_exists(
+                &pool,
+                &redis_store::build_author_video_claims_key(&author.public_key())
+            )
+            .await,
+            "author vanish must remove author_video_claims index"
+        );
+
+        // Replaying the pre-deletion video or a pre-deletion edit must be dropped
+        // by the author tombstone gate, sending 0 pushes even though the dedup
+        // claims were removed.
+        let pre_del_edit = EventBuilder::new(Kind::from(KIND_VIDEO), "pre-del edit")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now - 20))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(
+            &state,
+            &pre_del_edit,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "pre-deletion video edit from vanished author must send 0 pushes"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &watcher.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(
+                &author.public_key(),
+            ))
+            .del(format!("dedup:{}", vanish.id.to_hex()))
+            .del(format!("dedup:{}", watcher_reg.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// When an author vanishes at `t1`, restores at `t2 > t1`, and publishes a
+    /// video at `t3 > t2`, a late-fetched `t1` vanish must preserve the author's
+    /// video-coordinate claims so a post-tombstone edit of that `d-tag` cannot
+    /// re-spam recipients.
+    #[tokio::test]
+    async fn restored_author_preserves_video_claims_across_late_vanish() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let author = Keys::generate();
+        let watcher = Keys::generate();
+        let service = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let watcher_hex = watcher.public_key().to_hex();
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // Register watcher and restored author (at t2 > t1).
+        for (keys, tok) in [
+            (&watcher, format!("w-tok-{watcher_hex}")),
+            (&author, format!("a-tok-{author_hex}")),
+        ] {
+            let reg = encrypted_registration_event_at(
+                keys,
+                &service,
+                serde_json::json!({
+                    "token": tok,
+                    "timezoneOffsetMinutes": awake_test_offset(),
+                }),
+                Timestamp::from(now - 60),
+            );
+            route_event(&state, &reg, EventContext::Live, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        // Restored author publishes a video at t3 > t2 mentioning watcher.
+        let d_tag = format!("restored-author-vid-{author_hex}");
+        let video = EventBuilder::new(Kind::from(KIND_VIDEO), "v1")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now - 30))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(mock_sender.get_sent_messages().len(), 1);
+
+        // Late-fetched t1 vanish arrives.
+        let late_vanish = vanish_event_created_at(&author, true, Timestamp::from(now - 120));
+        route_event(
+            &state,
+            &late_vanish,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let coord_claim = format!("dedup:34236:mention:{author_hex}:{d_tag}:{watcher_hex}");
+        assert!(
+            key_exists(&pool, &coord_claim).await,
+            "restored author's video-coordinate claim must survive late vanish"
+        );
+
+        // Author publishes a post-tombstone edit of the same d-tag: must send 0 duplicates.
+        let post_edit = EventBuilder::new(Kind::from(KIND_VIDEO), "v2 edit")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now + 20))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(
+            &state,
+            &post_edit,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "editing an existing d-tag after a late vanish must send 0 duplicate pushes"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &watcher.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(
+                &author.public_key(),
+            ))
+            .del(redis_store::account_purge_vanish_at_key(
+                &author.public_key(),
+            ))
+            .del(format!("dedup:{}", late_vanish.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", post_edit.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// Durable new-post fan-out pages (`process_fanout_job`) drop pre-deletion
+    /// videos once the author vanishes, but MUST continue delivering post-restore
+    /// videos (`t3 > t1`) even if a historical `t1` vanish completes at `now > t3`.
+    #[tokio::test]
+    async fn fanout_job_drops_pre_deletion_video_but_delivers_post_restore_video_after_late_vanish()
+    {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let author = Keys::generate();
+        let watcher = Keys::generate();
+        let service = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let watcher_hex = watcher.public_key().to_hex();
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+        let t1_vanish = now - 300;
+        let t2_restore = now - 120;
+        let t3_post_video = now - 30;
+
+        // Register watcher token and have watcher bell the restored author at t2 > t1.
+        let watcher_reg = encrypted_registration_event_at(
+            &watcher,
+            &service,
+            serde_json::json!({
+                "token": format!("fanout-w-{watcher_hex}"),
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(t2_restore),
+        );
+        route_event(
+            &state,
+            &watcher_reg,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(redis_store::replace_notify_subscriptions(
+            &pool,
+            &watcher.public_key(),
+            &[author.public_key()],
+            t2_restore,
+            &EventId::all_zeros(),
+        )
+        .await
+        .unwrap());
+
+        // Historical t1 vanish completes at `now` (tombstone = now, vanish_at = t1).
+        let late_vanish = vanish_event_created_at(&author, true, Timestamp::from(t1_vanish));
+        route_event(
+            &state,
+            &late_vanish,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 1. A queued fan-out page for a PRE-deletion video (created_at <= t1)
+        //    must be discarded by `process_fanout_job` with 0 pushes sent.
+        let pre_video = EventBuilder::new(Kind::from(KIND_VIDEO), "pre-vanish")
+            .tag(Tag::parse(["d", &format!("pre-{author_hex}")]).unwrap())
+            .custom_created_at(Timestamp::from(t1_vanish - 10))
+            .sign_with_keys(&author)
+            .unwrap();
+        let pre_job = serde_json::to_string(&NewPostFanoutJob {
+            event_json: serde_json::to_string(&pre_video).unwrap(),
+            cursor: 0,
+            sender_name: Some("Author".to_string()),
+            attempt: 0,
+            expires_at: now + 3600,
+        })
+        .unwrap();
+        process_fanout_job(&state, &pre_job, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            0,
+            "pre-deletion fan-out page must be dropped"
+        );
+
+        // 2. A queued fan-out page for a POST-restore video (t1 < t3 <= now)
+        //    must NOT be dropped just because the historical vanish finished at `now`.
+        let post_video = EventBuilder::new(Kind::from(KIND_VIDEO), "post-restore")
+            .tag(Tag::parse(["d", &format!("post-{author_hex}")]).unwrap())
+            .custom_created_at(Timestamp::from(t3_post_video))
+            .sign_with_keys(&author)
+            .unwrap();
+        let post_job = serde_json::to_string(&NewPostFanoutJob {
+            event_json: serde_json::to_string(&post_video).unwrap(),
+            cursor: 0,
+            sender_name: Some("Author".to_string()),
+            attempt: 0,
+            expires_at: now + 3600,
+        })
+        .unwrap();
+        process_fanout_job(&state, &post_job, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "post-restore fan-out page published before backfill completion must still deliver"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &watcher.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(
+                &author.public_key(),
+            ))
+            .del(redis_store::account_purge_vanish_at_key(
+                &author.public_key(),
+            ))
+            .del(format!("dedup:{}", late_vanish.id.to_hex()))
+            .del(format!("dedup:{}", watcher_reg.id.to_hex()))
             .query_async(&mut *conn)
             .await;
     }
@@ -4292,9 +5000,14 @@ mod tests {
             .await
             .unwrap();
         let vanish = vanish_event_created_at(&user, true, Timestamp::from(now - 10));
-        route_event(&state, &vanish, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(
             redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
                 .await
@@ -4325,8 +5038,11 @@ mod tests {
             "no per-recipient claim may be written for a deleted account"
         );
         assert!(
-            !key_exists(&pool, &format!("coalesce:disp:{}:{user_hex}", like.id.to_hex()))
-                .await,
+            !key_exists(
+                &pool,
+                &format!("coalesce:disp:{}:{user_hex}", like.id.to_hex())
+            )
+            .await,
             "no coalescing disposition may be written for a deleted account"
         );
         let mut conn = pool.get().await.expect("redis connection");
@@ -4346,14 +5062,10 @@ mod tests {
         // guard fired; probe the script directly — it is the atomic gate that
         // closes the mid-delivery race, where the token check above has
         // already passed and the deletion lands between it and the claim.
-        let outcome = redis_store::try_claim_recipient_event(
-            &pool,
-            &like.id,
-            &user.public_key(),
-            3600,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            redis_store::try_claim_recipient_event(&pool, &like.id, &user.public_key(), 3600)
+                .await
+                .unwrap();
         assert_eq!(
             outcome,
             redis_store::RecipientEventClaimOutcome::DeletedAccount,
@@ -4384,19 +5096,12 @@ mod tests {
             "the re-registration restores the account"
         );
         // The re-registered account claims again through the same script.
-        let outcome = redis_store::try_claim_recipient_event(
-            &pool,
-            &like.id,
-            &user.public_key(),
-            3600,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            redis_store::try_claim_recipient_event(&pool, &like.id, &user.public_key(), 3600)
+                .await
+                .unwrap();
         assert!(
-            matches!(
-                outcome,
-                redis_store::RecipientEventClaimOutcome::Claimed(_)
-            ),
+            matches!(outcome, redis_store::RecipientEventClaimOutcome::Claimed(_)),
             "a re-registered account claims deliveries again"
         );
         if let redis_store::RecipientEventClaimOutcome::Claimed(claim) = outcome {
@@ -4412,16 +5117,24 @@ mod tests {
             .custom_created_at(Timestamp::from(now + 20))
             .sign_with_keys(&actor)
             .unwrap();
-        route_event(&state, &second_like, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &state,
+            &second_like,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         // The claim is taken and released again once the like is buffered
         // into its coalescing group — the enduring proof is the ingest
         // disposition, which for the deleted account above was never
         // written.
         assert!(
-            key_exists(&pool, &format!("coalesce:disp:{}:{user_hex}", second_like.id.to_hex()))
-                .await,
+            key_exists(
+                &pool,
+                &format!("coalesce:disp:{}:{user_hex}", second_like.id.to_hex())
+            )
+            .await,
             "a re-registered account accumulates delivery state again"
         );
 
@@ -4439,7 +5152,10 @@ mod tests {
         cleanup
             .del(redis_store::account_purge_tombstone_key(&user.public_key()))
             .del(format!("dedup:{}:{user_hex}", second_like.id.to_hex()))
-            .del(format!("coalesce:disp:{}:{user_hex}", second_like.id.to_hex()));
+            .del(format!(
+                "coalesce:disp:{}:{user_hex}",
+                second_like.id.to_hex()
+            ));
         for key in group_keys {
             cleanup.del(key);
         }
@@ -4460,15 +5176,23 @@ mod tests {
         let register = f.la_event(&first_card, "active", now - 400);
         handle_registration(&f.state, &register).await.unwrap();
         assert_eq!(
-            f.activity(&first_card).await.get("state").map(String::as_str),
+            f.activity(&first_card)
+                .await
+                .get("state")
+                .map(String::as_str),
             Some("active"),
             "the pre-deletion registration starts the card"
         );
 
         let vanish = vanish_event_created_at(&f.user, true, Timestamp::from(now - 300));
-        route_event(&f.state, &vanish, EventContext::Live, CancellationToken::new())
-            .await
-            .unwrap();
+        route_event(
+            &f.state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         // A different post coordinate, so the per-card tombstone cannot be
         // the guard here; only the write gate fences it.
@@ -4482,9 +5206,14 @@ mod tests {
         // The same registration published after the deletion restores the
         // signer's ability to use Live Activities.
         let re_registration = f.la_event(&second_card, "active", now + 50);
-        handle_registration(&f.state, &re_registration).await.unwrap();
+        handle_registration(&f.state, &re_registration)
+            .await
+            .unwrap();
         assert_eq!(
-            f.activity(&second_card).await.get("state").map(String::as_str),
+            f.activity(&second_card)
+                .await
+                .get("state")
+                .map(String::as_str),
             Some("active"),
             "a card registration published after the deletion applies"
         );
@@ -6241,11 +6970,7 @@ mod tests {
 
     /// Build a `d=notify` list event with an explicit `created_at`, for
     /// tests that need a list published before or after a given instant.
-    fn notify_list_event_at(
-        author: &Keys,
-        creators: &[PublicKey],
-        created_at: Timestamp,
-    ) -> Event {
+    fn notify_list_event_at(author: &Keys, creators: &[PublicKey], created_at: Timestamp) -> Event {
         let mut builder =
             EventBuilder::new(Kind::from(30000), "").tag(Tag::identifier(NOTIFY_LIST_D_TAG));
         for creator in creators {

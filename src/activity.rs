@@ -112,8 +112,7 @@ pub async fn record_activity(
     )
     .key(format!(
         "{}{owner}:{}",
-        SESSION_KEY_PREFIX,
-        update.session_id
+        SESSION_KEY_PREFIX, update.session_id
     ))
     .key(format!("{ACTIVE_PREFIX}{owner}"))
     .key(format!("{STATE_PREFIX}{owner}"))

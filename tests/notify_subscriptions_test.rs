@@ -918,15 +918,10 @@ async fn a_post_deletion_list_restores_the_account_without_its_history() {
 
     // A replayed pre-deletion list still lands after the restore: it must
     // stay dropped, or relay history would rebuild whatever it named.
-    let replayed = redis_store::replace_notify_subscriptions(
-        &pool,
-        &subscriber,
-        &[],
-        900,
-        &test_event_id(2),
-    )
-    .await
-    .expect("replace should succeed");
+    let replayed =
+        redis_store::replace_notify_subscriptions(&pool, &subscriber, &[], 900, &test_event_id(2))
+            .await
+            .expect("replace should succeed");
     assert!(
         !replayed,
         "a pre-deletion list stays dropped even after the account is restored"
@@ -958,7 +953,11 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
     let subscriber = Keys::generate().public_key();
     let deleted_creator = Keys::generate().public_key();
     let live_creator = Keys::generate().public_key();
-    cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;
+    cleanup(
+        &pool,
+        &keys_for(&subscriber, &[deleted_creator, live_creator]),
+    )
+    .await;
 
     seed_tombstone(&pool, &deleted_creator, 1000).await;
 
@@ -1048,7 +1047,11 @@ async fn a_list_cannot_recreate_a_deleted_creators_watcher_set() {
         "a list published after the creator's recorded deletion keeps the creator belled"
     );
 
-    cleanup(&pool, &keys_for(&subscriber, &[deleted_creator, live_creator])).await;
+    cleanup(
+        &pool,
+        &keys_for(&subscriber, &[deleted_creator, live_creator]),
+    )
+    .await;
     let mut conn = pool.get().await.expect("redis connection");
     let _: redis::RedisResult<i64> = redis::cmd("DEL")
         .arg(deletion_record_key(&deleted_creator))

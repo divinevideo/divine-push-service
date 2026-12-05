@@ -174,12 +174,8 @@ pub(crate) async fn apply_preference_event(
     // can only come from the signer being alive again — it applies, and it
     // is the account's restore; the record deliberately stays, so the
     // account's replayed pre-deletion history stays dropped.
-    if crate::redis_store::gate_account_write(
-        pool,
-        &event.pubkey,
-        event.created_at.as_secs(),
-    )
-    .await?
+    if crate::redis_store::gate_account_write(pool, &event.pubkey, event.created_at.as_secs())
+        .await?
         == crate::redis_store::AccountWriteGate::DeletedAccount
     {
         tracing::debug!(
@@ -231,7 +227,9 @@ pub(crate) async fn apply_preference_event(
         .key(build_preference_version_key(&owner))
         .key(build_preferences_key(&owner))
         .key(build_campaign_consent_key(&owner))
-        .key(crate::redis_store::account_purge_tombstone_key(&event.pubkey))
+        .key(crate::redis_store::account_purge_tombstone_key(
+            &event.pubkey,
+        ))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)

@@ -876,9 +876,8 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
                     .query_async(&mut *conn)
                     .await
                     .map_err(ServiceError::Redis)?;
-                binding_keys.push(token.map(|token| {
-                    format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token))
-                }));
+                binding_keys
+                    .push(token.map(|token| format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token))));
             }
         }
 
@@ -959,10 +958,7 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
     let mut removed = 0u64;
     const PURGE_PASSES: usize = 4;
     for pass in 0..PURGE_PASSES {
-        let attempt: Vec<String> = pending
-            .drain(..)
-            .filter(|id| !kept.contains(id))
-            .collect();
+        let attempt: Vec<String> = pending.drain(..).filter(|id| !kept.contains(id)).collect();
         if attempt.is_empty() {
             break;
         }
@@ -990,10 +986,7 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
             // Only ids that are neither finished nor kept count as stuck —
             // a kept id is a restore this purge must leave alone, not a
             // race it failed to win.
-            let stuck: Vec<&String> = pending
-                .iter()
-                .filter(|id| !kept.contains(*id))
-                .collect();
+            let stuck: Vec<&String> = pending.iter().filter(|id| !kept.contains(*id)).collect();
             if !stuck.is_empty() {
                 tracing::warn!(
                     owner,
