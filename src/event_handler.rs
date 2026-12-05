@@ -9134,6 +9134,7 @@ mod tests {
         let _fanout_guard = fanout_test_lock().lock().await;
         let creator = Keys::generate();
         let series = test_series(&creator, "logged-stage");
+        let unclaimed = test_series(&creator, "logged-stage-other");
         let episode = episode_event(&creator, "logged-stage-1", series.as_str(), "episode");
         // Unreadable sets make each stage's first page log a read failure.
         let mut conn = pool.get().await.unwrap();
@@ -9173,6 +9174,8 @@ mod tests {
                 page(Some(&series), MAX_FANOUT_ATTEMPTS - 1, live),
                 // Past its lifetime, the page is discarded before any read.
                 page(Some(&series), 0, 1),
+                // A series the video does not name is discarded unread.
+                page(Some(&unclaimed), 0, live),
             ] {
                 process_fanout_job(&state, &job_json, CancellationToken::new())
                     .await
@@ -9206,6 +9209,12 @@ mod tests {
         assert!(
             expired[0].contains(&series_field),
             "the expired page names its series: {expired:?}"
+        );
+        let unclaimed_lines = logs.lines_with("the video does not claim");
+        assert_eq!(unclaimed_lines.len(), 1, "{unclaimed_lines:?}");
+        assert!(
+            unclaimed_lines[0].contains(&format!("series={:?}", unclaimed.as_str())),
+            "the discarded page names the series it was for: {unclaimed_lines:?}"
         );
     }
 
