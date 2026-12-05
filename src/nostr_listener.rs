@@ -52,6 +52,14 @@ const ACCOUNT_DELETION_REFETCH_INTERVAL: Duration = Duration::from_secs(60 * 60)
 /// page size this bounds one fetch at thirty-odd thousand events, far above
 /// any legitimate deletion volume; hitting it warns loudly.
 const ACCOUNT_DELETION_MAX_PAGES: usize = 64;
+/// Bound on pages per notify-list replay. The rebuild pages backward with
+/// `until` and has no `since` floor — a list published months ago is still
+/// current — so the walk must end even against a relay that keeps answering
+/// with new older-timestamped lists, exactly the reason
+/// [`ACCOUNT_DELETION_MAX_PAGES`] bounds the vanish fetch. With the default
+/// page size this bounds one rebuild at thirty-odd thousand lists, far above
+/// any legitimate bell volume; hitting it warns loudly.
+const NOTIFY_LIST_MAX_PAGES: usize = 64;
 /// Give a relay time to clear a rate-limit window before replaying an hour of
 /// traffic. An immediate retry is likely to receive the same rejection.
 const RATE_LIMIT_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
@@ -547,6 +555,11 @@ impl NostrListener {
     /// Mandatory, not an optimization: the reverse index lives only in Redis, so
     /// without this a restart against a fresh Redis silently drops every bell
     /// until each user happens to republish their list.
+    ///
+    /// The walk pages backward with `until` and no `since` floor, so it is
+    /// bounded by [`NOTIFY_LIST_MAX_PAGES`] rather than by time: a relay that
+    /// keeps answering with new older-timestamped lists must not keep the
+    /// startup replay — or the `seen` set it grows — paging without end.
     async fn process_historical_notify_lists(
         &self,
         event_tx: &Sender<(Box<Event>, EventContext)>,
@@ -560,7 +573,7 @@ impl NostrListener {
 
         info!(limit, "Querying historical notify lists...");
 
-        loop {
+        for page in 0..NOTIFY_LIST_MAX_PAGES {
             let filter = notify_list_history_filter(limit, until);
 
             let lists = tokio::select! {
@@ -634,7 +647,10 @@ impl NostrListener {
             // page size, so the no-progress page warns loudly; a cursor that
             // cannot move down at all — a relay answering every query
             // identically, ignoring `until` — ends the walk: without that
-            // floor the paging would spin forever.
+            // floor the paging would spin forever. The page bound above is
+            // the outer backstop for the case the floor itself misses: a
+            // relay that keeps answering a moving cursor with fresh
+            // older-timestamped lists.
             let previous_until = until;
             if new_count == 0 {
                 warn!(
@@ -661,6 +677,15 @@ impl NostrListener {
                 }
                 None => break,
                 Some(next) => until = Some(next),
+            }
+
+            if page + 1 == NOTIFY_LIST_MAX_PAGES {
+                warn!(
+                    pages = NOTIFY_LIST_MAX_PAGES,
+                    count = total,
+                    limit,
+                    "Historical notify-list replay hit its page bound; older lists wait for the next restart"
+                );
             }
         }
 

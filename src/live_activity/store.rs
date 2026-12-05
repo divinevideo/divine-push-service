@@ -806,8 +806,9 @@ static DELETE_BINDING_IF_OWNER: LazyLock<Script> = LazyLock::new(|| {
 /// `vanish_created_at` is the publication instant of the vanish being
 /// honored. An activity whose stored `last_at` postdates it is newer state —
 /// a card re-registered after the deletion, which a historical vanish
-/// fetched late must not end — and it is kept, membership included, with the
-/// guard inside the atomic finish script so the read cannot be raced.
+/// fetched late must not end — and it is kept, membership and token binding
+/// included, with the guard inside the atomic finish script so the read
+/// cannot be raced.
 ///
 /// The worker sends with the FCM token stored in each activity hash,
 /// independent of `user_tokens`, so without this a deleted account's device
@@ -853,8 +854,12 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
     // tombstone drops `activity_token`, and the key cannot be derived from
     // the id); finish the activities, then delete the bindings — the first
     // owner of a token holds it, so the guard keeps a foreign binding
-    // intact. Activities kept as newer state keep their set membership too,
-    // so the finalize script below must remove exactly the finished ids.
+    // intact. Each binding key is paired with its id, because an activity
+    // kept as newer state keeps its binding too: a historical vanish
+    // fetched after a restore must not weaken the restored card's
+    // anti-hijack binding. Activities kept as newer state keep their set
+    // membership too, so the finalize script below must remove exactly the
+    // finished ids.
     async fn finish_batch(
         pool: &RedisPool,
         ids: &[String],
@@ -871,16 +876,20 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
                     .query_async(&mut *conn)
                     .await
                     .map_err(ServiceError::Redis)?;
-                if let Some(token) = token {
-                    binding_keys.push(format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token)));
-                }
+                binding_keys.push(token.map(|token| {
+                    format!("{TOKEN_OWNER_PREFIX}{}", blake3_hex(&token))
+                }));
             }
         }
 
         let mut finished = Vec::with_capacity(ids.len());
-        for id in ids {
+        let mut finished_bindings = Vec::new();
+        for (id, binding_key) in ids.iter().zip(binding_keys) {
             if finish_before(pool, id, vanish_created_at).await? {
                 finished.push(id.clone());
+                if let Some(key) = binding_key {
+                    finished_bindings.push(key);
+                }
             } else {
                 tracing::debug!(
                     activity_prefix = %id.chars().take(8).collect::<String>(),
@@ -890,9 +899,9 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
         }
 
         let mut removed = finished.len() as u64;
-        if !binding_keys.is_empty() {
+        if !finished_bindings.is_empty() {
             let mut conn = conn(pool).await?;
-            for key in &binding_keys {
+            for key in &finished_bindings {
                 let deleted: i64 = DELETE_BINDING_IF_OWNER
                     .key(key)
                     .arg(owner)
@@ -941,15 +950,30 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
     });
 
     let mut pending = ids;
+    // Ids kept as newer state by `finish_batch`. A kept activity's
+    // `last_at` only ever moves forward, so it can never become finishable
+    // within one purge: re-reading a kept id is pure waste, and would only
+    // re-trip the four-pass race warning below. Kept ids stay members until
+    // the account's next genuine vanish or their own horizon.
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut removed = 0u64;
     const PURGE_PASSES: usize = 4;
     for pass in 0..PURGE_PASSES {
-        if pending.is_empty() {
+        let attempt: Vec<String> = pending
+            .drain(..)
+            .filter(|id| !kept.contains(id))
+            .collect();
+        if attempt.is_empty() {
             break;
         }
         let (batch_removed, finished) =
-            finish_batch(pool, &pending, owner, vanish_created_at).await?;
+            finish_batch(pool, &attempt, owner, vanish_created_at).await?;
         removed += batch_removed;
+        for id in &attempt {
+            if !finished.contains(id) {
+                kept.insert(id.clone());
+            }
+        }
         let mut conn = conn(pool).await?;
         let mut invocation = FINALIZE_OWNER_SCRIPT.prepare_invoke();
         invocation.key(format!("{OWNER_PREFIX}{owner}"));
@@ -961,14 +985,23 @@ pub async fn purge_owner(pool: &RedisPool, owner: &str, vanish_created_at: u64) 
             .await
             .map_err(ServiceError::Redis)?;
         drop(conn);
-        if !left.is_empty() && pass + 1 == PURGE_PASSES {
-            tracing::warn!(
-                owner,
-                remaining = left.len(),
-                "Live Activity purge left ids it could not remove; a live signer is racing the purge"
-            );
-        }
         pending = left;
+        if pass + 1 == PURGE_PASSES {
+            // Only ids that are neither finished nor kept count as stuck —
+            // a kept id is a restore this purge must leave alone, not a
+            // race it failed to win.
+            let stuck: Vec<&String> = pending
+                .iter()
+                .filter(|id| !kept.contains(*id))
+                .collect();
+            if !stuck.is_empty() {
+                tracing::warn!(
+                    owner,
+                    remaining = stuck.len(),
+                    "Live Activity purge left ids it could not remove; a live signer is racing the purge"
+                );
+            }
+        }
     }
 
     Ok(removed)

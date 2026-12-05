@@ -1,12 +1,5 @@
 //! Redis round-trip tests for the NIP-62 account-deletion purge.
 //!
-//! This binary exercises the `account_purge` module and the purge-gate APIs
-//! added in this branch, so it is compiled only when the
-//! `account-purge-tests` feature is on — which the base commit's manifest
-//! does not declare, letting parent verification run the base-compatible
-//! behavioral tests instead of aborting on this file's imports.
-#![cfg(feature = "account-purge-tests")]
-//!
 //! Covers the whole purge (`account_purge::purge_account`), the Live
 //! Activity leg, the vanish claim gate in `redis_store`, and the boundaries
 //! the purge deliberately keeps. Every test uses freshly generated pubkeys
@@ -244,6 +237,14 @@ async fn seed_account(
             "1",
         )
         .set(format!("dedup:16:{hex}:d-legacy-2:{}", creator.to_hex()), "1")
+        // Another author's video claim whose *d-tag* equals the deleted
+        // pubkey: the glob shapes this walk used to match would have
+        // deleted it, taking another author's delivery record with it.
+        // The purge's key parse must keep it.
+        .set(
+            format!("dedup:34236:newPost:{}:{hex}:{}", creator.to_hex(), creator.to_hex()),
+            "1",
+        )
         // Deliberately kept by the purge: the replay fence for the removed
         // token, and a bare per-event claim that names no account.
         .set(
@@ -267,6 +268,11 @@ async fn seed_account(
     keys.push(format!("dedup:{event_id_hex}:{hex}"));
     keys.push(format!("dedup:{event_id_hex}"));
     keys.push(format!("dedup:34236:newPost:{}:d-1:{hex}", creator.to_hex()));
+    keys.push(format!(
+        "dedup:34236:newPost:{}:{hex}:{}",
+        creator.to_hex(),
+        creator.to_hex()
+    ));
     keys.push(format!("device_registration_order:{}", blake3::hash(token.as_bytes()).to_hex()));
     keys
 }
@@ -499,8 +505,10 @@ async fn purge_removes_every_account_scoped_family() {
         );
     }
 
-    // Deliberately kept: the replay fence for the removed token, and the
-    // bare per-event claim, which names no account.
+    // Deliberately kept: the replay fence for the removed token, the
+    // bare per-event claim, which names no account, and another author's
+    // video claim whose d-tag merely equals the deleted pubkey — the
+    // owner segment alone decides authorship.
     assert!(
         exists(
             &pool,
@@ -515,6 +523,18 @@ async fn purge_removes_every_account_scoped_family() {
     assert!(
         exists(&pool, &format!("dedup:{event_id_hex}")).await,
         "the bare per-event claim must survive the purge"
+    );
+    assert!(
+        exists(
+            &pool,
+            &format!(
+                "dedup:34236:newPost:{}:{hex}:{}",
+                creator.to_hex(),
+                creator.to_hex()
+            )
+        )
+        .await,
+        "another author's video claim with the pubkey as d-tag must survive"
     );
 
     del(&pool, &keys).await;
@@ -580,6 +600,167 @@ async fn purging_tokens_never_deletes_another_owners_mapping() {
         .zrem("stale_tokens", &token)
         .hdel("token_to_pubkey", &token)
         .hdel("token_release_metadata", &token)
+        .query_async(&mut *conn)
+        .await;
+}
+
+/// A device registered *after* the vanish is newer state — a restore a
+/// historical vanish fetched late must not delete — and the whole purge has
+/// to respect that: the token walk makes the keep-or-remove decision inside
+/// the same atomic script that removes (a post-vanish re-registration
+/// landing between a fence read and the removal would otherwise be deleted
+/// even though the device-control script admitted it), and the orphan walk
+/// re-checks current set membership before touching the shared per-token
+/// mappings, or it would delete the kept token's `token_to_pubkey` entry and
+/// strand a half-registered device that no deregistration or inactivity
+/// sweep can find.
+#[tokio::test]
+async fn a_device_registered_after_the_vanish_survives_the_purge() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let deleted = Keys::generate().public_key();
+    let hex = deleted.to_hex();
+    let old_token = unique_token("fcm");
+    let kept_token = unique_token("fcm");
+    let orphan = unique_token("orphan");
+    let vanish_at = now_secs() - 1000;
+    let registered_after = now_secs() - 50;
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        // A device registered before the vanish: removable state.
+        .sadd(format!("user_tokens:{hex}"), &old_token)
+        .zadd("stale_tokens", &old_token, now_secs())
+        .hset("token_to_pubkey", &old_token, &hex)
+        .hset("token_timezone_offsets", &old_token, 60)
+        // A device registered after the vanish: a restore. It sits in the
+        // set with its shared mappings and a registration fence stamped
+        // after the vanish, exactly as the live device-control script
+        // leaves it.
+        .sadd(format!("user_tokens:{hex}"), &kept_token)
+        .zadd("stale_tokens", &kept_token, now_secs())
+        .hset("token_to_pubkey", &kept_token, &hex)
+        .hset("token_timezone_offsets", &kept_token, 120)
+        .hset("token_timezone_names", &kept_token, "Europe/Berlin")
+        .hset("token_campaign_target_types", &kept_token, "[\"campaign\"]")
+        .hset("token_release_metadata", &kept_token, "{\"platform\":\"ios\"}")
+        .hset("token_dm_routing_owners", &kept_token, &hex)
+        .set(
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(kept_token.as_bytes()).to_hex()
+            ),
+            serde_json::json!({
+                "at": format!("{registered_after:020}"),
+                "id": test_event_id(91).to_hex(),
+                "owner": hex,
+                "operation": "register",
+            })
+            .to_string(),
+        )
+        // A genuine orphan: shared mappings with no set membership at all.
+        .hset("token_to_pubkey", &orphan, &hex)
+        .hset("token_timezone_offsets", &orphan, 30)
+        .zadd("stale_tokens", &orphan, now_secs())
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let summary = account_purge::purge_account(&pool, &deleted, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.tokens, 1,
+        "only the pre-vanish device is deregistered: {summary:?}"
+    );
+
+    // The kept device is fully intact: set membership, ownership mapping,
+    // timezone, campaign and release metadata, DM routing and sweep tracking
+    // — no half-registered residue.
+    let mut conn = pool.get().await.expect("redis connection");
+    let kept_member: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("user_tokens:{hex}"))
+        .arg(&kept_token)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(kept_member, 1, "the restored device keeps its set membership");
+    drop(conn);
+    assert_eq!(
+        hget(&pool, "token_to_pubkey", &kept_token).await,
+        Some(hex.clone()),
+        "the restored device keeps its ownership mapping"
+    );
+    assert_eq!(
+        hget(&pool, "token_timezone_offsets", &kept_token).await,
+        Some("120".to_string()),
+        "the restored device keeps its timezone offset"
+    );
+    assert_eq!(
+        hget(&pool, "token_timezone_names", &kept_token).await,
+        Some("Europe/Berlin".to_string()),
+        "the restored device keeps its timezone name"
+    );
+    assert_eq!(
+        hget(&pool, "token_campaign_target_types", &kept_token).await,
+        Some("[\"campaign\"]".to_string()),
+        "the restored device keeps its campaign targeting"
+    );
+    assert_eq!(
+        hget(&pool, "token_release_metadata", &kept_token).await,
+        Some("{\"platform\":\"ios\"}".to_string()),
+        "the restored device keeps its release metadata"
+    );
+    assert_eq!(
+        hget(&pool, "token_dm_routing_owners", &kept_token).await,
+        Some(hex.clone()),
+        "the restored device keeps its DM routing owner"
+    );
+    assert!(
+        zscore(&pool, "stale_tokens", &kept_token).await.is_some(),
+        "the restored device keeps its sweep tracking"
+    );
+
+    // The pre-vanish device and the true orphan are gone.
+    assert_eq!(hget(&pool, "token_to_pubkey", &old_token).await, None);
+    assert_eq!(hget(&pool, "token_timezone_offsets", &old_token).await, None);
+    assert_eq!(hget(&pool, "token_to_pubkey", &orphan).await, None);
+    assert_eq!(hget(&pool, "token_timezone_offsets", &orphan).await, None);
+    assert!(
+        zscore(&pool, "stale_tokens", &old_token).await.is_none(),
+        "the removed device leaves the sweep"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let old_member: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("user_tokens:{hex}"))
+        .arg(&old_token)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        old_member, 0,
+        "the pre-vanish device is gone from the set the restore still occupies"
+    );
+
+    // Leave Redis as we found it.
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .atomic()
+        .zrem("stale_tokens", &kept_token)
+        .hdel("token_to_pubkey", &kept_token)
+        .hdel("token_timezone_offsets", &kept_token)
+        .hdel("token_timezone_names", &kept_token)
+        .hdel("token_campaign_target_types", &kept_token)
+        .hdel("token_release_metadata", &kept_token)
+        .hdel("token_dm_routing_owners", &kept_token)
+        .del(format!(
+            "device_registration_order:{}",
+            blake3::hash(kept_token.as_bytes()).to_hex()
+        ))
         .query_async(&mut *conn)
         .await;
 }
@@ -1012,10 +1193,13 @@ async fn the_hourly_purge_budget_bounds_a_flood_of_fresh_accounts() {
 /// the real-deletion budget. The probe-empty account is not skipped — the
 /// scan-swept families are reachable only through the purge's keyspace scans,
 /// so a fresh key still purges — but its admission must never consume the
-/// budget a real deletion needs, and the deletion record must be written even
-/// for the events the deferral leaves behind: a delayed or replayed
-/// pre-deletion write is fenced from the moment the vanish is seen, whatever
-/// the budget says.
+/// budget a real deletion needs. An admitted probe-empty purge writes the
+/// deletion record at admission, while a rate-denied fresh-key vanish writes
+/// nothing at all: the record's growth is bounded by the sweep budget, and a
+/// sustained flood of denials — each one O(1) gate work — leaves no durable
+/// key behind. An account with direct state keeps the deferral fence: its
+/// record is written before the budget decision, so a delayed or replayed
+/// pre-deletion write cannot rebuild state while the purge waits for budget.
 #[tokio::test]
 async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
     let Some(pool) = create_test_pool().await else {
@@ -1050,12 +1234,13 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
             AccountPurgeGate::Run,
             "an empty account still purges, on the sweep budget"
         );
-        // The record must exist from the moment the vanish was seen, even
-        // though the account is empty: a delayed pre-deletion write would
-        // otherwise rebuild state no purge would remove.
+        // The record exists from admission on: the purge this gate just
+        // admitted will fence the account's history, and a delayed
+        // pre-deletion write would otherwise rebuild state no later purge
+        // would remove.
         assert!(
             exists(&pool, &redis_store::account_purge_tombstone_key(&account)).await,
-            "an empty account's vanish must fence its history"
+            "an admitted empty-account vanish fences its history"
         );
         redis_store::abandon_account_purge(&pool, &test_event_id(seed), &account)
             .await
@@ -1063,8 +1248,9 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
         fresh_keys.push(account);
     }
 
-    // The sweep budget is exhausted; the third fresh key defers unclaimed,
-    // but its deletion record still stands.
+    // The sweep budget is exhausted; the third fresh key defers unclaimed
+    // and writes no durable record — the bound on a fresh-key flood's
+    // durable footprint.
     let denied = Keys::generate().public_key();
     assert_eq!(
         redis_store::gate_account_purge(
@@ -1083,8 +1269,33 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
     );
     assert!(!exists(&pool, &format!("dedup:{}", test_event_id(64).to_hex())).await);
     assert!(
-        exists(&pool, &redis_store::account_purge_tombstone_key(&denied)).await,
-        "a rate-deferred vanish must fence its history too"
+        !exists(&pool, &redis_store::account_purge_tombstone_key(&denied)).await,
+        "a rate-denied fresh-key vanish must write no durable record"
+    );
+
+    // An account with direct state keeps the deferral fence even when the
+    // *real-deletion* budget denies it: the record stands while the purge
+    // waits, so a replayed pre-deletion write cannot rebuild the state.
+    let budget_denied = Keys::generate().public_key();
+    set_exists(&pool, &format!("user_preferences:{}", budget_denied.to_hex())).await;
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &test_event_id(66),
+            &budget_denied,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            0,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::RateLimited,
+        "a zero budget defers an account with state"
+    );
+    assert!(
+        exists(&pool, &redis_store::account_purge_tombstone_key(&budget_denied)).await,
+        "a rate-deferred vanish for an account with state still fences its history"
     );
 
     // A real deletion — an account with state — bills the untouched
@@ -1114,12 +1325,77 @@ async fn a_fresh_key_flood_bills_the_sweep_budget_and_fences_the_account() {
     for account in fresh_keys
         .iter()
         .chain(std::iter::once(&denied))
+        .chain(std::iter::once(&budget_denied))
         .chain(std::iter::once(&survivor))
     {
         cleanup_keys.push(redis_store::account_purge_tombstone_key(account));
     }
     cleanup_keys.push(format!("user_preferences:{}", survivor.to_hex()));
+    cleanup_keys.push(format!("user_preferences:{}", budget_denied.to_hex()));
     del(&pool, &cleanup_keys).await;
+}
+
+/// The gate's start write never lowers a standing record: completion stamps
+/// the record with the Redis server time, and a start write that moved it
+/// backwards — reachable when a clock step leaves the clamp below a previous
+/// completion — would reopen the pre-deletion window that completion closed.
+#[tokio::test]
+async fn a_gate_start_never_lowers_a_standing_deletion_record() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = GATE_LOCK.lock().await;
+    let account = Keys::generate().public_key();
+    let hex = account.to_hex();
+    del(&pool, &["account_purge:rate".to_string()]).await;
+
+    // A record standing at a completion instant ahead of the current clock —
+    // the state a clock step back leaves behind.
+    let recorded = now_secs() + 3600;
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::cmd("SET")
+        .arg(redis_store::account_purge_tombstone_key(&account))
+        .arg(recorded)
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    // A vanish dated past the record passes the stale check, and its clamped
+    // start instant falls below the standing one; the write must keep the
+    // higher record.
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &test_event_id(95),
+            &account,
+            recorded + 3600,
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+        "a vanish newer than the record must still be admitted"
+    );
+    assert_eq!(
+        redis_store::deletion_record_for(&pool, &hex).await.unwrap(),
+        Some(recorded),
+        "the gate must never lower a standing deletion record"
+    );
+
+    redis_store::abandon_account_purge(&pool, &test_event_id(95), &account)
+        .await
+        .unwrap();
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&account),
+            "account_purge:rate".to_string(),
+        ],
+    )
+    .await;
 }
 
 /// Ending an account's Live Activities keeps the tombstones, so a replayed
@@ -1186,6 +1462,157 @@ async fn a_replayed_active_registration_cannot_restart_a_purged_activity() {
     .await;
 }
 
+/// The purge's Live Activity leg keeps a card updated after the vanish —
+/// newer state — *whole*: its schedule, its stored FCM token, its owner-set
+/// membership and, critically, its `live_activity_token_owner` binding. The
+/// binding is the anti-hijack guard, and a late-fetched historical vanish
+/// must not delete a restored card's binding while keeping the card, or the
+/// next signer to learn the still-secret activity token could attach to it.
+/// A card from before the vanish is finished and loses its binding as before.
+#[tokio::test]
+async fn a_live_activity_registered_after_the_vanish_keeps_its_binding() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let owner = Keys::generate().public_key();
+    let owner_hex = owner.to_hex();
+    let vanish_at = now_secs() - 100;
+
+    // A pre-vanish card and a post-vanish restore on two devices.
+    let old_reg = live_activity_reg(&owner_hex, "d-old");
+    let old_fcm = unique_token("fcm");
+    let new_reg = live_activity_reg(&owner_hex, "d-new");
+    let new_fcm = unique_token("fcm");
+    live_store::upsert_active(
+        &pool,
+        &owner_hex,
+        &old_fcm,
+        &old_reg,
+        now_secs() - 200,
+        &test_event_id(71).to_hex(),
+        now_secs() * 1000 + 60_000,
+        PER_OWNER,
+        TOTAL,
+    )
+    .await
+    .unwrap();
+    live_store::upsert_active(
+        &pool,
+        &owner_hex,
+        &new_fcm,
+        &new_reg,
+        now_secs(),
+        &test_event_id(72).to_hex(),
+        now_secs() * 1000 + 60_000,
+        PER_OWNER,
+        TOTAL,
+    )
+    .await
+    .unwrap();
+    let old_id = live_activity_id(&old_reg);
+    let new_id = live_activity_id(&new_reg);
+
+    let ended = live_store::purge_owner(&pool, &owner_hex, vanish_at)
+        .await
+        .unwrap();
+    assert!(ended >= 1, "the pre-vanish card must be counted: {ended}");
+
+    // The pre-vanish card is finished: tombstoned, unscheduled, binding gone.
+    assert_eq!(
+        hget(&pool, &format!("live_activity:{old_id}"), "state").await,
+        Some("ended".to_string()),
+        "the pre-vanish card must be tombstoned"
+    );
+    assert_eq!(
+        hget(&pool, &format!("live_activity:{old_id}"), "fcm_token").await,
+        None
+    );
+    assert_eq!(zscore(&pool, "live_activity_jobs", &old_id).await, None);
+    assert!(
+        !exists(
+            &pool,
+            &format!(
+                "live_activity_token_owner:{}",
+                blake3::hash(old_reg.activity_token.as_bytes()).to_hex()
+            )
+        )
+        .await,
+        "the finished card's binding must be removed"
+    );
+
+    // The restored card is untouched: still live, still scheduled, still a
+    // member of the owner set, and its binding still claims the token.
+    assert_eq!(
+        hget(&pool, &format!("live_activity:{new_id}"), "state").await,
+        Some("active".to_string()),
+        "the restored card must stay active"
+    );
+    assert_eq!(
+        hget(&pool, &format!("live_activity:{new_id}"), "fcm_token").await,
+        Some(new_fcm.clone()),
+        "the restored card keeps its stored FCM token"
+    );
+    assert!(
+        zscore(&pool, "live_activity_jobs", &new_id).await.is_some(),
+        "the restored card keeps its schedule"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let member: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("live_activity_owner:{owner_hex}"))
+        .arg(&new_id)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(member, 1, "the restored card keeps its owner-set membership");
+    assert!(
+        exists(
+            &pool,
+            &format!(
+                "live_activity_token_owner:{}",
+                blake3::hash(new_reg.activity_token.as_bytes()).to_hex()
+            )
+        )
+        .await,
+        "the restored card's anti-hijack binding must survive the purge"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("live_activity:{old_id}"),
+            format!("live_activity:{new_id}"),
+            format!("live_activity_owner:{owner_hex}"),
+            format!(
+                "live_activity_device:{}:{}",
+                owner_hex,
+                blake3::hash(old_fcm.as_bytes()).to_hex()
+            ),
+            format!(
+                "live_activity_device:{}:{}",
+                owner_hex,
+                blake3::hash(new_fcm.as_bytes()).to_hex()
+            ),
+            format!(
+                "live_activity_token_owner:{}",
+                blake3::hash(old_reg.activity_token.as_bytes()).to_hex()
+            ),
+            format!(
+                "live_activity_token_owner:{}",
+                blake3::hash(new_reg.activity_token.as_bytes()).to_hex()
+            ),
+        ],
+    )
+    .await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .atomic()
+        .zrem("live_activity_jobs", &old_id)
+        .zrem("live_activity_jobs", &new_id)
+        .query_async(&mut *conn)
+        .await;
+}
+
 /// The purge also covers stray new-post rate markers: the notify purge script
 /// can only name creators still on the forward set, but a marker left from a
 /// creator the subscriber unbelled before the deletion would otherwise ride
@@ -1241,6 +1668,108 @@ async fn the_purge_sweeps_stray_new_post_rate_markers() {
         !exists(&pool, &format!("notify_subs:{hex}")).await,
         "the purge removes the bell list itself"
     );
+}
+
+/// A historical vanish fetched after the account re-registered must not
+/// delete the followers who re-belled the restored account: their lists are
+/// other accounts' post-vanish state, and the purge dates each membership in
+/// the account's watcher set by the follower's own list stamp. Followers
+/// whose lists predate the vanish — the account's pre-deletion audience —
+/// still go.
+#[tokio::test]
+async fn a_late_fetched_vanish_keeps_followers_who_rebelled_the_restore() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let creator = Keys::generate().public_key();
+    let creator_hex = creator.to_hex();
+    let rebel = Keys::generate().public_key();
+    let stale_follower = Keys::generate().public_key();
+    let vanish_at = now_secs() - 100;
+
+    // A follower whose list naming the creator postdates the vanish — the
+    // restore case — and one whose list predates it.
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &rebel,
+            &[creator],
+            now_secs(),
+            &test_event_id(81),
+        )
+        .await
+        .unwrap(),
+        "the post-vanish list must apply while no deletion record stands"
+    );
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &stale_follower,
+            &[creator],
+            now_secs() - 500,
+            &test_event_id(82),
+        )
+        .await
+        .unwrap(),
+        "the pre-vanish list must apply while no deletion record stands"
+    );
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (rebel_member, stale_member): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_watchers:{creator_hex}"), rebel.to_hex())
+        .sismember(format!("notify_watchers:{creator_hex}"), stale_follower.to_hex())
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(rebel_member, 1, "both followers must start in the set");
+    assert_eq!(stale_member, 1, "both followers must start in the set");
+
+    account_purge::purge_account(&pool, &creator, vanish_at)
+        .await
+        .unwrap();
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (rebel_member, stale_member): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_watchers:{creator_hex}"), rebel.to_hex())
+        .sismember(format!("notify_watchers:{creator_hex}"), stale_follower.to_hex())
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    let rebel_still_watching: i64 = redis::cmd("SISMEMBER")
+        .arg(format!("notify_subs:{}", rebel.to_hex()))
+        .arg(&creator_hex)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        rebel_member, 1,
+        "a follower whose list postdates the vanish must survive the purge"
+    );
+    assert_eq!(
+        rebel_still_watching, 1,
+        "the surviving follower's own bell list is untouched"
+    );
+    assert_eq!(
+        stale_member, 0,
+        "a follower whose list predates the vanish is removed with the pre-deletion audience"
+    );
+
+    // Leave Redis as we found it.
+    del(
+        &pool,
+        &[
+            format!("notify_watchers:{creator_hex}"),
+            format!("notify_subs:{}", rebel.to_hex()),
+            format!("notify_subs_ts:{}", rebel.to_hex()),
+            format!("notify_subs:{}", stale_follower.to_hex()),
+            format!("notify_subs_ts:{}", stale_follower.to_hex()),
+        ],
+    )
+    .await;
 }
 
 /// An applied empty bell list is a supported restore: it names no creators,

@@ -220,15 +220,28 @@ impl MentionParserService {
                     // would let the next fetch recreate it. A kind-0
                     // published *after* the recorded deletion can only come
                     // from a live signer — a restored account — so it is
-                    // cached like anyone else's.
+                    // cached like anyone else's. The record read fails
+                    // closed: a Redis error is not "no deletion record",
+                    // and treating it as one would let a transient failure
+                    // re-create the per-pubkey cache key the purge removed.
                     for (pubkey, (profile, published_at)) in &fetched {
-                        let skip = crate::redis_store::deletion_record_for(
+                        let skip = match crate::redis_store::deletion_record_for(
                             &self.redis_pool,
                             pubkey,
                         )
                         .await
-                        .unwrap_or(None)
-                        .is_some_and(|recorded| *published_at <= recorded);
+                        {
+                            Ok(Some(recorded)) => *published_at <= recorded,
+                            Ok(None) => false,
+                            Err(e) => {
+                                warn!(
+                                    pubkey = %pubkey,
+                                    error = %e,
+                                    "Deletion record unreadable; skipping the profile cache write"
+                                );
+                                true
+                            }
+                        };
                         if skip {
                             debug!(pubkey = %pubkey, "Skipping profile cache for pre-deletion metadata of a deleted account");
                             profiles.insert(pubkey.clone(), profile.clone());

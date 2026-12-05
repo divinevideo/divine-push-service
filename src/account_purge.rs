@@ -103,10 +103,12 @@
 //! from fresh keys cannot starve real deletions. The durable deletion record
 //! (`account_purge:tombstone:{blake3(pubkey)}`, keyed on a
 //! preimage-resistant hash because it never expires and must not retain the
-//! raw pubkey the account asked to forget) is written the moment a vanish
-//! passes the stale check and stamped with the purge's completion when it
-//! finishes, and it is never
-//! cleared: the notify-list replacement consults it so relay replays cannot
+//! raw pubkey the account asked to forget) is written before the budget
+//! decision when the probe finds direct state — so a rate-denied deferral of
+//! a real account still fences its history — and at admission otherwise, so
+//! a fresh-key flood that is rate-denied writes no durable key at all; the
+//! record is stamped with the purge's completion when it finishes, and it is
+//! never cleared: the notify-list replacement consults it so relay replays cannot
 //! rebuild the deleted account's bells, the vanish gate consults it so a
 //! stale distinct vanish cannot purge a re-registered account, the write
 //! scripts consult it to drop late pre-deletion writes, the recipient claim

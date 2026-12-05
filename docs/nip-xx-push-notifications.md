@@ -366,16 +366,21 @@ removed.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
   that did not complete, while a completed purge stays suppressed. Passing the
-  stale check SHOULD record the deletion durably — immediately, before any
-  other gate decision, so an account that is admitted as empty or deferred by
-  a rate limit is fenced the same way as a running purge, and a delayed or
-  replayed pre-deletion write cannot rebuild state while the event's own
-  claim or retry window suppresses the only purge replay — stamped with the
+  stale check SHOULD record the deletion durably before the purge's walk, so a
+  delayed or replayed pre-deletion write cannot rebuild state while the
+  event's own claim or retry window suppresses the only purge replay. The
+  write is tiered by what the family probe found: an account with direct
+  state is recorded before the budget decision — so a rate-deferred real
+  deletion is fenced while it waits — while an account the probe found empty
+  is recorded at admission, so a flood of vanish events from fresh keys that
+  is rate-denied writes no durable record at all. The instant is the
   vanish's publication instant, clamped to the current server time so an
   event dated into the allowed future skew cannot leave the record in the
   future, and *minus one second*, so a failed purge does not subsume its own
   event's retry: the recorded instant must not swallow the event's own
-  `created_at`. The record is never
+  `created_at`. A record that already stands is never lowered — completion
+  stamps it with the server time, and a start write that moved it backwards
+  would reopen the window the completion closed. The record is never
   cleared, and completion raises it to the finish time: a *distinct* vanish
   event older than the record asks for a deletion that already happened and is
   claimed and skipped, so a stale event fetched after a re-registration — or
@@ -428,8 +433,11 @@ removed.
   direct account-scoped family, including the ones a partial restore leaves
   behind (an applied empty bell list writes its ordering stamp even though it
   names no creators). A rate-denied vanish is left unclaimed for the next
-  fetch to retry, and its deletion record — written before any budget
-  decision — still fences the account's history.
+  fetch to retry. Its deletion record SHOULD be written before the budget
+  decision when the probe finds direct state — so a rate-denied deferral
+  still fences that account's replayed pre-deletion history — and at
+  admission otherwise, so a flood of vanish events from fresh keys that is
+  rate-denied writes no durable record at all.
 - A deletion fetched late — the service was down, the relay withheld the
   event, or Redis lost the record — can arrive after the account has
   re-registered, and no record exists yet to subsume it. The purge MUST
