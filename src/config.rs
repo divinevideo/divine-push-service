@@ -318,6 +318,40 @@ pub struct ServiceSettings {
     pub private_key_hex: Option<String>,
     #[serde(default = "default_process_window_days")]
     pub process_window_days: i64,
+    /// How far back the startup and reconnect fetches look for NIP-62 vanish
+    /// requests, in days.
+    ///
+    /// Longer than the control-event window on purpose: a vanish is a one-shot
+    /// deletion signal that never goes stale, the purge is idempotent, and an
+    /// outage that outlasts the window is the only way a deletion can be
+    /// permanently missed. The handler exempts kind 62 from the replay
+    /// horizon to match, so fetched events are honored whatever their age.
+    #[serde(default = "default_account_deletion_window_days")]
+    pub account_deletion_window_days: i64,
+    /// How many account purges may start per hour, across every replica.
+    ///
+    /// Each purge walks the keyspace several times on the single-threaded
+    /// handler loop. The per-account gate bounds repeated vanishes from one
+    /// signer, but not a flood of vanish events from unlimited fresh keys;
+    /// this global fixed-window limit does. Only admitted purges are
+    /// counted, so a flood of denials cannot saturate the window and starve
+    /// real deletions. A denied event is left unclaimed, and the listener's
+    /// hourly vanish refetch, every relay reconnect, and every restart
+    /// re-fetch the same vanish window, so a legitimate event retried under
+    /// a flood still completes once budget frees up. Raise it for a planned
+    /// mass-deletion run.
+    #[serde(default = "default_account_purge_max_per_hour")]
+    pub account_purge_max_per_hour: u64,
+    /// Page size for vanish requests pulled during the deletion-window fetch.
+    ///
+    /// The fetch pages backward through the window with `until` and this
+    /// page size, mirroring the notify-list replay: a relay may cap a REQ
+    /// to its newest N events, so one unbounded query over a 30-day window
+    /// can silently omit every older vanish, and the hourly refetch would
+    /// keep repeating the same newest page forever. This is also the safety
+    /// valve on memory and queue depth against a flood of kind-62 events.
+    #[serde(default = "default_account_deletion_history_limit")]
+    pub account_deletion_history_limit: usize,
     #[serde(default = "default_processed_event_ttl")]
     pub processed_event_ttl_secs: u64,
     /// Retention for successful per-recipient video-coordinate deliveries.
@@ -425,6 +459,18 @@ pub struct ServiceSettings {
 
 fn default_process_window_days() -> i64 {
     7
+}
+
+fn default_account_deletion_window_days() -> i64 {
+    30
+}
+
+fn default_account_purge_max_per_hour() -> u64 {
+    60
+}
+
+fn default_account_deletion_history_limit() -> usize {
+    500
 }
 
 fn default_processed_event_ttl() -> u64 {
@@ -731,7 +777,7 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 23] = [
+        let must_be_positive: [(&str, u64, &str); 26] = [
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -746,6 +792,21 @@ impl Settings {
                 "service.processed_event_ttl_secs",
                 self.service.processed_event_ttl_secs,
                 "the event claim errors, so no claimed event is ever processed",
+            ),
+            (
+                "service.account_deletion_window_days",
+                self.service.account_deletion_window_days.max(0) as u64,
+                "the vanish replay fetches nothing, so deletions published while the service was down are never honored",
+            ),
+            (
+                "service.account_purge_max_per_hour",
+                self.service.account_purge_max_per_hour,
+                "no vanish could ever be purged, even the legitimate ones",
+            ),
+            (
+                "service.account_deletion_history_limit",
+                self.service.account_deletion_history_limit as u64,
+                "each vanish fetch asks for a page of zero events",
             ),
             (
                 "service.video_coordinate_dedup_ttl_secs",
@@ -1038,7 +1099,7 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 23] = [
+        let cases: [ZeroCase; 26] = [
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1047,6 +1108,15 @@ mod tests {
             }),
             ("service.processed_event_ttl_secs", |s| {
                 s.service.processed_event_ttl_secs = 0
+            }),
+            ("service.account_deletion_window_days", |s| {
+                s.service.account_deletion_window_days = 0
+            }),
+            ("service.account_purge_max_per_hour", |s| {
+                s.service.account_purge_max_per_hour = 0
+            }),
+            ("service.account_deletion_history_limit", |s| {
+                s.service.account_deletion_history_limit = 0
             }),
             ("service.video_coordinate_dedup_ttl_secs", |s| {
                 s.service.video_coordinate_dedup_ttl_secs = 0

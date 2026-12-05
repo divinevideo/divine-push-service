@@ -23,6 +23,8 @@ Avoid always-on connections (battery), deliver timely alerts, and enable secure 
 - `3079`: Push token registration
 - `3080`: Push token deregistration
 - `3083`: Notification preferences (optional)
+- `62`: NIP-62 request to vanish (account deletion); see
+  [Account deletion](#account-deletion-nip-62-request-to-vanish)
 
 All event content fields MUST contain NIP-44 ciphertext strings. The decrypted payload structure is defined below.
 
@@ -266,12 +268,195 @@ Requirements:
   from relay history answers differently than what was served live. Tracking the
   last applied `created_at` alone is not enough for this; the id has to be kept
   alongside it.
+- A service that also honors account deletion MUST consult the deletion record
+  when applying lists, or the replay undoes the purge: history holds every list
+  ever published, so a deleted subscriber's list would rebuild its
+  subscriptions on every replay and a deleted author's entry would rebuild the
+  reverse index. See [Account deletion](#account-deletion-nip-62-request-to-vanish).
 
 Because the list is public, **who a user subscribes to is public**. Clients
 SHOULD surface that rather than implying the subscription is private.
 
 Notifications generated this way SHOULD be rate-limited per (subscriber, author);
 a prolific author otherwise trains users into disabling notifications entirely.
+
+### Account deletion (NIP-62 request to vanish)
+
+When a user deletes their account, the client publishes a
+[NIP-62](https://github.com/nostr-protocol/nips/blob/master/62.md) request to vanish:
+
+```json
+{
+  "kind": 62,
+  "pubkey": "<deleted-account-pubkey>",
+  "tags": [
+    ["relay", "ALL_RELAYS"]
+  ],
+  "content": "<optional reason>"
+}
+```
+
+The event is signed by the account being deleted, so that signature is the only
+authorization a push service needs. On a conforming request the service removes
+every account-scoped record it holds for that pubkey:
+
+- registered device tokens and their per-device metadata, including fields
+  left behind in the shared per-token hashes by crashed registrations or a
+  lost set — anything that names the deleted account as a token's owner;
+- Live Activities: each one is ended, dropping its stored device token, its
+  device and owner entries and its activity-token binding, while the
+  ended-state tombstone survives briefly so a replayed `active` registration
+  cannot restart a card for the deleted account;
+- notification preferences, the preference version stamp and campaign consent;
+- delivery budgets, visit generations and interruption-policy state;
+- bell subscriptions, both the account's own list and its entries in every
+  author's subscriber index, plus the subscriber index of the deleted account
+  itself;
+- pending like/repost summaries and the per-event delivery claims that name
+  the account as a recipient, plus the video-coordinate claims that name it
+  as the author of a video;
+- the service's cached copy of the account's public profile, where the cache
+  is keyed per account and repopulated from relay data.
+
+Kept on purpose: the per-event processing claims (`dedup:<event id>`, which
+name no account and expire within the replay horizon), the per-token ordering
+fences (they keep a replayed device event fenced after the purge and expire
+the same way), the Live Activity tombstones (replay protection, expiring with
+the activity's window), the activity-token bindings of activities that ended
+before the purge (the purge cannot name them, and deleting a binding at end
+time would free a still-secret token for another signer; they expire with the
+activity's window), and the deletion record itself — hashed, timestamp-only,
+never expiring, because relay history replays forever and a bounded record
+would let a replay rebuild the deleted account's subscriptions after expiry.
+The shared per-token hashes are walked once per purge so that even orphaned
+fields naming the account — state from before the purge existed — are
+removed.
+
+**Rules:**
+
+- The tag list MUST include at least one `relay` value, per NIP-62. A kind 62
+  without one is ignored.
+- The request is honored when it arrives through the service's relay
+  subscription, whatever relay the tag names: the client chose to publish it
+  there.
+- Unlike the other control kinds, a vanish request is not subject to the
+  seven-day replay horizon, and it SHOULD be fetched over a longer retention
+  window than ordinary control events — the deletion does not go stale, and
+  the purge is idempotent, so an outage is the only way a deletion can be
+  permanently missed. The same window SHOULD be fetched again when the relay
+  subscription recovers, so a vanish published during a relay outage longer
+  than the live lookback is still honored, and it SHOULD be re-fetched
+  periodically while the subscription is healthy, so a vanish deferred by a
+  rate limit (or missed while the connection was quiet) cannot outwait the
+  fetch window; that periodic refetch SHOULD run off the delivery loop, so a
+  flood of kind-62 events inside it cannot stall live notification delivery.
+  That fetch SHOULD be paged backward through the window with a bounded
+  limit and an `until` cursor: a relay may answer a REQ with only its newest
+  stored events, or with fewer events than the page size while still holding
+  older ones, so one unbounded query can silently omit every older vanish —
+  and a short page is not an exit. Because NIP-01's `until` is inclusive, a
+  page boundary re-offers the previous page's oldest event: a page that
+  yields nothing new SHOULD step the cursor below the boundary second — the
+  one lossy case is a boundary second holding more events than the page
+  size, which only a larger page reaches and SHOULD be warned about — and a
+  cursor that cannot advance at all, a relay answering every query
+  identically, MUST end the walk instead of spinning. The page count SHOULD
+  also be bounded, so a flood of kind-62 events cannot keep one fetch paging
+  and enqueueing indefinitely.
+- The purge runs under a short per-account lock, and a completion claim for the
+  event id is written only once the purge succeeds: a replay retries any purge
+  that did not complete, while a completed purge stays suppressed. Passing the
+  stale check SHOULD record the deletion durably before the purge's walk, so a
+  delayed or replayed pre-deletion write cannot rebuild state while the
+  event's own claim or retry window suppresses the only purge replay. The
+  write is tiered by what the family probe found: an account with direct
+  state is recorded before the budget decision — so a rate-deferred real
+  deletion is fenced while it waits — while an account the probe found empty
+  is recorded at admission, so a flood of vanish events from fresh keys that
+  is rate-denied writes no durable record at all. The instant is the
+  vanish's publication instant, clamped to the current server time so an
+  event dated into the allowed future skew cannot leave the record in the
+  future, and *minus one second*, so a failed purge does not subsume its own
+  event's retry: the recorded instant must not swallow the event's own
+  `created_at`. A record that already stands is never lowered — completion
+  stamps it with the server time, and a start write that moved it backwards
+  would reopen the window the completion closed. The record is never
+  cleared, and completion raises it to the finish time: a *distinct* vanish
+  event older than the record asks for a deletion that already happened and is
+  claimed and skipped, so a stale event fetched after a re-registration — or
+  after a restore — cannot purge the re-registered data. Only a genuinely
+  newer vanish — a real second deletion — purges again.
+- The deletion record MUST also gate the account's other write paths — device
+  token registrations, preference updates, Live Activity registrations — or
+  the deletion is undone by history from the other side: a registration or
+  preference event *published before the deletion but processed after the
+  purge* would otherwise recreate the account's token or preference state,
+  and the completed vanish's claim suppresses the only purge replay. That
+  check MUST live inside the same atomic operation as the write itself, not
+  only in a separate read performed before it: a write whose early check
+  passed before the purge started would otherwise execute its write after the
+  purge has already walked the state it removes. A write
+  published at or before the recorded instant is pre-deletion state arriving
+  late and MUST be dropped; a write published after it can only be signed by a
+  live signer, so it applies and restores the account's ability to write —
+  while the record deliberately stays, so the account's replayed pre-deletion
+  history keeps being dropped and a stale distinct vanish keeps being
+  subsumed.
+- The record is also what keeps the deletion from being undone by replay:
+  notify lists are re-derived from relay history on every startup and
+  refetched live on reconnects, so the notify-list apply MUST refuse a list
+  published at or before the recorded deletion instant and MUST NOT
+  keep a deleted account in any subscriber index — stale memberships that
+  predate the record included — or the replay simply rebuilds what the
+  purge removed. The creator filter uses the same instant rule: a list
+  published *after* a creator's recorded deletion is a live lister naming a
+  creator it wants bells from, a restored creator included, so it applies, and
+  only lists published before the creator's deletion are filtered — a filter
+  on the record's mere existence would strand a restored creator's bells
+  forever. A list published after the recorded instant
+  can only be signed by a live signer: it applies, and a same-key account that
+  re-registered after deleting works again through its own new list, without
+  its pre-deletion history coming back with it. Where a
+  service replays notify lists from history at startup, that replay SHOULD
+  run before the vanish fetch.
+- Services SHOULD also bound the purge's cost, and the bound MUST NOT make
+  the deletion incomplete. A purge that walks the keyspace — and the claims,
+  budgets, and coalescing state it sweeps can be reached *only* through those
+  walks — SHOULD probe the account-scoped families before every admission and
+  use the result to decide which budget the purge bills, not whether it
+  runs: a vanish for an account with nothing in the direct families still
+  purges, on a budget kept separate from the real-deletion budget, so a
+  flood of vanish events from fresh keys is capped without being able to
+  starve legitimate deletions — and an account holding only TTL'd state —
+  visit keys, delivery budgets, claims — is a real deletion on the
+  real-deletion budget, not an "empty" one. The probe MUST cover every
+  direct account-scoped family, including the ones a partial restore leaves
+  behind (an applied empty bell list writes its ordering stamp even though it
+  names no creators). A rate-denied vanish is left unclaimed for the next
+  fetch to retry. Its deletion record SHOULD be written before the budget
+  decision when the probe finds direct state — so a rate-denied deferral
+  still fences that account's replayed pre-deletion history — and at
+  admission otherwise, so a flood of vanish events from fresh keys that is
+  rate-denied writes no durable record at all.
+- A deletion fetched late — the service was down, the relay withheld the
+  event, or Redis lost the record — can arrive after the account has
+  re-registered, and no record exists yet to subsume it. The purge MUST
+  therefore compare the vanish's publication instant with the instant each
+  stateful family last applied — the registration fence, the preference
+  version, the bell list's stamp, the Live Activity's last update — and keep
+  the family when its instant postdates the vanish: the deletion cannot
+  delete a restore. The TTL'd bookkeeping families carry no per-write
+  instant and expire on their own, so they are removed unconditionally. A
+  genuinely newer vanish still purges everything.
+- Delivery state MUST also stop accumulating for a deleted account: the
+  per-recipient claim — and any coalescing group behind it — exists to
+  suppress duplicate pushes, and a recipient with no device tokens can never
+  receive one. The claim operation SHOULD refuse a recipient whose deletion
+  record stands and who holds no tokens, inside the same atomic operation
+  that would take the claim, so content arriving after a purge leaves no
+  claim or group naming the deleted pubkey. The refusal SHOULD key off the
+  tokens rather than the record alone, because the record never expires: a
+  re-registered account holds tokens and claims again normally.
 
 ## Notification Triggers
 
@@ -287,7 +472,7 @@ on the trigger event (see [Author subscriptions](#author-subscriptions-kind-3000
 
 1. **Encryption**: Reject plaintext for all event kinds. Content must be valid NIP-44 ciphertext.
 2. **App isolation**: Partition by app tag; ignore events with unknown app.
-3. **Control-event age**: Ignore control events whose `created_at` is beyond the seven-day replay horizon.
+3. **Control-event age**: Ignore control events whose `created_at` is beyond the seven-day replay horizon. Account-deletion requests (kind 62) are the exception: they are exempt from the horizon and fetched over a longer retention window, because a deletion signal never goes stale.
 4. **Multiple devices**: Support multiple tokens per (pubkey, app).
 5. **Idempotency**: At most one notification per (recipient_pubkey, app, event_id).
 6. **Error handling**: Remove invalid tokens on provider errors.
@@ -305,7 +490,7 @@ on the trigger event (see [Author subscriptions](#author-subscriptions-kind-3000
 ## Security
 
 - **Token privacy**: Publishing {pubkey ↔ token} enables correlation; NIP-44 mitigates.
-- **Replay**: Control events older than the seven-day replay horizon are ignored, and repeat processing of the same event ID is suppressed for `processed_event_ttl_secs`.
+- **Replay**: Control events older than the seven-day replay horizon are ignored, and repeat processing of the same event ID is suppressed for `processed_event_ttl_secs`. Vanish requests are the exception: they are exempt from the horizon, fetched over a longer window, and their event ID is claimed only once the purge completes, so an incomplete purge is always retried by the next replay.
 - **Rotation**: Refresh/rotate tokens to limit exposure.
 - **Isolation**: `app` tag prevents cross-app misuse.
 

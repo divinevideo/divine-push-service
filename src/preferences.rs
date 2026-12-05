@@ -118,10 +118,17 @@ impl NotificationType {
 /// Redis key prefix for user preferences
 const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
+/// Version stamp that orders a pubkey's preference events; written and read
+/// atomically with the list it orders.
+const PREFERENCE_VERSION_KEY_PREFIX: &str = "user_preference_version:";
 
 /// Build the Redis key for a user's preferences
 pub fn build_preferences_key(pubkey: &str) -> String {
     format!("{}{}", PREFERENCES_KEY_PREFIX, pubkey)
+}
+
+fn build_preference_version_key(pubkey: &str) -> String {
+    format!("{}{}", PREFERENCE_VERSION_KEY_PREFIX, pubkey)
 }
 
 fn build_campaign_consent_key(pubkey: &str) -> String {
@@ -158,11 +165,45 @@ pub(crate) async fn apply_preference_event(
     prefs: &UserPreferences,
     campaigns_enabled: bool,
 ) -> Result<bool> {
+    // A recorded deletion outranks a preference snapshot published before
+    // it: a delayed delivery or relay replay landing after the purge would
+    // otherwise rebuild the preference state the purge removed, and the
+    // completed vanish's claim suppresses the only purge replay. The record
+    // exists from the moment a purge starts, so a snapshot racing a running
+    // purge is fenced too. A snapshot published *after* the recorded instant
+    // can only come from the signer being alive again — it applies, and it
+    // is the account's restore; the record deliberately stays, so the
+    // account's replayed pre-deletion history stays dropped.
+    if crate::redis_store::gate_account_write(pool, &event.pubkey, event.created_at.as_secs())
+        .await?
+        == crate::redis_store::AccountWriteGate::DeletedAccount
+    {
+        tracing::debug!(
+            event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+            "Dropping preference update published before the account's recorded deletion"
+        );
+        return Ok(false);
+    }
+
     // The first 20 characters sort as an unsigned timestamp without Lua's
     // f64 rounding. Among events at the same second the lower event id wins.
     static REPLACE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
+            -- The deletion record, read inside the same script as the write:
+            -- a snapshot that passed the handler's early gate before the
+            -- purge started must still be dropped here, or it would land
+            -- between the purge's walk and its completion and survive with
+            -- no TTL. The record is never cleared, and a snapshot published
+            -- after the recorded instant is a live signer's restore, so it
+            -- applies.
+            local recorded = redis.call('GET', KEYS[4])
+            if recorded then
+                local padded = string.format('%020d', tonumber(recorded))
+                if ARGV[1] <= padded then
+                    return 0
+                end
+            end
             local old = redis.call('GET', KEYS[1])
             if old then
                 local old_at = old:sub(1, 20)
@@ -183,9 +224,12 @@ pub(crate) async fn apply_preference_event(
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
     REPLACE
-        .key(format!("user_preference_version:{owner}"))
+        .key(build_preference_version_key(&owner))
         .key(build_preferences_key(&owner))
         .key(build_campaign_consent_key(&owner))
+        .key(crate::redis_store::account_purge_tombstone_key(
+            &event.pubkey,
+        ))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
@@ -281,19 +325,82 @@ pub async fn set_user_preferences(
     Ok(())
 }
 
-/// Delete user preferences from Redis for explicit cleanup operations.
+/// Deletes an account's stored preference state: the kind list, the version
+/// stamp that orders its preference events, and the campaign consent flag.
+///
+/// Unconditional, whatever instant the version stamp carries: the callers —
+/// tests cleaning up between cases, and any tooling with no publication
+/// instant to honor — want the state gone. The account-deletion purge
+/// instead keeps a snapshot published after the vanish, through
+/// [`delete_user_preferences_before`].
 pub async fn delete_user_preferences(pool: &RedisPool, pubkey: &str) -> Result<()> {
-    use redis::AsyncCommands;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let _: i64 = redis::cmd("DEL")
+        .arg(build_preference_version_key(pubkey))
+        .arg(build_preferences_key(pubkey))
+        .arg(build_campaign_consent_key(pubkey))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    Ok(())
+}
+
+/// Deletes an account's stored preference state for the account-deletion
+/// purge: the kind list, the version stamp that orders its preference
+/// events, and the campaign consent flag.
+///
+/// Part of the account-deletion purge. Returns the number of keys removed.
+pub async fn delete_user_preferences_before(
+    pool: &RedisPool,
+    pubkey: &str,
+    vanish_created_at: u64,
+) -> Result<u64> {
+    static DELETE_SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            -- A preference snapshot published after the vanish is newer
+            -- state: a historical vanish fetched after the account
+            -- re-registered must not delete the restore, and the version
+            -- key carries the snapshot's zero-padded publication instant as
+            -- its first twenty characters. The check, the version removal,
+            -- and the preference and consent removal are one script so a
+            -- snapshot racing the purge cannot be deleted out from under its
+            -- own restore either way.
+            local deleted = 0
+            local version = redis.call('GET', KEYS[1])
+            if version then
+              local applied_at = tonumber(version:sub(1, 20))
+              if applied_at and applied_at > tonumber(ARGV[1]) then
+                return 0
+              end
+              deleted = deleted + redis.call('DEL', KEYS[1])
+            end
+            deleted = deleted + redis.call('DEL', KEYS[2], KEYS[3])
+            return deleted
+            "#,
+        )
+    });
 
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-    let key = build_preferences_key(pubkey);
 
-    let _: () = conn.del(&key).await.map_err(ServiceError::Redis)?;
+    let deleted: i64 = DELETE_SCRIPT
+        .key(build_preference_version_key(pubkey))
+        .key(build_preferences_key(pubkey))
+        .key(build_campaign_consent_key(pubkey))
+        .arg(vanish_created_at)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
 
-    Ok(())
+    Ok(deleted.max(0) as u64)
 }
 
 #[cfg(test)]

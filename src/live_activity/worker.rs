@@ -2402,23 +2402,24 @@ mod tests {
             }
         }
 
-        /// A pool on [`TICK_DB_INDEX`] with an empty schedule. Only
-        /// `live_activity_jobs`, the one global key a tick claims from, is
-        /// cleared: each test seeds its own owners and tokens, and REDIS_URL may
-        /// point at a shared server whose other keys in this database must survive.
+        /// The shared pool on [`TICK_DB_INDEX`]. Every test holds [`TICK_DB`]
+        /// for its whole `World` lifetime, so the pool never has more than one
+        /// user at a time and its connections are safe to keep across tests;
+        /// building it once keeps dozens of sequential connection setups out
+        /// of this serialized queue. Each `World` still clears the one global
+        /// key a tick claims from — see `World::new`.
         async fn tick_pool() -> Option<RedisPool> {
-            let base =
-                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
-            let mut url = url::Url::parse(&base).ok()?;
-            url.set_path(&format!("/{TICK_DB_INDEX}"));
-            let pool = redis_store::create_pool(url.as_str(), 10).await.ok()?;
-            let mut conn = pool.get().await.ok()?;
-            let cleared: redis::RedisResult<i64> = redis::cmd("DEL")
-                .arg("live_activity_jobs")
-                .query_async(&mut *conn)
-                .await;
-            drop(conn);
-            cleared.ok().map(|_| pool)
+            static POOL: tokio::sync::OnceCell<Option<RedisPool>> =
+                tokio::sync::OnceCell::const_new();
+            POOL.get_or_init(|| async {
+                let base =
+                    std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+                let mut url = url::Url::parse(&base).ok()?;
+                url.set_path(&format!("/{TICK_DB_INDEX}"));
+                redis_store::create_pool(url.as_str(), 10).await.ok()
+            })
+            .await
+            .clone()
         }
 
         fn recorder() -> (PrometheusRecorder, PrometheusHandle) {
@@ -2470,6 +2471,18 @@ mod tests {
             async fn new(opts: Opts) -> Option<Self> {
                 let db = TICK_DB.lock().await;
                 let pool = tick_pool().await?;
+                // The pool is shared across tests; the one global key a tick
+                // claims from is cleared per `World`, so every test starts
+                // from an empty schedule while each test's own keys stay its
+                // own and other keys in this database survive.
+                {
+                    let mut conn = pool.get().await.ok()?;
+                    let cleared: redis::RedisResult<i64> = redis::cmd("DEL")
+                        .arg("live_activity_jobs")
+                        .query_async(&mut *conn)
+                        .await;
+                    cleared.ok()?;
+                }
                 let stub = Stub::default();
                 let base_url = serve(stub.clone()).await;
                 let mock = MockFcmSender::new();

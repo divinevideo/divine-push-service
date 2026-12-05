@@ -23,6 +23,8 @@ use tracing::{debug, error, info, warn};
 const KIND_REGISTRATION: u16 = 3079;
 const KIND_DEREGISTRATION: u16 = 3080;
 const KIND_PREFERENCES_UPDATE: u16 = 3083;
+/// NIP-62 request to vanish: the account-deletion signal the handler purges on.
+const KIND_ACCOUNT_DELETE: u16 = 62;
 
 /// NIP-51 people list carrying new-post ("bell") subscriptions.
 const KIND_NOTIFY_LIST: u16 = 30000;
@@ -33,6 +35,31 @@ const NOTIFY_LIST_SUBSCRIPTION_ID: &str = "divine-notify-lists";
 /// Successful event IDs remain claimed for seven days in the runtime config,
 /// so this one-hour overlap recovers gaps without redelivering pushes.
 const LIVE_EVENT_LOOKBACK: Duration = Duration::from_secs(60 * 60);
+/// How often the live loop re-fetches the account-deletion window while the
+/// relay connection stays healthy.
+///
+/// A rate-denied vanish is deliberately left unclaimed so a retry is cheap,
+/// and the startup and reconnect refetches only cover a restarting or
+/// flapping connection: a stable one would otherwise leave the deletion
+/// waiting until the fetch window itself has passed. The refetch is the same
+/// bounded fetch as [`NostrListener::fetch_account_deletions`] — one filter
+/// over the `account_deletion_window_days` window.
+const ACCOUNT_DELETION_REFETCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Bound on pages per vanish fetch. The page walk must end even against a
+/// relay that keeps answering with new events: a flood of kind-62 events
+/// must not keep the fetch — or the hourly refetch, which runs it — paging
+/// and enqueueing long enough to crowd out live delivery. With the default
+/// page size this bounds one fetch at thirty-odd thousand events, far above
+/// any legitimate deletion volume; hitting it warns loudly.
+const ACCOUNT_DELETION_MAX_PAGES: usize = 64;
+/// Bound on pages per notify-list replay. The rebuild pages backward with
+/// `until` and has no `since` floor — a list published months ago is still
+/// current — so the walk must end even against a relay that keeps answering
+/// with new older-timestamped lists, exactly the reason
+/// [`ACCOUNT_DELETION_MAX_PAGES`] bounds the vanish fetch. With the default
+/// page size this bounds one rebuild at thirty-odd thousand lists, far above
+/// any legitimate bell volume; hitting it warns loudly.
+const NOTIFY_LIST_MAX_PAGES: usize = 64;
 /// Give a relay time to clear a rate-limit window before replaying an hour of
 /// traffic. An immediate retry is likely to receive the same rejection.
 const RATE_LIMIT_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
@@ -49,6 +76,44 @@ const CLOSED_RECOVERY_GRACE: Duration = Duration::from_secs(5);
 /// are counted over and makes the budget easier to trip. Keep that in mind when
 /// tuning the silence timeout.
 const MAX_CLOSED_RECOVERIES_PER_WINDOW: usize = 3;
+
+/// The next `until` cursor for one historical pagination step, or `None`
+/// when the walk must stop. Shared by the vanish fetch and the notify-list
+/// replay, because both page backward with NIP-01's inclusive `until`.
+///
+/// - Progress (`new_count > 0`): the page's oldest event is the next
+///   boundary, so same-second peers surface on the next page instead of
+///   being skipped.
+/// - No progress: the boundary re-offers the previous page's oldest event,
+///   so step below the second. The one case where the step loses events is
+///   a boundary second holding more events than the page size — the caller
+///   warns, because the remainder is unreachable without a larger page.
+/// - A boundary that does not move the cursor down means the relay is
+///   answering every query identically — for a page with progress that is
+///   a relay ignoring `until`, for a no-progress page it is the same page
+///   again — and without this floor the paging would spin forever.
+///
+/// The caller passes `since` for the bounded walks (`None` for the
+/// notify-list rebuild, which deliberately has no `since`).
+fn next_page_cursor(
+    previous_until: Option<Timestamp>,
+    oldest: Timestamp,
+    new_count: usize,
+    since: Option<Timestamp>,
+) -> Option<Timestamp> {
+    let boundary = if new_count > 0 {
+        oldest
+    } else {
+        Timestamp::from(oldest.as_secs().saturating_sub(1))
+    };
+    if previous_until.is_some_and(|previous| boundary >= previous) {
+        return None;
+    }
+    if since.is_some_and(|floor| boundary < floor) {
+        return None;
+    }
+    Some(boundary)
+}
 
 /// How long to wait for the initial relay connection before treating startup as
 /// failed. A listener exit now stops the process, so this must be long enough to
@@ -110,6 +175,9 @@ fn notification_event_kinds(configured_kinds: &[u64]) -> Vec<Kind> {
         Kind::from(KIND_REGISTRATION),
         Kind::from(KIND_DEREGISTRATION),
         Kind::from(KIND_PREFERENCES_UPDATE),
+        // A vanish is a relay-addressed control event, not a notification
+        // trigger; the handler routes it by kind alone.
+        Kind::from(KIND_ACCOUNT_DELETE),
     ];
 
     for configured_kind in configured_kinds {
@@ -238,7 +306,8 @@ impl NostrListener {
         );
         let since_timestamp = Timestamp::now() - process_window_duration;
 
-        // Build filter for control kinds only (registration/deregistration/preferences)
+        // Build filter for control kinds only
+        // (registration/deregistration/preferences)
         let control_kinds = vec![
             Kind::from(KIND_REGISTRATION),
             Kind::from(KIND_DEREGISTRATION),
@@ -294,8 +363,201 @@ impl NostrListener {
             }
         }
 
+        // Notify lists replay before the vanish fetch. The vanish purge
+        // removes bell state, and the notify-list replay re-derives it from
+        // relay history — so the replay must land first and the purge last,
+        // or a fresh-Redis startup would end with a deleted account's bells
+        // rebuilt (the tombstone the notify-list script consults cannot
+        // pre-exist a wiped Redis). Live delivery is unaffected either way:
+        // it only reads the finished state.
         self.process_historical_notify_lists(event_tx, service_pubkey, token)
+            .await?;
+
+        self.fetch_account_deletions(event_tx, service_pubkey, token)
             .await
+    }
+
+    /// Fetch NIP-62 vanish requests over the account-deletion window and
+    /// forward them as historical events.
+    ///
+    /// A vanish gets its own, longer window (`account_deletion_window_days`)
+    /// than the other control kinds because it does not go stale: the account
+    /// is gone whatever the event's age, the purge is idempotent, and an
+    /// outage that outlasts the window is the only way a deletion can be
+    /// permanently missed. The same fetch runs again after every
+    /// live-subscription recovery (see [`SubscriptionRecovery`]), because a
+    /// vanish published while the subscription was down — during a relay
+    /// outage longer than [`LIVE_EVENT_LOOKBACK`] — would otherwise never be
+    /// seen at all, and on the live loop's [`ACCOUNT_DELETION_REFETCH_INTERVAL`]
+    /// timer, so a rate-denied vanish — left unclaimed by the gate — cannot
+    /// outwait the window on an otherwise healthy connection.
+    ///
+    /// The fetch pages backward through the window with a bounded limit and
+    /// an `until` cursor, mirroring [`NostrListener::process_historical_notify_lists`]:
+    /// a relay may answer a REQ with only its newest stored events, so one
+    /// unbounded query could silently omit every older vanish — and the
+    /// hourly refetch would keep repeating the same newest page, never
+    /// reaching the deletion. The page size is also the memory and queue
+    /// bound against a flood of kind-62 events.
+    ///
+    /// At startup this runs *after* the notify-list replay, so the purge lands
+    /// after any bell state the replay rebuilds; see
+    /// [`NostrListener::process_historical_events`].
+    ///
+    /// A failed fetch is logged and survived, matching the startup control
+    /// replay: the next reconnect or restart fetches the same window again.
+    async fn fetch_account_deletions(
+        &self,
+        event_tx: &Sender<(Box<Event>, EventContext)>,
+        service_pubkey: &PublicKey,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        let deletion_window_duration = Duration::from_secs(
+            self.state
+                .settings
+                .service
+                .account_deletion_window_days
+                .max(0) as u64
+                * 24
+                * 60
+                * 60,
+        );
+        let since_timestamp = Timestamp::now() - deletion_window_duration;
+        let limit = self.state.settings.service.account_deletion_history_limit;
+
+        let mut until = None;
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+
+        info!(since = %since_timestamp, limit, "Querying historical vanish requests...");
+
+        for page in 0..ACCOUNT_DELETION_MAX_PAGES {
+            let filter = Filter::new()
+                .kind(Kind::from(KIND_ACCOUNT_DELETE))
+                .since(since_timestamp)
+                .limit(limit);
+            let filter = match until {
+                Some(until) => filter.until(until),
+                None => filter,
+            };
+
+            let vanish_events = tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    info!("Cancelled before the historical vanish query");
+                    return Ok(());
+                }
+                fetch_result = self.state.nostr_client.fetch_events(filter, Duration::from_secs(60)) => {
+                    match fetch_result {
+                        Ok(events) => events,
+                        Err(e) => {
+                            error!("Failed to query historical vanish requests: {}", e);
+                            warn!("Proceeding without historical vanish requests");
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            let count = vanish_events.len();
+            if count == 0 {
+                break;
+            }
+
+            let mut oldest = None;
+            let mut new_count = 0usize;
+            for event in vanish_events {
+                crate::metrics::event_received();
+
+                oldest = match oldest {
+                    Some(current) if current <= event.created_at => Some(current),
+                    _ => Some(event.created_at),
+                };
+
+                if !seen.insert(event.id) {
+                    continue;
+                }
+                new_count += 1;
+                total += 1;
+
+                if event.pubkey == *service_pubkey {
+                    continue;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        info!("Cancelled during the historical vanish replay");
+                        return Ok(());
+                    }
+                    send_res = event_tx.send((Box::new(event), EventContext::Historical)) => {
+                        if let Err(e) = send_res {
+                            error!("Failed to send historical vanish request: {}", e);
+                            return Err(ServiceError::Internal(
+                                "Event handler channel closed".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // NIP-01's `until` is inclusive, so the cursor advances by
+            // stepping below the boundary second when a page re-offers only
+            // what the last one already delivered — a relay that answers a
+            // REQ with fewer events than the page size may still hold older
+            // vanishes, so a short page is not an exit, and a full page of
+            // pure re-offers is stepped as well. The one case where the
+            // step loses events is a boundary second holding more events
+            // than the page size: the peers the relay never surfaced are
+            // below the step, so the no-progress page warns loudly, and the
+            // page size is the knob that reaches them. A cursor that cannot
+            // move down at all — a relay answering every query identically,
+            // ignoring `until` — ends the walk: without that floor the
+            // paging would spin forever.
+            let previous_until = until;
+            if new_count == 0 {
+                warn!(
+                    count,
+                    limit,
+                    until = ?previous_until,
+                    "Historical vanish page held no new events; stepping the cursor back, and a same-second run larger than the page size would be skipped"
+                );
+            }
+            match next_page_cursor(
+                previous_until,
+                oldest.expect("a non-empty page always has an oldest event"),
+                new_count,
+                Some(since_timestamp),
+            ) {
+                None if new_count == 0 && previous_until.is_some() => {
+                    warn!(
+                        count,
+                        limit,
+                        until = ?previous_until,
+                        "Historical vanish pagination cannot advance; a relay may be ignoring the until cursor"
+                    );
+                    break;
+                }
+                None => break,
+                Some(next) => until = Some(next),
+            }
+
+            if page + 1 == ACCOUNT_DELETION_MAX_PAGES {
+                warn!(
+                    pages = ACCOUNT_DELETION_MAX_PAGES,
+                    count = total,
+                    limit,
+                    "Historical vanish fetch hit its page bound; the window may hold more"
+                );
+            }
+        }
+
+        info!(
+            count = total,
+            "Finished processing historical vanish requests"
+        );
+
+        Ok(())
     }
 
     /// Replay notify lists from history.
@@ -303,6 +565,11 @@ impl NostrListener {
     /// Mandatory, not an optimization: the reverse index lives only in Redis, so
     /// without this a restart against a fresh Redis silently drops every bell
     /// until each user happens to republish their list.
+    ///
+    /// The walk pages backward with `until` and no `since` floor, so it is
+    /// bounded by [`NOTIFY_LIST_MAX_PAGES`] rather than by time: a relay that
+    /// keeps answering with new older-timestamped lists must not keep the
+    /// startup replay — or the `seen` set it grows — paging without end.
     async fn process_historical_notify_lists(
         &self,
         event_tx: &Sender<(Box<Event>, EventContext)>,
@@ -316,7 +583,7 @@ impl NostrListener {
 
         info!(limit, "Querying historical notify lists...");
 
-        loop {
+        for page in 0..NOTIFY_LIST_MAX_PAGES {
             let filter = notify_list_history_filter(limit, until);
 
             let lists = tokio::select! {
@@ -380,21 +647,56 @@ impl NostrListener {
                 }
             }
 
-            if count < limit {
-                break;
-            }
-
+            // NIP-01's `until` is inclusive, so the cursor advances by
+            // stepping below the boundary second when a page re-offers only
+            // what the last one already delivered — a relay that answers a
+            // REQ with fewer events than the page size may still hold older
+            // lists, so a short page is not an exit, and a full page of pure
+            // re-offers is stepped as well. The one case where the step
+            // loses events is a boundary second holding more events than the
+            // page size, so the no-progress page warns loudly; a cursor that
+            // cannot move down at all — a relay answering every query
+            // identically, ignoring `until` — ends the walk: without that
+            // floor the paging would spin forever. The page bound above is
+            // the outer backstop for the case the floor itself misses: a
+            // relay that keeps answering a moving cursor with fresh
+            // older-timestamped lists.
+            let previous_until = until;
             if new_count == 0 {
                 warn!(
                     count,
                     limit,
-                    until = ?until,
-                    "Historical notify-list pagination made no progress; some subscriptions may be missing"
+                    until = ?previous_until,
+                    "Historical notify-list page held no new events; stepping the cursor back, and a same-second run larger than the page size would be skipped"
                 );
-                break;
+            }
+            match next_page_cursor(
+                previous_until,
+                oldest.expect("a non-empty page always has an oldest event"),
+                new_count,
+                None,
+            ) {
+                None if new_count == 0 && previous_until.is_some() => {
+                    warn!(
+                        count,
+                        limit,
+                        until = ?previous_until,
+                        "Historical notify-list pagination cannot advance; a relay may be ignoring the until cursor"
+                    );
+                    break;
+                }
+                None => break,
+                Some(next) => until = Some(next),
             }
 
-            until = oldest;
+            if page + 1 == NOTIFY_LIST_MAX_PAGES {
+                warn!(
+                    pages = NOTIFY_LIST_MAX_PAGES,
+                    count = total,
+                    limit,
+                    "Historical notify-list replay hit its page bound; older lists wait for the next restart"
+                );
+            }
         }
 
         info!(count = total, "Finished processing historical notify lists");
@@ -517,12 +819,66 @@ trait SubscriptionRecovery: Send + Sync {
         reason = "async_trait adds must_use to the generated future-returning method"
     )]
     async fn resubscribe(&self, since: Timestamp, token: &CancellationToken) -> Result<bool>;
+
+    /// Re-fetch the vanish window after a recovery.
+    ///
+    /// A reconnect is the only replay a vanish published during a relay
+    /// outage will ever get: the live lookback is one hour, and an outage
+    /// that outlasts it swallows the deletion signal unless the longer
+    /// account-deletion window is fetched again here. The default keeps a
+    /// test double a one-liner; the listener's implementation is
+    /// [`NostrListener::fetch_account_deletions`], run off the caller's
+    /// loop so a flood of kind-62 events inside the fetch cannot stall the
+    /// delivery of live notifications — the production implementation
+    /// spawns and returns immediately.
+    async fn refetch_account_deletions(
+        &self,
+        _event_tx: &Sender<(Box<Event>, EventContext)>,
+        _token: &CancellationToken,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl SubscriptionRecovery for NostrListener {
     async fn resubscribe(&self, since: Timestamp, token: &CancellationToken) -> Result<bool> {
         self.subscribe_to_live_events(token, since).await
+    }
+
+    async fn refetch_account_deletions(
+        &self,
+        event_tx: &Sender<(Box<Event>, EventContext)>,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        // The listener cannot run without service keys; if they are somehow
+        // missing here there is nothing to filter against and the next
+        // restart's startup fetch covers the window.
+        let Some(service_keys) = self.state.service_keys.clone() else {
+            return Ok(());
+        };
+        // The hourly refetch must not page and enqueue in-line on the live
+        // loop, or a flood of kind-62 events inside the fetch stalls live
+        // notification delivery for as long as it takes to drain the
+        // window. The fetch runs in its own task on cloned, `Send`-safe
+        // state — everything `fetch_account_deletions` reads lives behind
+        // the shared `Arc<AppState>` — and this method returns immediately.
+        // The task is bounded by the fetch's page cap, and the gate makes
+        // repeated deliveries idempotent, so a task that outlives the next
+        // timer tick only duplicates work the gate collapses.
+        let state = self.state.clone();
+        let event_tx = event_tx.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            let listener = NostrListener::new(state);
+            if let Err(e) = listener
+                .fetch_account_deletions(&event_tx, &service_keys.public_key(), &token)
+                .await
+            {
+                error!("Hourly account-deletion refetch failed: {}", e);
+            }
+        });
+        Ok(())
     }
 }
 
@@ -559,6 +915,10 @@ async fn run_live_loop(
     let mut closed_recovery: Option<ClosedRecovery> = None;
     let mut closed_recovery_attempts = VecDeque::new();
     let mut silence_deadline = Instant::now() + silence_timeout;
+    // A stable connection is the case the reconnect refetch does not cover:
+    // the deadline keeps a rate-denied vanish — left unclaimed by design —
+    // from waiting out the fetch window.
+    let mut vanish_refetch_deadline = Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
 
     loop {
         tokio::select! {
@@ -583,8 +943,26 @@ async fn run_live_loop(
                 {
                     break;
                 }
+                recovery
+                    .refetch_account_deletions(&event_tx, &token)
+                    .await?;
                 recovery_attempted = true;
                 silence_deadline = Instant::now() + silence_timeout;
+                vanish_refetch_deadline = Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
+            }
+
+            _ = tokio::time::sleep_until(vanish_refetch_deadline) => {
+                // While the connection is healthy this is the only replay a
+                // rate-denied or mid-flight-missed vanish ever gets. The
+                // refetch must not page and enqueue in-line on the live
+                // loop — a flood of kind-62 events inside the fetch would
+                // stall live notification delivery — so the production
+                // implementation spawns it and returns immediately.
+                info!("Re-fetching the account-deletion window on the hourly timer");
+                recovery
+                    .refetch_account_deletions(&event_tx, &token)
+                    .await?;
+                vanish_refetch_deadline = Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
             }
 
             res = notifications.recv() => {
@@ -688,6 +1066,9 @@ async fn run_live_loop(
                                         {
                                             break;
                                         }
+                                        recovery
+                                            .refetch_account_deletions(&event_tx, &token)
+                                            .await?;
                                         closed_recovery_attempts.push_back(now);
                                         recovery_attempted = true;
                                         closed_recovery = Some(ClosedRecovery {
@@ -697,6 +1078,8 @@ async fn run_live_loop(
                                             flow_resumed: false,
                                         });
                                         silence_deadline = Instant::now() + silence_timeout;
+                                        vanish_refetch_deadline =
+                                            Instant::now() + ACCOUNT_DELETION_REFETCH_INTERVAL;
                                         continue;
                                     }
                                 }
@@ -760,6 +1143,7 @@ mod tests {
     struct MockRecovery {
         calls: AtomicUsize,
         since: Mutex<Vec<Timestamp>>,
+        refetches: AtomicUsize,
     }
 
     #[async_trait]
@@ -768,6 +1152,15 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.since.lock().expect("since lock").push(since);
             Ok(true)
+        }
+
+        async fn refetch_account_deletions(
+            &self,
+            _event_tx: &Sender<(Box<Event>, EventContext)>,
+            _token: &CancellationToken,
+        ) -> Result<()> {
+            self.refetches.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -926,6 +1319,11 @@ mod tests {
         tokio::task::yield_now().await;
 
         assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recovery.refetches.load(Ordering::SeqCst),
+            1,
+            "a silence recovery must also re-fetch the vanish window: a deletion published during the outage has no other replay"
+        );
         let since = recovery.since.lock().expect("since lock")[0];
         let lookback = Timestamp::now().as_secs() - since.as_secs();
         assert!(
@@ -1035,6 +1433,11 @@ mod tests {
 
         tokio::task::yield_now().await;
         assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recovery.refetches.load(Ordering::SeqCst),
+            1,
+            "a closed-subscription recovery must also re-fetch the vanish window"
+        );
 
         token.cancel();
         loop_handle
@@ -1461,5 +1864,299 @@ mod tests {
         assert!(!is_owned_subscription(&SubscriptionId::new(
             "another-component"
         )));
+    }
+
+    /// Redis for [`startup_replay_runs_notify_lists_before_vanish_requests`]:
+    /// the listener's state carries a pool, and nothing this test does needs
+    /// the connection beyond keeping the state constructible.
+    async fn test_redis_pool() -> Option<crate::redis_store::RedisPool> {
+        let url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let pool = crate::redis_store::create_pool(&url, 5).await.ok()?;
+        let mut conn = pool.get().await.ok()?;
+        let pong: std::result::Result<String, _> = redis::cmd("PING").query_async(&mut *conn).await;
+        drop(conn);
+        pong.ok().map(|_| pool)
+    }
+
+    /// A notify list is replaceable, so the startup replay re-derives every
+    /// user's bells from relay history; a vanish purge removes exactly that
+    /// state. The vanish fetch must therefore run after the notify-list
+    /// replay, or a fresh-Redis startup — where the deletion tombstone the
+    /// notify-list script consults cannot pre-exist, because Redis was wiped
+    /// with everything else — would end with a deleted account's bells
+    /// rebuilt from its own replayed list and from other users' lists naming
+    /// it as a creator.
+    ///
+    /// Runs against a local mock relay seeded with both sides of that
+    /// scenario and asserts the fetch order directly from the event channel.
+    #[test]
+    fn the_pagination_cursor_advances_on_progress() {
+        // A page with new events moves the boundary to its oldest event, so
+        // same-second peers surface on the next page instead of being
+        // skipped by a step below the second.
+        let previous = Timestamp::from(500);
+        let oldest = Timestamp::from(400);
+        assert_eq!(
+            next_page_cursor(Some(previous), oldest, 3, Some(Timestamp::from(100))),
+            Some(oldest)
+        );
+        // The first page has nothing to compare against and always moves.
+        assert_eq!(
+            next_page_cursor(None, oldest, 3, Some(Timestamp::from(100))),
+            Some(oldest)
+        );
+    }
+
+    #[test]
+    fn the_pagination_cursor_steps_below_a_duplicate_boundary() {
+        // NIP-01's `until` is inclusive, so the boundary event of the last
+        // page comes back; the cursor steps below its second and keeps
+        // walking — even when the page was short, because a relay capping a
+        // REQ below the page size may still hold older events.
+        let oldest = Timestamp::from(400);
+        assert_eq!(
+            next_page_cursor(
+                Some(Timestamp::from(500)),
+                oldest,
+                0,
+                Some(Timestamp::from(100))
+            ),
+            Some(Timestamp::from(399))
+        );
+        assert_eq!(
+            next_page_cursor(None, oldest, 0, Some(Timestamp::from(100))),
+            Some(Timestamp::from(399))
+        );
+    }
+
+    #[test]
+    fn the_pagination_cursor_stops_when_it_cannot_advance() {
+        // A boundary that does not move below the previous cursor means the
+        // relay is answering every query identically — `until` is being
+        // ignored — and the walk must stop or it would spin forever. The
+        // first no-progress page still steps (500 -> 499); the spin shows up
+        // on the next page, when a relay that ignores the new cursor
+        // re-serves the same events and the step lands on the cursor it
+        // already had. A progress page whose oldest event sits at or above
+        // the previous boundary — a nondeterministic relay re-serving the
+        // same window — stops the same way.
+        assert_eq!(
+            next_page_cursor(
+                Some(Timestamp::from(500)),
+                Timestamp::from(500),
+                0,
+                Some(Timestamp::from(100))
+            ),
+            Some(Timestamp::from(499)),
+            "the first no-progress page steps below the boundary"
+        );
+        assert_eq!(
+            next_page_cursor(
+                Some(Timestamp::from(499)),
+                Timestamp::from(500),
+                0,
+                Some(Timestamp::from(100))
+            ),
+            None,
+            "a relay re-serving the same events for a stepped cursor stops the walk"
+        );
+        assert_eq!(
+            next_page_cursor(
+                Some(Timestamp::from(400)),
+                Timestamp::from(500),
+                2,
+                Some(Timestamp::from(100))
+            ),
+            None,
+            "a page whose events sit above the previous cursor stops the walk"
+        );
+        // The same floor holds for the since-less notify-list walk.
+        assert_eq!(
+            next_page_cursor(Some(Timestamp::from(499)), Timestamp::from(500), 0, None),
+            None
+        );
+    }
+
+    #[test]
+    fn the_pagination_cursor_stops_at_the_window_floor() {
+        // A bounded walk ends when the boundary would cross below `since` —
+        // the floor second itself is still fetchable — and the notify-list
+        // rebuild passes no floor, walking to the relay's last matching
+        // page instead.
+        assert_eq!(
+            next_page_cursor(
+                Some(Timestamp::from(500)),
+                Timestamp::from(400),
+                0,
+                Some(Timestamp::from(400))
+            ),
+            None,
+            "stepping below the window floor ends the walk"
+        );
+        assert_eq!(
+            next_page_cursor(
+                Some(Timestamp::from(500)),
+                Timestamp::from(400),
+                1,
+                Some(Timestamp::from(400))
+            ),
+            Some(Timestamp::from(400)),
+            "a progress page ending exactly at the window floor still advances to it"
+        );
+        assert_eq!(
+            next_page_cursor(Some(Timestamp::from(500)), Timestamp::from(400), 0, None),
+            Some(Timestamp::from(399))
+        );
+    }
+
+    /// A relay that answers a REQ with fewer events than the page size may
+    /// still hold older events, so a short page is not an exit: the walk
+    /// pages backward with an inclusive `until` cursor and reaches every
+    /// vanish in the window, across page boundaries.
+    #[tokio::test]
+    async fn startup_replay_runs_notify_lists_before_vanish_requests() {
+        use nostr_relay_builder::prelude::{LocalRelay, MemoryDatabase, RelayBuilder};
+
+        let Some(pool) = test_redis_pool().await else {
+            println!("Skipping test: Redis not available");
+            return;
+        };
+
+        let user = Keys::generate();
+        let creator = Keys::generate();
+        let bell = |subscriber: &Keys, creator: &PublicKey, created_at: Timestamp| {
+            EventBuilder::new(Kind::from(KIND_NOTIFY_LIST), "")
+                .tag(Tag::identifier(crate::event_handler::NOTIFY_LIST_D_TAG))
+                .tag(Tag::public_key(*creator))
+                .custom_created_at(created_at)
+                .sign_with_keys(subscriber)
+                .unwrap()
+        };
+
+        // The deleted account's own bell list, another user's list naming the
+        // deleted account as a creator, and three vanish requests published
+        // at different instants: with a page size of two, the walk needs a
+        // boundary page and a duplicate-boundary step to reach the oldest
+        // one, so a relay that answers a REQ with fewer events than the
+        // page size — or its newest events only — cannot hide the older
+        // deletions.
+        let own_list = bell(&user, &creator.public_key(), Timestamp::now() - 120);
+        let other = Keys::generate();
+        let naming_list = bell(&other, &user.public_key(), Timestamp::now() - 90);
+        let vanish = |at: Timestamp| {
+            EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account")
+                .tag(Tag::parse(["relay", "ALL_RELAYS"]).unwrap())
+                .custom_created_at(at)
+                .sign_with_keys(&user)
+                .unwrap()
+        };
+        let oldest_vanish = vanish(Timestamp::now() - 90);
+        let older_vanish = vanish(Timestamp::now() - 60);
+        let newer_vanish = vanish(Timestamp::now());
+
+        // `MemoryDatabase::default()` is only an id tracker; the relay needs a
+        // full store for REQ to see the seeded events.
+        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        for event in [
+            &own_list,
+            &naming_list,
+            &oldest_vanish,
+            &older_vanish,
+            &newer_vanish,
+        ] {
+            database.save_event(event).await.expect("seed relay event");
+        }
+
+        let relay = LocalRelay::new(RelayBuilder::default().database(database.clone()));
+        relay.run().await.expect("mock relay starts");
+        let relay_url = relay.url().await;
+
+        let nostr_client = Client::default();
+        nostr_client
+            .add_relay(relay_url.clone())
+            .await
+            .expect("add mock relay");
+        nostr_client.connect().await;
+        nostr_client
+            .wait_for_connection(Duration::from_secs(10))
+            .await;
+
+        let mut settings = crate::config::Settings::new().expect("default settings");
+        settings.nostr.relay_url = relay_url.to_string();
+        // A page size of two against three seeded vanish requests forces the
+        // walk to page: the second page re-offers the first page's oldest
+        // event across the inclusive `until` boundary, and only the step
+        // below it reaches the oldest deletion.
+        settings.service.account_deletion_history_limit = 2;
+        // The vanish gate's global hourly budget is shared Redis state; this
+        // test routes real vanish events and must not race the rest of the
+        // suite for it.
+        settings.service.account_purge_max_per_hour = 100_000;
+        let state = Arc::new(crate::state::AppState {
+            settings,
+            redis_pool: pool,
+            fcm_client: Arc::new(crate::fcm_sender::FcmClient::new_with_impl(Box::new(
+                crate::fcm_sender::MockFcmSender::new(),
+            ))),
+            service_keys: Some(Keys::generate()),
+            crypto_service: None,
+            nostr_client: Arc::new(nostr_client),
+            profile_client: Arc::new(Client::default()),
+            mention_parser_service: None,
+        });
+        let listener = NostrListener::new(state);
+        let service_pubkey = Keys::generate().public_key();
+
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let token = CancellationToken::new();
+        listener
+            .process_historical_events(&event_tx, &service_pubkey, &token)
+            .await
+            .expect("historical replay");
+        drop(event_tx);
+        relay.shutdown();
+
+        let mut saw_list = false;
+        let mut vanish_count = 0usize;
+        let mut saw_older_vanish = false;
+        let mut saw_oldest_vanish = false;
+        while let Some((event, _context)) = event_rx.recv().await {
+            match event.kind.as_u16() {
+                KIND_NOTIFY_LIST => {
+                    saw_list = true;
+                    assert!(
+                        vanish_count == 0,
+                        "a notify list was replayed after the vanish fetch"
+                    );
+                }
+                KIND_ACCOUNT_DELETE => {
+                    vanish_count += 1;
+                    if event.created_at == older_vanish.created_at {
+                        saw_older_vanish = true;
+                    }
+                    if event.created_at == oldest_vanish.created_at {
+                        saw_oldest_vanish = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_list, "the notify-list replay must have run");
+        assert_eq!(
+            vanish_count, 3,
+            "the vanish fetch must have run and reached every page"
+        );
+        assert!(
+            saw_older_vanish,
+            "the vanish fetch must page past the relay's newest events; a relay that caps a REQ to its newest N would otherwise hide the older deletion"
+        );
+        assert!(
+            saw_oldest_vanish,
+            "the vanish fetch must step below a duplicate page boundary; the inclusive `until` cursor would otherwise strand the oldest deletion"
+        );
     }
 }
