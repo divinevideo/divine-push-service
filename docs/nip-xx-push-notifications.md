@@ -246,9 +246,9 @@ ticket:
 
 Each list replaces the stored one only when the snapshot carries it: an omitted
 key (or `null`) leaves it unchanged, and an explicit `[]` clears it. Each list
-is ordered on its own by `created_at`, with the lower event id winning a tie. A
-revoked list with a malformed entry is not stored. See the service's developer
-guide for limits and delivery rules.
+is ordered on its own by `created_at`, with the lower event id winning a tie.
+Malformed entries are dropped from either list without failing the rest of the
+snapshot. See the service's developer guide for limits and delivery rules.
 
 ### Author subscriptions (kind 30000)
 
