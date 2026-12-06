@@ -484,10 +484,11 @@ fn build_apns_config(payload: &FcmPayload) -> Option<serde_json::Value> {
     }))
 }
 
-/// APNs headers for one push, including the coalescing collapse id when set.
+/// APNs headers for one push, including the collapse id when set.
 ///
-/// `apns-collapse-id` is capped at 64 bytes by Apple; the caller derives a
-/// 32-character digest, so the limit holds with room to spare.
+/// `apns-collapse-id` is capped at 64 bytes by Apple. Callers derive either a
+/// 32-character like/repost group digest or a 43-character contact-message
+/// pseudonym, so the limit holds.
 fn apns_headers(payload: &FcmPayload, push_type: &str, priority: &str) -> serde_json::Value {
     let mut headers = serde_json::Map::new();
     headers.insert(

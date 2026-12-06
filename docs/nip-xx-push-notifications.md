@@ -226,6 +226,30 @@ An empty `kinds` array disables all notifications. Services SHOULD define sensib
 pushes. Missing values read as `false`; the event-kind list never implies
 campaign consent.
 
+A service MAY gate direct-message alerts on per-contact push tickets. In this
+service the content then also carries two lists of ticket hashes, each the
+unpadded base64url encoding of the first 16 bytes of SHA-256 over a 32-byte
+ticket:
+
+```json
+{
+  "kinds": [1059],
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
+```
+
+- `dmTicketHashes` lists the tickets the account has issued; a DM alert is sent
+  only for a ticket in it.
+- `dmTicketRevokedHashes` lists revoked tickets. A revoked hash never alerts,
+  even while it is still listed in `dmTicketHashes`.
+
+Each list replaces the stored one only when the snapshot carries it: an omitted
+key (or `null`) leaves it unchanged, and an explicit `[]` clears it. Each list
+is ordered on its own by `created_at`, with the lower event id winning a tie. A
+revoked list with a malformed entry is not stored. See the service's developer
+guide for limits and delivery rules.
+
 ### Author subscriptions (kind 30000)
 
 Every trigger described so far is *someone acted on your content*, resolved from
