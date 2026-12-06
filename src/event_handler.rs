@@ -1336,17 +1336,6 @@ pub enum DirectMessageKind {
     Contact(crate::dm_ticket::PushTicket),
 }
 
-impl DirectMessageKind {
-    /// Bounded metric label: the wire `messageType`.
-    pub fn metric_label(&self) -> &'static str {
-        match self {
-            Self::ModerationNotice => "moderation_notice",
-            Self::ReportOutcome => "report_outcome",
-            Self::Contact(_) => "direct_message",
-        }
-    }
-}
-
 /// The derived, log-unsafe identifiers of one contact message. Deliberately
 /// not `Debug`: neither value may reach a log or trace.
 struct ContactContext {
