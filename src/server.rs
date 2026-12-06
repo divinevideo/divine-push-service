@@ -289,8 +289,9 @@ async fn direct_message(
     Json(request): Json<DirectMessageRequest>,
 ) -> Response {
     let message_type = request.message_type.label();
-    // The relay token is scoped to contact alerts. Any other type is refused
-    // before validation, exactly as a wrong token would be.
+    // The relay token is scoped to contact alerts. Any other parsed type is
+    // refused before its fields are validated, with the same response as a
+    // wrong token. A body that does not parse was already rejected.
     if caller == DirectMessageCaller::Relay
         && !matches!(request.message_type, DirectMessageType::DirectMessage)
     {

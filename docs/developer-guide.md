@@ -147,9 +147,11 @@ Trusted senders request a generic direct-message push with
 | `NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN` | Every `messageType`, and `/internal/v1/activity` | Moderation and support tooling |
 | `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN` (optional) | `direct_message` only | The Divine relay's contact-DM alerts |
 
-- A request bearing the relay token with any other `messageType` gets the same
-  `401 {"error":"Unauthorized"}` as a wrong token, before the request is
-  validated or anything is delivered.
+- A request bearing the relay token whose body parses with any other
+  `messageType` gets the same `401 {"error":"Unauthorized"}` as a wrong token,
+  before its fields are validated or anything is delivered. A body that does
+  not parse is rejected by the JSON extractor first, as with the internal
+  token.
 - If the relay token is unset, nothing changes: the internal token is still
   accepted for `direct_message`, so single-token setups keep working. Giving
   the relay its own token limits what a leaked relay credential can send.
