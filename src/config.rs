@@ -702,10 +702,12 @@ fn default_token_max_age() -> i64 {
 pub struct ServerSettings {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
-    /// Bearer token for trusted internal notification requests, accepted for
-    /// every internal endpoint and every direct-message type.
+    /// Bearer token for trusted internal requests: every direct-message type,
+    /// and the only token `/internal/v1/activity` accepts.
     ///
-    /// The internal endpoint is unavailable when neither token is set.
+    /// The direct-message hook is unavailable when neither this nor
+    /// `relay_notify_token` is set; the activity endpoint is unavailable
+    /// whenever this one is unset.
     #[serde(default)]
     pub internal_api_token: Option<String>,
     /// Bearer token scoped to the relay's contact-DM alerts: accepted on the
