@@ -545,11 +545,6 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
             crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
         )
     });
-    // A revoked list with a malformed entry is not stored at all. Dropping
-    // the entry and storing the rest would delete that entry's tombstone, so
-    // a client encoding error could un-revoke a contact. Its valid entries
-    // still remove their hashes from this snapshot's registered list above.
-    let revoked_to_store = revoked.as_ref().filter(|set| set.invalid == 0);
 
     // As with other device controls, a far-future timestamp cannot pin the
     // version forever and prevent the owner from withdrawing consent.
@@ -567,7 +562,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         &prefs,
         payload.campaigns_enabled,
         registered.as_ref().map(|set| set.hashes.as_slice()),
-        revoked_to_store.map(|set| set.hashes.as_slice()),
+        revoked.as_ref().map(|set| set.hashes.as_slice()),
     )
     .await?;
     if let Some(registered) = registered.as_ref().filter(|_| written.dm_ticket_hashes) {
@@ -578,19 +573,16 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
             crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
         }
     }
-    if let Some(revoked) = revoked_to_store.filter(|_| written.dm_ticket_revoked_hashes) {
+    if let Some(revoked) = revoked
+        .as_ref()
+        .filter(|_| written.dm_ticket_revoked_hashes)
+    {
         if revoked.overflow > 0 {
             crate::metrics::dm_ticket_hashes_dropped("revoked_overflow", revoked.overflow as u64);
         }
-    }
-    // A refused revoked list has no version of its own, so it is counted when
-    // the rest of the snapshot applied: once per newest snapshot, not per
-    // replay.
-    if let Some(revoked) = revoked
-        .as_ref()
-        .filter(|set| set.invalid > 0 && written.preferences)
-    {
-        crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
+        if revoked.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
+        }
     }
     if written.any() {
         info!(
@@ -10711,49 +10703,6 @@ mod tests {
 
             assert!(fixture.mock.get_sent_messages().is_empty());
             assert_eq!(fixture.contact_budget().await, 0);
-        }
-
-        #[tokio::test]
-        async fn a_revoked_list_with_a_malformed_entry_keeps_stored_tombstones() {
-            let fixture = Fixture::new().await;
-            let (first, second) = (ticket(1), ticket(2));
-            fixture
-                .publish(vec![1059], vec![hash_of(&second)], vec![hash_of(&first)])
-                .await;
-            let both = [hash_of(&first), hash_of(&second)];
-
-            // A padded spelling of the stored tombstone is the only entry.
-            let rendered = rendered_metrics(fixture.apply(serde_json::json!({
-                "kinds": [1059],
-                "dmTicketHashes": both,
-                "dmTicketRevokedHashes": [format!("{}==", hash_of(&first))],
-            })))
-            .await;
-            assert!(
-                rendered
-                    .contains(r#"push_dm_ticket_hashes_dropped_total{reason="revoked_invalid"} 1"#),
-                "{rendered}"
-            );
-            fixture.send(20_231, contact(&first)).await.unwrap();
-            assert!(
-                fixture.mock.get_sent_messages().is_empty(),
-                "the stored tombstone still vetoes the re-listed ticket"
-            );
-            fixture.send(20_232, contact(&second)).await.unwrap();
-            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
-
-            // A malformed entry beside a valid new revocation: nothing is
-            // stored, but the valid entry still drops its own registration.
-            fixture
-                .apply(serde_json::json!({
-                    "kinds": [1059],
-                    "dmTicketHashes": both,
-                    "dmTicketRevokedHashes": [hash_of(&second), 7],
-                }))
-                .await;
-            fixture.send(20_233, contact(&first)).await.unwrap();
-            fixture.send(20_234, contact(&second)).await.unwrap();
-            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
         }
 
         #[tokio::test]
