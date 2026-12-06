@@ -172,7 +172,9 @@ pub async fn all_registered_pubkeys(pool: &RedisPool) -> Result<Vec<String>> {
 /// True when `recipient` has registered `ticket_hash` and not revoked it.
 ///
 /// Read-only, so a made-up ticket leaves no state behind. Delivery checks
-/// again in [`direct_message_tokens`], in the same snapshot as consent.
+/// again in [`direct_message_tokens`], in the same snapshot as consent, and
+/// immediately before the provider request in
+/// [`crate::notification_delivery::validate_contact_reservation`].
 pub(crate) async fn contact_ticket_allowed(
     pool: &RedisPool,
     recipient: &PublicKey,

@@ -2394,6 +2394,7 @@ async fn send_notification_trigger_to_user(
                 &work_identity,
                 &contact.pseudonym,
                 Some(visit_generation),
+                &contact.ticket_hash,
             )
             .await?
             {
@@ -10526,6 +10527,70 @@ mod tests {
                 1,
                 "and is not charged twice"
             );
+        }
+
+        #[tokio::test]
+        async fn a_ticket_change_after_the_reservation_stops_the_push() {
+            use crate::notification_delivery::{
+                reserve_contact_message, validate_contact_reservation, ContactDecision,
+                ContactLimits,
+            };
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first, &second]).await;
+            let pool = &fixture.state.redis_pool;
+            let owner = fixture.owner();
+            let limits = ContactLimits {
+                hourly_cap: 60,
+                window_secs: 30,
+            };
+            let reserve = |seed: u64, ticket: &str| {
+                let pseudonym = crate::dm_ticket::collapse_id(
+                    SECRET.as_bytes(),
+                    &owner,
+                    &crate::dm_ticket::PushTicket::parse(ticket).unwrap().hash(),
+                );
+                let identity = format!("event:{}", test_event_id(seed));
+                async move {
+                    let decision =
+                        reserve_contact_message(pool, &owner, &identity, &pseudonym, None, limits)
+                            .await
+                            .unwrap();
+                    assert_eq!(decision, ContactDecision::Allowed);
+                    (identity, pseudonym)
+                }
+            };
+            let validate = |(identity, pseudonym): &(String, String), ticket: &str| {
+                let hash = hash_of(ticket);
+                let (identity, pseudonym) = (identity.clone(), pseudonym.clone());
+                async move {
+                    validate_contact_reservation(pool, &owner, &identity, &pseudonym, None, &hash)
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let first_reservation = reserve(20_221, &first).await;
+            let second_reservation = reserve(20_222, &second).await;
+            assert!(validate(&first_reservation, &first).await);
+            assert!(validate(&second_reservation, &second).await);
+
+            // A tombstone vetoes the still-registered first ticket, and a new
+            // list drops the second ticket's registration.
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+            assert!(!validate(&first_reservation, &first).await);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketHashes": [hash_of(&first)],
+                }))
+                .await;
+            assert!(!validate(&second_reservation, &second).await);
         }
 
         #[tokio::test]
