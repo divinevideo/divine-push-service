@@ -119,9 +119,23 @@ impl DirectMessageType {
 }
 
 /// The raw ticket string, kept out of `Debug` output.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct RedactedTicket(String);
+///
+/// Any JSON value is accepted here and a non-string one is kept as `None`, so
+/// it gets the same static `400` as a malformed string rather than a body
+/// rejection that would quote the value.
+struct RedactedTicket(Option<String>);
+
+impl<'de> Deserialize<'de> for RedactedTicket {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Self(match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(ticket) => Some(ticket),
+            _ => None,
+        }))
+    }
+}
 
 impl std::fmt::Debug for RedactedTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -138,11 +152,12 @@ fn direct_message_kind(
     match (message_type, ticket) {
         (DirectMessageType::ModerationNotice, None) => Ok(DirectMessageKind::ModerationNotice),
         (DirectMessageType::ReportOutcome, None) => Ok(DirectMessageKind::ReportOutcome),
-        (DirectMessageType::DirectMessage, Some(ticket)) => {
-            crate::dm_ticket::PushTicket::parse(&ticket.0)
-                .map(DirectMessageKind::Contact)
-                .ok_or("Invalid ticket")
-        }
+        (DirectMessageType::DirectMessage, Some(ticket)) => ticket
+            .0
+            .as_deref()
+            .and_then(crate::dm_ticket::PushTicket::parse)
+            .map(DirectMessageKind::Contact)
+            .ok_or("Invalid ticket"),
         (DirectMessageType::DirectMessage, None) => Err("direct_message requires a ticket"),
         (DirectMessageType::ModerationNotice | DirectMessageType::ReportOutcome, Some(_)) => {
             Err("Only direct_message accepts a ticket")
@@ -912,6 +927,10 @@ mod tests {
         if let Some(ticket) = ticket {
             request["ticket"] = ticket.into();
         }
+        post_request(state, &request).await
+    }
+
+    async fn post_request(state: ServerState, request: &serde_json::Value) -> (StatusCode, String) {
         let response = router(state)
             .oneshot(direct_message_request(
                 Some("test-token"),
@@ -983,6 +1002,29 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(ticket.is_empty() || !body.to_lowercase().contains(&ticket.to_lowercase()));
+        }
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_non_string_ticket_gets_the_static_400_without_echoing_it() {
+        let delivery = Arc::new(MockDelivery::default());
+        for ticket in [
+            serde_json::json!(12345),
+            serde_json::json!(true),
+            serde_json::json!(1.5),
+            serde_json::json!(["ab".repeat(32)]),
+            serde_json::json!({ "value": 12345 }),
+        ] {
+            let request = serde_json::json!({
+                "eventId": "1".repeat(64),
+                "recipientPubkey": nostr_sdk::Keys::generate().public_key().to_hex(),
+                "messageType": "direct_message",
+                "ticket": ticket,
+            });
+            let (status, body) = post_request(contact_state(delivery.clone()), &request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{ticket}");
+            assert!(!body.contains("12345") && !body.contains("abab"), "{body}");
         }
         assert_eq!(delivery.calls.load(Ordering::Relaxed), 0);
     }
