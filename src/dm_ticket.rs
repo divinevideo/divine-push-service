@@ -163,7 +163,8 @@ pub fn registered_hashes(active: &[String], revoked: &[String], max: usize) -> R
 ///
 /// Only a JSON array counts as present. A missing key, `null` or any other
 /// value reads as `None`, which the preferences handler treats as "unchanged",
-/// so a malformed revoked list can never wipe stored tombstones.
+/// so a revoked value that is not a list can never wipe stored tombstones. An
+/// array is a list even when its entries are malformed.
 ///
 /// A typed `Vec<String>` would make serde quote an offending entry in its
 /// error, and the preferences handler logs that error. A non-string entry
