@@ -484,10 +484,11 @@ fn build_apns_config(payload: &FcmPayload) -> Option<serde_json::Value> {
     }))
 }
 
-/// APNs headers for one push, including the coalescing collapse id when set.
+/// APNs headers for one push, including the collapse id when set.
 ///
-/// `apns-collapse-id` is capped at 64 bytes by Apple; the caller derives a
-/// 32-character digest, so the limit holds with room to spare.
+/// `apns-collapse-id` is capped at 64 bytes by Apple. Callers derive either a
+/// 32-character like/repost group digest or a 43-character contact-message
+/// pseudonym, so the limit holds.
 fn apns_headers(payload: &FcmPayload, push_type: &str, priority: &str) -> serde_json::Value {
     let mut headers = serde_json::Map::new();
     headers.insert(
@@ -1540,6 +1541,84 @@ mod tests {
             apns: None,
             collapse_key: None,
         }
+    }
+
+    #[tokio::test]
+    async fn serialized_contact_message_carries_only_generic_fields_and_the_pseudonym_collapse() {
+        let (client, captured) = stub_fcm(200, &[], r#"{"name":"projects/test/messages/1"}"#).await;
+        let recipient = nostr_sdk::Keys::generate().public_key();
+        let ticket = "ab".repeat(32);
+        let hash = crate::dm_ticket::PushTicket::parse(&ticket).unwrap().hash();
+        let pseudonym = crate::dm_ticket::collapse_id(b"synthetic-secret", &recipient, &hash);
+        let mut payload = crate::event_handler::create_direct_message_payload(
+            nostr_sdk::EventId::all_zeros(),
+            &recipient,
+        );
+        payload.collapse_key = Some(pseudonym.clone());
+        crate::notification_delivery::immediate_delivery(&mut payload);
+        client
+            .send_single("synthetic-device", payload)
+            .await
+            .unwrap();
+
+        let requests = captured.lock().unwrap();
+        let serialized = requests[0].0.to_string();
+        assert!(!serialized.contains(&ticket));
+        assert!(!serialized.contains(&hash.encoded()));
+        let message = &requests[0].0["message"];
+        let keys = |value: &serde_json::Value| {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let application = [
+            "deliveryTtlSeconds",
+            "eventId",
+            "eventKind",
+            "receiverNpub",
+            "receiverPubkey",
+            "type",
+        ];
+        let mut data_fields: Vec<String> = application
+            .iter()
+            .chain(&["body", "title"])
+            .map(|key| key.to_string())
+            .collect();
+        data_fields.sort();
+        assert_eq!(keys(&message["data"]), data_fields);
+        assert_eq!(message["data"]["type"], "directMessage");
+        assert_eq!(message["data"]["title"], "New message");
+        assert_eq!(message["data"]["body"], "You have a new message");
+        assert_eq!(message["data"]["deliveryTtlSeconds"], "0");
+        assert!(message.get("notification").is_none());
+
+        let mut apns_fields: Vec<String> = application
+            .iter()
+            .chain(&["aps"])
+            .map(|key| key.to_string())
+            .collect();
+        apns_fields.sort();
+        assert_eq!(keys(&message["apns"]["payload"]), apns_fields);
+        assert_eq!(
+            message["apns"]["payload"]["aps"],
+            serde_json::json!({
+                "alert": {"title": "New message", "body": "You have a new message"},
+                "mutable-content": 1,
+            })
+        );
+        assert_eq!(
+            message["apns"]["headers"],
+            serde_json::json!({
+                "apns-push-type": "alert",
+                "apns-priority": "10",
+                "apns-expiration": "0",
+                "apns-collapse-id": pseudonym,
+            })
+        );
+        assert_eq!(
+            message["android"],
+            serde_json::json!({"priority": "high", "collapse_key": pseudonym, "ttl": "0s"})
+        );
     }
 
     #[tokio::test]

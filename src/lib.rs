@@ -7,6 +7,7 @@ pub mod cleanup_service;
 pub mod coalesce;
 pub mod config;
 pub mod crypto;
+pub mod dm_ticket;
 pub mod error;
 pub mod event_handler;
 pub mod fcm_sender;

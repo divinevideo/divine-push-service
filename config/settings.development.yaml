@@ -85,6 +85,17 @@ notification:
 server:
   listen_addr: "0.0.0.0:8000"
   # Set via NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN to enable trusted push hooks.
+  # Optional relay credential, accepted only for direct_message requests:
+  # NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN.
+
+dm:
+  # DM alerts from contacts holding the recipient's push ticket (`direct_message`
+  # on the internal hook). Env override: NOSTR_PUSH__DM__<FIELD>.
+  contact_enabled: false
+  # The collapse secret is never stored here. Set NOSTR_PUSH__DM__COLLAPSE_SECRET
+  # (at least 32 bytes); contact alerts are refused while it is unset.
+  contact_hourly_cap: 60   # Contact alerts per recipient per rolling hour
+  contact_window_secs: 30  # One decision per recipient and ticket (at most 86400)
 
 campaign_delivery:
   enabled: false  # Off until the Access service token is configured

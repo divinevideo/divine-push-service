@@ -134,12 +134,35 @@ When the triggering event is not addressable and carries no addressable referenc
 
 DM pushes bypass the nonurgent two-push allowance and six-hour gap. They retain
 preferences, presence, timezone/quiet-hour checks, replay deduplication and visit
-fencing, and share the five-per-hour/twenty-per-day guardrails with other pushes.
+fencing. Moderation notices and report outcomes share the
+five-per-hour/twenty-per-day guardrails with other pushes; contact messages
+(`direct_message`, below) have their own guardrail and neither spend nor are
+limited by the shared one.
 
 Trusted senders request a generic direct-message push with
-`POST /internal/v1/direct-message` and the bearer token configured through
-`NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN`. The endpoint is unavailable when the
-token is unset.
+`POST /internal/v1/direct-message` and a bearer token. Two tokens are accepted:
+
+| Token | Accepted for | Typical caller |
+|---|---|---|
+| `NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN` | Every `messageType`, and `/internal/v1/activity` | Moderation and support tooling |
+| `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN` (optional) | `direct_message` only | The Divine relay's contact-DM alerts |
+
+- A request bearing the relay token whose body parses with any other
+  `messageType` gets the same `401 {"error":"Unauthorized"}` as a wrong token,
+  before its fields are validated or anything is delivered. A body that does
+  not parse is rejected by the JSON extractor first, as with the internal
+  token.
+- If the relay token is unset, nothing changes: the internal token is still
+  accepted for `direct_message`, so single-token setups keep working. Giving
+  the relay its own token limits what a leaked relay credential can send.
+- The relay token must differ from the internal token (startup fails
+  otherwise), since a shared value would authenticate with full scope. It must
+  also have no surrounding whitespace: trailing whitespace never arrives in a
+  header, so such a token would get `401` on every request, and leading
+  whitespace is refused as the same kind of mistake.
+- Both tokens are compared in constant time and never logged; `Debug` output of
+  the server settings redacts them.
+- The endpoint is unavailable (`503`) only when neither token is set.
 
 ```json
 {
@@ -149,16 +172,101 @@ token is unset.
 }
 ```
 
-`messageType` accepts `moderation_notice` and `report_outcome`. This explicit
-classification is the reason the hook can trigger a message push while the raw
-kind-1059 relay stream cannot. The event id supplies replay deduplication; none
-of the request fields add sender or content metadata to the FCM payload.
+`messageType` accepts `moderation_notice`, `report_outcome` and
+`direct_message`. This explicit classification is the reason the hook can
+trigger a message push while the raw kind-1059 relay stream cannot. The event id
+supplies replay deduplication; none of the request fields add sender or content
+metadata to the FCM payload.
 
-This initial contract covers automated moderation notices and report outcomes.
-Manual moderator replies and automated community warnings remain outside the
-classified hook until their message classes are added to both services.
+`direct_message` requires a `ticket`, and the other types reject one. A missing,
+unexpected or malformed ticket is a `400` whose body never echoes the value.
 
-Both message types require explicit account opt-in and a capable device.
+```json
+{
+  "eventId": "<gift-wrap event id>",
+  "recipientPubkey": "<recipient hex pubkey>",
+  "messageType": "direct_message",
+  "ticket": "<64 lowercase hex characters>"
+}
+```
+
+#### Contact messages and push tickets
+
+A person is alerted to a DM only from a contact holding a push ticket they
+issued. The recipient's app registers hashes of its issued tickets in the
+encrypted kind-3083 preferences (see [User Preferences](#user-preferences)). A
+`direct_message` delivers only when all of these hold:
+
+- the rollout switch `NOSTR_PUSH__DM__CONTACT_ENABLED` is on (default `false`);
+- `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set, at least 32 bytes (the raw ticket
+  hash is never used in its place; a shorter secret fails startup);
+- the explicit 1059 consent and `directMessageRouting` device gates below pass;
+- the ticket's hash is in the recipient's registered set and not in their
+  revoked set. This is checked before any delivery state is written, so a
+  made-up ticket leaves nothing behind, and again in the same Redis snapshot as
+  consent.
+
+The ticket hash is the unpadded base64url encoding of the first 16 bytes of
+SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
+client pins the same vectors: ticket `"0"*64` hashes to
+`Zmh6rfhivXdsj8GLjp-OIA`, and `"ab"*32` to `mi2y4j8VBM0FZgZVOsBJxQ`.
+
+Any other outcome returns the hook's normal `204`, the same status as a
+delivered push, so the status alone does not reveal the recipient's tickets.
+Timing still can: only a registered ticket goes on to delivery, which takes
+longer and can return `5xx` during a provider failure. The caller must not
+pass this hook's status or latency back to the sender. The refusal is counted on
+`push_delivery_policy_total` as `dm_contact_disabled` (switch off),
+`dm_contact_unconfigured` (secret unset) or `dm_ticket_rejected` (unknown or
+revoked ticket). The ticket is checked in the same Redis snapshot as consent and
+device capability, both before the delivery claim and again before the budget
+is reserved, and once more with the reservation immediately before the provider
+request, so a revocation applied before that last check stops the push.
+
+The delivery claim on event id and recipient is taken after the registration
+check but before the per-ticket window and cap decision, and a coalesced or
+capped wrap keeps it. The caller must therefore forward a `direct_message` only
+after checking that the requester created that wrap.
+
+Contact messages are their own delivery class:
+
+- **Guardrail:** 60 per rolling hour per recipient
+  (`NOSTR_PUSH__DM__CONTACT_HOURLY_CAP`), outside the shared five/twenty
+  budget. The 61st is dropped and counted as `dm_contact_capped`.
+- **Decision window:** one decision per recipient and ticket every 30 seconds
+  (`NOSTR_PUSH__DM__CONTACT_WINDOW_SECS`, at most 86400; a longer window
+  fails startup). The first wrap owns the window; a
+  different wrap on the same ticket inside it is coalesced (`dm_coalesced`).
+  Separate tickets for one contact occupy separate windows.
+- **Retries:** after a confirmed all-token retryable FCM failure the claim is
+  released and the hook returns `5xx`. A retry of the owning wrap resumes its
+  decision without charging the budget again, and counts in the hour it is
+  sent: a retry of a reservation more than an hour old must still fit the
+  hourly guardrail. The retry re-opens its window,
+  or restarts it if it is still open, so a different wrap still cannot push
+  within 30 seconds of the retry's push.
+  Ambiguous sends keep the claim, as for every other push.
+- **Collapse:** the push carries a transport collapse identity, mapped to
+  `android.collapse_key` and `apns-collapse-id`: the unpadded base64url
+  HMAC-SHA256 of the 32 recipient bytes followed by the 16 hash bytes, keyed by
+  the collapse secret. The provider sees a stable pseudonym only while the
+  secret is unchanged. Collapse is best-effort: FCM keeps up to four pending
+  collapse keys per token, so server-side coalescing is the guarantee.
+- **Payload:** identical to the moderation payload (`type: directMessage`,
+  generic "New message" / "You have a new message"), with no sender, ticket or
+  hash.
+
+No ticket, hash or collapse pseudonym is written to logs, traces or metric
+labels. `push_internal_dm_requests_total` carries a bounded `message_type`
+label (`moderation_notice`, `report_outcome`, `direct_message`, or `unknown`
+when the request was refused before its body was read).
+
+The contract covers automated moderation notices, report outcomes, and contact
+messages authorized by a push ticket. Manual moderator replies and automated
+community warnings remain outside the classified hook until their message
+classes are added to both services.
+
+Every message type requires explicit account opt-in and a capable device.
 The recipient's stored kind-3083 preference list must include kind `1059`. Each receiving
 device must advertise the boolean `"directMessageRouting": true` in its
 encrypted kind-3079 registration alongside `token`. The service checks both
@@ -413,8 +521,46 @@ their atomic replacement script and take no claim.
 Users can optionally send a Kind 3083 event to control which notification types they receive. The decrypted content is:
 
 ```json
-{ "kinds": [1, 7, 16], "campaignsEnabled": false }
+{
+  "kinds": [1, 7, 16, 1059],
+  "campaignsEnabled": false,
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
 ```
+
+`dmTicketHashes` lists the hashes of the push tickets the account has issued
+(see [Contact messages and push tickets](#contact-messages-and-push-tickets)).
+`dmTicketRevokedHashes` is the tombstone list, which mobile only grows,
+newest first. Each is stored as its own Redis set
+(`dm_ticket_hashes:{pubkey}` and `dm_ticket_revoked_hashes:{pubkey}`), and a
+hash in the revoked set never delivers, even while a stale device still lists
+it as active.
+
+Each list replaces its stored set only when the snapshot carries it:
+
+- **Key omitted** (or `null`, or anything other than a JSON array): the stored
+  set is unchanged. Mobile publishes ordinary preference changes, such as
+  toggling likes, without the ticket keys, and those must not drop a
+  registration or a tombstone.
+- **Explicit `[]`**: the stored set is cleared.
+- **A list**: the stored set is replaced by it.
+
+The kind list and each ticket list carry their own version, made of the
+snapshot's `created_at` and event id, with the same ordering rule (newer
+`created_at` wins; within one second the lower event id wins). A list's
+version is compared and advanced only when the snapshot carries that list. So
+a keyless snapshot with a newer
+timestamp cannot cause an older snapshot's tombstones to be discarded, and a
+replayed older snapshot still cannot restore a ticket or remove a tombstone.
+Last writer wins per list; the service does not merge lists.
+
+At most 2000 registered hashes are kept, in the client's order, after
+removing any revoked in the same snapshot. The overflow is dropped and counted
+on `push_dm_ticket_hashes_dropped_total{reason="overflow"}`. At most 2400
+revoked hashes are kept, newest first (`reason="revoked_overflow"`). Malformed
+entries are dropped as `reason="invalid"` or `reason="revoked_invalid"`
+without failing the rest of the snapshot.
 
 These values are notification preference categories, not necessarily trigger event kinds. Category `1` controls comments and mentions triggered by supported kinds such as 1111, 30023, and 34236; it does not enable kind-1 text-note pushes. If no preferences are set, the service uses `[1, 7, 16, 30023, 34236]`. Kind 3 contact lists are not notification triggers in this service.
 
@@ -639,6 +785,13 @@ The canonical registration and removal rules live in the push specification's
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
+| `user_preference_version:{pubkey}` | String | Version of the kind-3083 snapshot whose kind list and campaign consent are stored: its `created_at` zero-padded to 20 digits, followed directly by its event id (no separator) |
+| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences) |
+| `dm_ticket_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
+| `dm_ticket_revoked_hashes:{pubkey}` | Set | Revoked DM ticket hashes (tombstones), replaced by a newer snapshot that carries `dmTicketRevokedHashes`. A hash here never delivers |
+| `dm_ticket_revoked_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_revoked_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
+| `delivery_contact_budget:{pubkey}`, `delivery_contact_generations:{pubkey}` | Sorted Set, Hash | Contact-message reservations (one member per wrap) for the 60-per-hour guardrail, and the visit generation each was reserved under |
+| `delivery_contact_window:{pubkey}:{pseudonym}` | String | The wrap that owns a ticket's 30-second decision window. Keyed by the HMAC pseudonym, never the ticket hash |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
 | `notify_subs_ts:{subscriber}` | String | `created_at:event_id` of the last applied notify list. Guards against out-of-order relay delivery of a replaceable event, and carries the id so a `created_at` tie resolves by NIP-01's lowest-id rule. Exact-id replays apply idempotently for repair. A bare integer written by an earlier build is read as a timestamp with no known id, which only makes the guard more conservative. |
 | `notify_watchers:{creator}` | Set | Subscribers watching this creator. The hot read path walks this set with paged `SSCAN` reads. |
