@@ -8777,6 +8777,33 @@ mod tests {
                 }
             }
 
+            /// Move a wrap's contact reservation `secs` into the past, and
+            /// return the reservation's age afterwards.
+            async fn age_contact_reservation(&self, seed: u64, secs: u64) -> u64 {
+                let key = format!("delivery_contact_budget:{}", self.owner().to_hex());
+                let member = format!("event:{}", test_event_id(seed));
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let (now, _): (u64, u64) =
+                    redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+                if secs > 0 {
+                    let _: () = redis::cmd("ZADD")
+                        .arg(&key)
+                        .arg("XX")
+                        .arg(now - secs)
+                        .arg(&member)
+                        .query_async(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+                let score: f64 = redis::cmd("ZSCORE")
+                    .arg(&key)
+                    .arg(&member)
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                now.saturating_sub(score as u64)
+            }
+
             async fn contact_budget(&self) -> u64 {
                 self.redis_count(
                     "ZCARD",
@@ -9328,6 +9355,53 @@ mod tests {
                 fixture.contact_budget().await,
                 60,
                 "the retry resumes the decision without recharging"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_moved_into_a_full_hour_is_capped() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_211, contact(&first)).await.is_err());
+            // The failed reservation is 90 minutes old, and the current hour
+            // already holds the cap.
+            fixture.age_contact_reservation(20_211, 5_400).await;
+            fixture.seed_contact_budget(60).await;
+            fixture.mock.clear();
+
+            fixture.send(20_211, contact(&first)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "the retry would be the 61st contact push this hour"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_counts_in_the_hour_it_is_sent() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_212, contact(&first)).await.is_err());
+            fixture.age_contact_reservation(20_212, 3_000).await;
+            fixture.mock.clear();
+
+            fixture.send(20_212, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let age = fixture.age_contact_reservation(20_212, 0).await;
+            assert!(age < 60, "the retried push is counted from now, age {age}");
+            assert_eq!(
+                fixture.contact_budget().await,
+                1,
+                "and is not charged twice"
             );
         }
 

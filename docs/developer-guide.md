@@ -210,7 +210,9 @@ Contact messages are their own delivery class:
   Separate tickets for one contact occupy separate windows.
 - **Retries:** after a confirmed all-token retryable FCM failure the claim is
   released and the hook returns `5xx`. A retry of the owning wrap resumes its
-  decision without charging the budget again. The retry re-opens its window,
+  decision without charging the budget again, and counts in the hour it is
+  sent: a retry of a reservation more than an hour old must still fit the
+  hourly guardrail. The retry re-opens its window,
   or restarts it if it is still open, so a different wrap still cannot push
   within 30 seconds of the retry's push.
   Ambiguous sends keep the claim, as for every other push.

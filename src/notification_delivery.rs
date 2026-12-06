@@ -185,7 +185,9 @@ pub enum ContactDecision {
 /// budget and owns the ticket's decision window. A different wrap inside that
 /// window is coalesced. The owning wrap's retry resumes its decision: it is not
 /// charged again, and it re-opens its window, or restarts it if it is still
-/// open, so the window runs from the retry's push.
+/// open, so the window runs from the retry's push. A retry of a reservation
+/// older than an hour must still fit the hourly cap, and every retry counts in
+/// the hour it is sent.
 /// Presence and visit fencing match the other classes.
 pub async fn reserve_contact_message(
     pool: &RedisPool,
@@ -208,16 +210,27 @@ pub async fn reserve_contact_message(
             if redis.call('ZCARD', KEYS[3]) > 0 then return 1 end
             local owner = redis.call('GET', KEYS[5])
             if owner and owner ~= ARGV[1] then return 3 end
-            if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+            local hour_count = redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf')
+            local previous_score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+            if previous_score then
               local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
               if reserved ~= generation then return 2 end
+              -- Reusing a current-hour reservation is free. Moving an older
+              -- one into this hour must still fit the hourly cap, and the
+              -- retry then counts in the hour it is sent.
+              if tonumber(previous_score) <= now - 3600 and hour_count >= tonumber(ARGV[2]) then
+                return 4
+              end
+              redis.call('ZADD', KEYS[1], now, ARGV[1])
+              redis.call('EXPIRE', KEYS[1], 86400)
+              redis.call('EXPIRE', KEYS[4], 86400)
               -- The retry re-opens its window, or restarts it if it is still
               -- open, so another wrap cannot push within the window of this
               -- push. The owner check above leaves the key absent or ours.
               redis.call('SET', KEYS[5], ARGV[1], 'EX', ARGV[4])
               return 0
             end
-            if redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf') >= tonumber(ARGV[2]) then
+            if hour_count >= tonumber(ARGV[2]) then
               return 4
             end
             redis.call('ZADD', KEYS[1], now, ARGV[1])
