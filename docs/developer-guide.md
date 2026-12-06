@@ -195,7 +195,10 @@ Any other outcome returns the hook's normal `204`, the same status as a
 delivered push, so the status alone does not reveal the recipient's tickets.
 Timing still can: only a registered ticket goes on to delivery, which takes
 longer and can return `5xx` during a provider failure. The caller must not
-pass this hook's status or latency back to the sender. The refusal is counted on
+pass this hook's status or latency back to the sender. The hook deduplicates on
+event id and recipient before the ticket decision, so the caller must also
+forward a `direct_message` only after checking that the requester created that
+wrap. The refusal is counted on
 `push_delivery_policy_total` as `dm_contact_disabled` (switch off),
 `dm_contact_unconfigured` (secret unset) or `dm_ticket_rejected` (unknown or
 revoked ticket). The ticket is checked in the same Redis snapshot as consent and
