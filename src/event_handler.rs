@@ -1955,8 +1955,10 @@ async fn send_notification_to_user(
 ///
 /// A contact message delivers only while the rollout switch is on, the
 /// collapse secret is configured, and the ticket's hash is registered in the
-/// recipient's preferences. Every refusal returns `Ok` with a coarse outcome
-/// counter, so the caller learns nothing about the recipient's tickets.
+/// recipient's preferences. Every refusal returns `Ok`, the same result as a
+/// delivered push, with a coarse outcome counter. Only a registered ticket goes
+/// on to delivery, which takes longer and can fail retryably, so the caller
+/// must not pass the result or its timing back to the sender.
 pub async fn send_direct_message_notification(
     state: &AppState,
     event_id: EventId,
