@@ -26,6 +26,9 @@ base64 = "0.22"
 
 # --- Cryptography ---
 blake3 = "1.8"
+# Contact DM tickets: the ticket hash contract and the collapse pseudonym.
+sha2 = "0.10"
+hmac = "0.12"
 
 # --- Configuration & Environment ---
 config = { version = "0.15", features = ["yaml"] }

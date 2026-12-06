@@ -498,6 +498,12 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         kinds: Vec<u16>,
         #[serde(default)]
         campaigns_enabled: bool,
+        // Read leniently: serde would quote a malformed entry in the parse
+        // error logged below, and these values must never reach a log.
+        #[serde(default, deserialize_with = "crate::dm_ticket::lenient_hash_list")]
+        dm_ticket_hashes: Vec<String>,
+        #[serde(default, deserialize_with = "crate::dm_ticket::lenient_hash_list")]
+        dm_ticket_revoked_hashes: Vec<String>,
     }
 
     let payload: PreferencesPayload = match serde_json::from_str(&decrypted) {
@@ -513,6 +519,11 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     let prefs = UserPreferences {
         kinds: payload.kinds,
     };
+    let registered = crate::dm_ticket::registered_hashes(
+        &payload.dm_ticket_hashes,
+        &payload.dm_ticket_revoked_hashes,
+        crate::dm_ticket::MAX_TICKET_HASHES,
+    );
 
     // As with other device controls, a far-future timestamp cannot pin the
     // version forever and prevent the owner from withdrawing consent.
@@ -529,10 +540,22 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         event,
         &prefs,
         payload.campaigns_enabled,
+        &registered.hashes,
     )
     .await?
     {
-        info!(event_id = %event.id, pubkey = %event.pubkey, "Updated user preferences");
+        if registered.overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("overflow", registered.overflow as u64);
+        }
+        if registered.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
+        }
+        info!(
+            event_id = %event.id,
+            pubkey = %event.pubkey,
+            dm_ticket_count = registered.hashes.len(),
+            "Updated user preferences"
+        );
     }
 
     Ok(())
@@ -1336,29 +1359,68 @@ struct NotificationTarget {
 enum DeliveryTrigger<'a> {
     Nostr(&'a Event),
     DirectMessage(EventId),
+    /// A contact's `direct_message`, authorized by a registered push ticket.
+    ContactMessage(EventId, &'a ContactContext),
 }
 
 impl DeliveryTrigger<'_> {
     fn event_id(&self) -> EventId {
         match self {
             Self::Nostr(event) => event.id,
-            Self::DirectMessage(event_id) => *event_id,
+            Self::DirectMessage(event_id) | Self::ContactMessage(event_id, _) => *event_id,
         }
     }
 
     fn kind(&self) -> Kind {
         match self {
             Self::Nostr(event) => event.kind,
-            Self::DirectMessage(_) => Kind::from(1059),
+            Self::DirectMessage(_) | Self::ContactMessage(..) => Kind::from(1059),
         }
     }
 
     fn nostr_event(&self) -> Option<&Event> {
         match self {
             Self::Nostr(event) => Some(event),
-            Self::DirectMessage(_) => None,
+            Self::DirectMessage(_) | Self::ContactMessage(..) => None,
         }
     }
+
+    fn contact(&self) -> Option<&ContactContext> {
+        match self {
+            Self::ContactMessage(_, contact) => Some(contact),
+            Self::Nostr(_) | Self::DirectMessage(_) => None,
+        }
+    }
+}
+
+/// Classification of a trusted internal direct-message request.
+#[derive(Debug)]
+pub enum DirectMessageKind {
+    ModerationNotice,
+    ReportOutcome,
+    /// A contact's message, carrying the push ticket the recipient issued them.
+    Contact(crate::dm_ticket::PushTicket),
+}
+
+impl DirectMessageKind {
+    /// Bounded metric label: the wire `messageType`.
+    pub fn metric_label(&self) -> &'static str {
+        match self {
+            Self::ModerationNotice => "moderation_notice",
+            Self::ReportOutcome => "report_outcome",
+            Self::Contact(_) => "direct_message",
+        }
+    }
+}
+
+/// The derived, log-unsafe identifiers of one contact message. Deliberately
+/// not `Debug`: neither value may reach a log or trace.
+struct ContactContext {
+    /// Registered form of the presented ticket, checked against the set.
+    ticket_hash: String,
+    /// Keyed pseudonym of recipient and ticket: the collapse identity and the
+    /// decision-window key.
+    pseudonym: String,
 }
 
 /// Drop targets that are the event's own author.
@@ -1839,19 +1901,47 @@ async fn send_notification_to_user(
 ///
 /// The caller supplies the published gift-wrap id for replay deduplication. No
 /// wrapped content or sender metadata enters the push payload.
+///
+/// A contact message delivers only while the rollout switch is on, the
+/// collapse secret is configured, and the ticket's hash is registered in the
+/// recipient's preferences. Every refusal returns `Ok` with a coarse outcome
+/// counter, so the caller learns nothing about the recipient's tickets.
 pub async fn send_direct_message_notification(
     state: &AppState,
     event_id: EventId,
     target_pubkey: &PublicKey,
+    kind: DirectMessageKind,
     token: CancellationToken,
 ) -> Result<()> {
     let copy = LazyEventCopy::resolved(EventScopedCopy {
         sender_name: String::new(),
         formatted_content: None,
     });
+    let contact = match kind {
+        DirectMessageKind::ModerationNotice | DirectMessageKind::ReportOutcome => None,
+        DirectMessageKind::Contact(ticket) => {
+            if !state.settings.dm.contact_enabled {
+                crate::notification_delivery::outcome("dm_contact_disabled");
+                return Ok(());
+            }
+            let Some(secret) = state.settings.dm.collapse_secret.as_deref() else {
+                crate::notification_delivery::outcome("dm_contact_unconfigured");
+                return Ok(());
+            };
+            let hash = ticket.hash();
+            Some(ContactContext {
+                ticket_hash: hash.encoded(),
+                pseudonym: crate::dm_ticket::collapse_id(secret.as_bytes(), target_pubkey, &hash),
+            })
+        }
+    };
+    let trigger = match &contact {
+        Some(contact) => DeliveryTrigger::ContactMessage(event_id, contact),
+        None => DeliveryTrigger::DirectMessage(event_id),
+    };
     send_notification_trigger_to_user(
         state,
-        DeliveryTrigger::DirectMessage(event_id),
+        trigger,
         target_pubkey,
         NotificationType::DirectMessage,
         &copy,
@@ -1864,6 +1954,7 @@ async fn delivery_tokens(
     state: &AppState,
     recipient: &PublicKey,
     notification_type: NotificationType,
+    ticket_hash: Option<&str>,
 ) -> Result<Vec<String>> {
     let awake = crate::notification_delivery::social_tokens(
         &state.redis_pool,
@@ -1872,7 +1963,7 @@ async fn delivery_tokens(
     )
     .await?;
     if notification_type == NotificationType::DirectMessage {
-        redis_store::direct_message_tokens(&state.redis_pool, recipient, awake).await
+        redis_store::direct_message_tokens(&state.redis_pool, recipient, awake, ticket_hash).await
     } else {
         Ok(awake)
     }
@@ -1945,7 +2036,12 @@ async fn send_notification_trigger_to_user(
             info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled while fetching tokens.");
             return Err(crate::error::ServiceError::Cancelled);
         }
-        res = delivery_tokens(state, target_pubkey, notification_type) => {
+        res = delivery_tokens(
+            state,
+            target_pubkey,
+            notification_type,
+            trigger.contact().map(|contact| contact.ticket_hash.as_str()),
+        ) => {
             res?
         }
     };
@@ -2189,22 +2285,69 @@ async fn send_notification_trigger_to_user(
             copy,
             collapse_key.as_deref(),
         ),
-        None => create_direct_message_payload(event_id, target_pubkey),
+        None => {
+            let mut payload = create_direct_message_payload(event_id, target_pubkey);
+            // Only a contact message carries a collapse identity, and only the
+            // keyed pseudonym, never the registered hash.
+            payload.collapse_key = trigger.contact().map(|contact| contact.pseudonym.clone());
+            payload
+        }
     };
 
-    let delivery_class = if notification_type == NotificationType::DirectMessage {
+    let delivery_class = if trigger.contact().is_some() {
+        crate::notification_delivery::DeliveryClass::ContactMessage
+    } else if notification_type == NotificationType::DirectMessage {
         crate::notification_delivery::DeliveryClass::DirectMessage
     } else {
         crate::notification_delivery::DeliveryClass::Nonurgent
     };
     let preflight = async {
-        let awake = delivery_tokens(state, target_pubkey, delivery_type).await?;
+        let awake = delivery_tokens(
+            state,
+            target_pubkey,
+            delivery_type,
+            trigger
+                .contact()
+                .map(|contact| contact.ticket_hash.as_str()),
+        )
+        .await?;
         let eligible: Vec<String> = tokens
             .into_iter()
             .filter(|token| awake.contains(token))
             .collect();
         if eligible.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(contact) = trigger.contact() {
+            let limits = crate::notification_delivery::ContactLimits {
+                hourly_cap: state.settings.dm.contact_hourly_cap,
+                window_secs: state.settings.dm.contact_window_secs,
+            };
+            if crate::notification_delivery::reserve_contact_message(
+                &state.redis_pool,
+                target_pubkey,
+                &work_identity,
+                &contact.pseudonym,
+                Some(visit_generation),
+                limits,
+            )
+            .await?
+                != crate::notification_delivery::ContactDecision::Allowed
+            {
+                return Ok(Vec::new());
+            }
+            if !crate::notification_delivery::validate_contact_reservation(
+                &state.redis_pool,
+                target_pubkey,
+                &work_identity,
+                &contact.pseudonym,
+                Some(visit_generation),
+            )
+            .await?
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(eligible);
         }
         if crate::notification_delivery::reserve_budget_for_class(
             &state.redis_pool,
@@ -2567,7 +2710,10 @@ fn create_fcm_payload(
     }
 }
 
-fn create_direct_message_payload(event_id: EventId, target_pubkey: &PublicKey) -> FcmPayload {
+pub(crate) fn create_direct_message_payload(
+    event_id: EventId,
+    target_pubkey: &PublicKey,
+) -> FcmPayload {
     let mut data = std::collections::HashMap::new();
     data.insert(
         "type".to_string(),
@@ -5260,6 +5406,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5295,6 +5442,7 @@ mod tests {
             &override_state,
             test_event_id(event),
             &owner,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await
@@ -5481,9 +5629,10 @@ mod tests {
             register_dm_test_device(&pool, &user, &token, Some(awake_test_offset()))
                 .await
                 .unwrap();
-            let selected = redis_store::direct_message_tokens(&pool, &owner, vec![token.clone()])
-                .await
-                .unwrap();
+            let selected =
+                redis_store::direct_message_tokens(&pool, &owner, vec![token.clone()], None)
+                    .await
+                    .unwrap();
             assert_eq!(selected.as_slice(), std::slice::from_ref(&token));
             if remove {
                 assert!(redis_store::remove_token(&pool, &owner, &token)
@@ -5492,10 +5641,12 @@ mod tests {
             } else {
                 add_awake_test_token(&pool, &owner, &token).await.unwrap();
             }
-            assert!(redis_store::direct_message_tokens(&pool, &owner, selected)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                redis_store::direct_message_tokens(&pool, &owner, selected, None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -5519,12 +5670,24 @@ mod tests {
             FcmClient::new_with_impl(Box::new(mock_sender.clone())),
         );
 
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         let messages = mock_sender.get_sent_messages();
         assert_eq!(messages.len(), 1, "a replay must not send twice");
@@ -5615,6 +5778,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5666,6 +5830,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5737,6 +5902,7 @@ mod tests {
                 &state,
                 test_event_id(10601),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5767,6 +5933,7 @@ mod tests {
                 &state,
                 test_event_id(10602),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5805,9 +5972,15 @@ mod tests {
             pool.clone(),
             FcmClient::new_with_impl(Box::new(mock_sender.clone())),
         );
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert!(mock_sender.get_sent_messages().is_empty());
         preferences::delete_user_preferences(&pool, &recipient.to_hex())
@@ -5843,6 +6016,7 @@ mod tests {
             &state,
             test_event_id(10_594),
             &recipient,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await
@@ -5879,6 +6053,7 @@ mod tests {
             &state,
             event_id,
             &recipient,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await;
@@ -5888,9 +6063,15 @@ mod tests {
         ));
 
         mock_sender.clear();
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             mock_sender.get_sent_messages().len(),
             1,
@@ -9432,5 +9613,589 @@ mod tests {
             parsed.series, None,
             "a queued page from before is a creator page"
         );
+    }
+    /// Contact direct messages gated by the recipient's push tickets.
+    mod contact_dm {
+        use super::*;
+
+        const SECRET: &str = "synthetic-collapse-secret";
+
+        fn ticket(seed: u64) -> String {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&seed.to_be_bytes());
+            bytes[31] = 0x5a;
+            hex::encode(bytes)
+        }
+
+        fn hash_of(ticket: &str) -> String {
+            crate::dm_ticket::PushTicket::parse(ticket)
+                .unwrap()
+                .hash()
+                .encoded()
+        }
+
+        fn contact(ticket: &str) -> DirectMessageKind {
+            DirectMessageKind::Contact(crate::dm_ticket::PushTicket::parse(ticket).unwrap())
+        }
+
+        struct Fixture {
+            state: Arc<AppState>,
+            mock: MockFcmSender,
+            user: Keys,
+            service: Keys,
+            device: String,
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                Self::with(|_| {}).await
+            }
+
+            async fn with(configure: impl FnOnce(&mut crate::config::DmSettings)) -> Self {
+                let pool = test_redis_pool().await.expect("Redis required");
+                let user = Keys::generate();
+                let service = Keys::generate();
+                let device = format!("synthetic-contact-{}", user.public_key().to_hex());
+                register_dm_test_device(&pool, &user, &device, Some(awake_test_offset()))
+                    .await
+                    .unwrap();
+                let mock = MockFcmSender::new();
+                let mut settings = crate::config::Settings::new().unwrap();
+                settings.dm = crate::config::DmSettings {
+                    contact_enabled: true,
+                    collapse_secret: Some(SECRET.to_string()),
+                    ..Default::default()
+                };
+                settings.server.internal_api_token = Some("internal-token".to_string());
+                configure(&mut settings.dm);
+                let mut state = test_app_state(
+                    settings,
+                    pool,
+                    FcmClient::new_with_impl(Box::new(mock.clone())),
+                );
+                state.service_keys = Some(service.clone());
+                state.crypto_service = Some(CryptoService::new(service.clone()));
+                Self {
+                    state: Arc::new(state),
+                    mock,
+                    user,
+                    service,
+                    device,
+                }
+            }
+
+            fn owner(&self) -> PublicKey {
+                self.user.public_key()
+            }
+
+            fn preference_event(&self, payload: serde_json::Value) -> Event {
+                let ciphertext = nostr_sdk::nips::nip44::encrypt(
+                    self.user.secret_key(),
+                    &self.service.public_key(),
+                    payload.to_string(),
+                    nostr_sdk::nips::nip44::Version::V2,
+                )
+                .unwrap();
+                EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), ciphertext)
+                    .custom_created_at(next_device_control_timestamp())
+                    .tag(Tag::public_key(self.service.public_key()))
+                    .sign_with_keys(&self.user)
+                    .unwrap()
+            }
+
+            async fn publish(&self, kinds: Vec<u16>, hashes: Vec<String>, revoked: Vec<String>) {
+                let event = self.preference_event(serde_json::json!({
+                    "kinds": kinds,
+                    "dmTicketHashes": hashes,
+                    "dmTicketRevokedHashes": revoked,
+                }));
+                handle_preferences_update(&self.state, &event)
+                    .await
+                    .unwrap();
+            }
+
+            async fn register(&self, tickets: &[&str]) {
+                self.publish(
+                    vec![1059],
+                    tickets.iter().map(|ticket| hash_of(ticket)).collect(),
+                    Vec::new(),
+                )
+                .await;
+            }
+
+            async fn send(&self, seed: u64, kind: DirectMessageKind) -> Result<()> {
+                send_direct_message_notification(
+                    &self.state,
+                    test_event_id(seed),
+                    &self.owner(),
+                    kind,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+
+            async fn redis_count(&self, command: &str, key: String) -> u64 {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                redis::cmd(command)
+                    .arg(key)
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap()
+            }
+
+            /// Fill the recipient's contact budget with `count` other wraps.
+            async fn seed_contact_budget(&self, count: u64) {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let (now, _): (u64, u64) =
+                    redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+                for seed in 0..count {
+                    redis::cmd("ZADD")
+                        .arg(format!("delivery_contact_budget:{}", self.owner().to_hex()))
+                        .arg(now)
+                        .arg(format!("event:seeded-{seed}"))
+                        .query_async::<()>(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            async fn contact_budget(&self) -> u64 {
+                self.redis_count(
+                    "ZCARD",
+                    format!("delivery_contact_budget:{}", self.owner().to_hex()),
+                )
+                .await
+            }
+
+            async fn claimed(&self, seed: u64) -> bool {
+                self.redis_count(
+                    "EXISTS",
+                    format!("dedup:{}:{}", test_event_id(seed), self.owner().to_hex()),
+                )
+                .await
+                    == 1
+            }
+        }
+
+        #[tokio::test]
+        async fn registered_ticket_delivers_one_push() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_001, contact(&first)).await.unwrap();
+            fixture.send(20_001, contact(&first)).await.unwrap();
+
+            let messages = fixture.mock.get_sent_messages();
+            assert_eq!(
+                messages.len(),
+                1,
+                "a replay of the same wrap must not resend"
+            );
+            assert_eq!(messages[0].0, fixture.device);
+            let payload = &messages[0].1;
+            let data = payload.data.as_ref().unwrap();
+            assert_eq!(data["type"], "directMessage");
+            assert_eq!(data["title"], "New message");
+            assert_eq!(data["body"], "You have a new message");
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &fixture.owner(),
+                &crate::dm_ticket::PushTicket::parse(&first).unwrap().hash(),
+            );
+            assert_eq!(payload.collapse_key.as_deref(), Some(pseudonym.as_str()));
+            assert_ne!(
+                payload.collapse_key.as_deref(),
+                Some(hash_of(&first).as_str())
+            );
+            assert_eq!(fixture.contact_budget().await, 1);
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "ZCARD",
+                        format!("delivery_dm_budget:{}", fixture.owner().to_hex())
+                    )
+                    .await,
+                0,
+                "contact pushes must not spend the moderation budget"
+            );
+        }
+
+        #[tokio::test]
+        async fn unknown_ticket_delivers_nothing() {
+            let fixture = Fixture::new().await;
+            fixture.register(&[&ticket(1)]).await;
+
+            fixture.send(20_011, contact(&ticket(2))).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(
+                !fixture.claimed(20_011).await,
+                "no claim for a refused ticket"
+            );
+            assert_eq!(
+                fixture.contact_budget().await,
+                0,
+                "no budget for a refused ticket"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_revoked_ticket_never_delivers_even_when_still_listed_as_active() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .publish(vec![1059], vec![hash_of(&first)], vec![hash_of(&first)])
+                .await;
+
+            fixture.send(20_021, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_hashes_key(&fixture.owner().to_hex())
+                    )
+                    .await,
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn a_newer_snapshot_without_a_ticket_revokes_it_and_an_older_replay_cannot_restore_it(
+        ) {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let older = fixture.preference_event(serde_json::json!({
+                "kinds": [1059],
+                "dmTicketHashes": [hash_of(&first)],
+            }));
+            handle_preferences_update(&fixture.state, &older)
+                .await
+                .unwrap();
+            fixture.publish(vec![1059], Vec::new(), Vec::new()).await;
+            handle_preferences_update(&fixture.state, &older)
+                .await
+                .unwrap();
+
+            fixture.send(20_031, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn two_messages_within_30_s_from_one_ticket_deliver_one_push() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_041, contact(&first)).await.unwrap();
+            fixture.send(20_042, contact(&first)).await.unwrap();
+
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            assert_eq!(
+                fixture.contact_budget().await,
+                1,
+                "the coalesced wrap is not charged"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owning_wrap_retries_after_a_confirmed_transient_failure_without_a_second_budget_slot(
+        ) {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            // The failing wrap takes the last slot of the hour, so a retry that
+            // were charged again would be capped.
+            fixture.seed_contact_budget(59).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+
+            let failed = fixture.send(20_051, contact(&first)).await;
+            assert!(matches!(
+                failed,
+                Err(crate::error::ServiceError::RetryableDelivery(_))
+            ));
+            assert!(
+                !fixture.claimed(20_051).await,
+                "a confirmed failure releases the claim"
+            );
+            assert_eq!(fixture.contact_budget().await, 60);
+
+            fixture.mock.clear();
+            fixture.send(20_052, contact(&first)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "another wrap on the same ticket is coalesced"
+            );
+
+            fixture.send(20_051, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            assert_eq!(
+                fixture.contact_budget().await,
+                60,
+                "the retry resumes the decision without recharging"
+            );
+        }
+
+        #[tokio::test]
+        async fn two_tickets_within_30_s_deliver_two_pushes() {
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first, &second]).await;
+
+            fixture.send(20_061, contact(&first)).await.unwrap();
+            fixture.send(20_062, contact(&second)).await.unwrap();
+
+            let messages = fixture.mock.get_sent_messages();
+            assert_eq!(messages.len(), 2);
+            assert_ne!(messages[0].1.collapse_key, messages[1].1.collapse_key);
+        }
+
+        #[tokio::test]
+        async fn sixty_first_contact_push_in_an_hour_is_capped() {
+            let fixture = Fixture::new().await;
+            let (sixtieth, sixty_first) = (ticket(1), ticket(2));
+            fixture.register(&[&sixtieth, &sixty_first]).await;
+            fixture.seed_contact_budget(59).await;
+
+            fixture.send(20_071, contact(&sixtieth)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the 60th delivers"
+            );
+            fixture.send(20_072, contact(&sixty_first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the 61st is capped"
+            );
+            assert_eq!(fixture.contact_budget().await, 60);
+
+            fixture
+                .send(20_073, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                2,
+                "a moderation notice keeps its own guardrail"
+            );
+        }
+
+        #[tokio::test]
+        async fn switch_off_delivers_nothing() {
+            let fixture = Fixture::with(|dm| dm.contact_enabled = false).await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_081, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(!fixture.claimed(20_081).await);
+            fixture
+                .send(20_082, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the switch leaves moderation notices alone"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unset_collapse_secret_delivers_nothing() {
+            let fixture = Fixture::with(|dm| dm.collapse_secret = None).await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_091, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(!fixture.claimed(20_091).await);
+        }
+
+        #[tokio::test]
+        async fn recipient_with_1059_disabled_receives_nothing() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .publish(vec![7], vec![hash_of(&first)], Vec::new())
+                .await;
+
+            fixture.send(20_101, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(fixture.contact_budget().await, 0);
+        }
+
+        #[tokio::test]
+        async fn hashes_2001_keep_2000_in_the_registered_set() {
+            let fixture = Fixture::new().await;
+            let tickets: Vec<String> = (0..2001).map(ticket).collect();
+            fixture
+                .publish(
+                    vec![1059],
+                    tickets.iter().map(|ticket| hash_of(ticket)).collect(),
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_hashes_key(&fixture.owner().to_hex())
+                    )
+                    .await,
+                2000
+            );
+
+            fixture.send(20_111, contact(&tickets[2000])).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "the overflow entry is dropped"
+            );
+            fixture.send(20_112, contact(&tickets[1999])).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[derive(Clone, Default)]
+        struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn no_ticket_or_hash_in_captured_logs() {
+            use tower::ServiceExt;
+
+            // With exactly one registered dispatcher, tracing-core computes a
+            // new callsite's interest from whichever thread hits it first. A
+            // parallel test thread has no subscriber, so the callsite would be
+            // cached as disabled here too. A second live dispatcher makes
+            // tracing combine the interest of every registered dispatcher.
+            let _second_dispatcher =
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let logs = CapturedLogs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let fixture = Fixture::new().await;
+            let (registered, unknown, revoked) = (ticket(1), ticket(2), ticket(3));
+            fixture
+                .publish(
+                    vec![1059],
+                    vec![hash_of(&registered), hash_of(&revoked), "malformed".into()],
+                    vec![hash_of(&revoked)],
+                )
+                .await;
+            // A malformed hash list must not be quoted by the parse-error log.
+            handle_preferences_update(
+                &fixture.state,
+                &fixture.preference_event(serde_json::json!({
+                    "kinds": "not-a-list",
+                    "dmTicketHashes": hash_of(&unknown),
+                })),
+            )
+            .await
+            .unwrap();
+
+            let router = crate::server::router(crate::server::ServerState::new(
+                fixture.state.clone(),
+                Arc::new(crate::health::TaskHealth::new()),
+                metrics_exporter_prometheus::PrometheusBuilder::new()
+                    .build_recorder()
+                    .handle(),
+                CancellationToken::new(),
+            ));
+            let mut statuses = Vec::new();
+            for (seed, message_type, ticket) in [
+                (20_121, "direct_message", Some(registered.clone())),
+                (20_122, "direct_message", Some(registered.clone())),
+                (20_123, "direct_message", Some(unknown.clone())),
+                (20_124, "direct_message", Some(revoked.clone())),
+                (20_125, "direct_message", Some(registered.to_uppercase())),
+                (20_126, "moderation_notice", Some(registered.clone())),
+            ] {
+                let mut body = serde_json::json!({
+                    "eventId": test_event_id(seed).to_hex(),
+                    "recipientPubkey": fixture.owner().to_hex(),
+                    "messageType": message_type,
+                });
+                if let Some(ticket) = ticket {
+                    body["ticket"] = ticket.into();
+                }
+                let response = router
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/internal/v1/direct-message")
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .header(axum::http::header::AUTHORIZATION, "Bearer internal-token")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert!(!body.to_lowercase().contains(&registered), "{body}");
+                statuses.push(status);
+            }
+            assert_eq!(statuses, [204, 204, 204, 204, 400, 400]);
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+
+            let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                captured.contains("Processing trusted direct-message push request"),
+                "the capture must see the delivery path"
+            );
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &fixture.owner(),
+                &crate::dm_ticket::PushTicket::parse(&registered)
+                    .unwrap()
+                    .hash(),
+            );
+            let lowered = captured.to_lowercase();
+            for ticket in [&registered, &unknown, &revoked] {
+                assert!(
+                    !lowered.contains(&ticket[..16]),
+                    "a ticket reached the logs"
+                );
+                let hash = hash_of(ticket);
+                assert!(
+                    !captured.contains(&hash[..12]),
+                    "a ticket hash reached the logs"
+                );
+            }
+            assert!(
+                !captured.contains(&pseudonym[..12]),
+                "the pseudonym reached the logs"
+            );
+        }
     }
 }

@@ -117,26 +117,191 @@ impl BudgetDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryClass {
     Nonurgent,
+    /// Moderation notices and report outcomes. Shares the hourly and daily
+    /// guardrails with nonurgent pushes.
     DirectMessage,
+    /// A contact's `direct_message`, authorized by the recipient's push
+    /// ticket. Has its own hourly guardrail and per-ticket decision window,
+    /// reserved through [`reserve_contact_message`]; it neither spends nor is
+    /// limited by the shared guardrails.
+    ContactMessage,
 }
 
 impl DeliveryClass {
-    fn budget_prefixes(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    /// Budget keys for the classes that share the hourly and daily bounds.
+    fn budget_prefixes(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
         match self {
-            Self::Nonurgent => (
+            Self::Nonurgent => Some((
                 "delivery_budget",
                 "delivery_generations",
                 "delivery_dm_budget",
                 "delivery_dm_generations",
-            ),
-            Self::DirectMessage => (
+            )),
+            Self::DirectMessage => Some((
                 "delivery_dm_budget",
                 "delivery_dm_generations",
                 "delivery_budget",
                 "delivery_generations",
-            ),
+            )),
+            Self::ContactMessage => None,
         }
     }
+}
+
+fn shared_budget_prefixes(
+    class: DeliveryClass,
+) -> Result<(&'static str, &'static str, &'static str, &'static str)> {
+    class.budget_prefixes().ok_or_else(|| {
+        ServiceError::Internal("contact messages reserve through reserve_contact_message".into())
+    })
+}
+
+const CONTACT_BUDGET_PREFIX: &str = "delivery_contact_budget";
+const CONTACT_GENERATIONS_PREFIX: &str = "delivery_contact_generations";
+const CONTACT_WINDOW_PREFIX: &str = "delivery_contact_window";
+
+/// Bounds for contact direct messages.
+#[derive(Debug, Clone, Copy)]
+pub struct ContactLimits {
+    pub hourly_cap: u64,
+    pub window_secs: u64,
+}
+
+/// The result of reserving one contact direct-message push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactDecision {
+    Allowed,
+    /// Another wrap owns this ticket's decision window.
+    Coalesced,
+    Active,
+    StaleVisit,
+    Capped,
+}
+
+/// Reserve one contact push for `identity` under the ticket pseudonym
+/// `window`.
+///
+/// The first wrap for a recipient and ticket charges the recipient's contact
+/// budget and owns the ticket's decision window. A different wrap inside that
+/// window is coalesced. The owning wrap's retry resumes its decision: it is not
+/// charged again and opens no new window. Presence and visit fencing match the
+/// other classes.
+pub async fn reserve_contact_message(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    limits: ContactLimits,
+) -> Result<ContactDecision> {
+    static RESERVE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            local now = tonumber(redis.call('TIME')[1])
+            local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
+            for _, id in ipairs(expired) do redis.call('HDEL', KEYS[4], id) end
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
+            redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+            local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
+            if ARGV[3] ~= '' and tonumber(ARGV[3]) ~= generation then return 2 end
+            if redis.call('ZCARD', KEYS[3]) > 0 then return 1 end
+            local owner = redis.call('GET', KEYS[5])
+            if owner and owner ~= ARGV[1] then return 3 end
+            if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+              local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
+              if reserved ~= generation then return 2 end
+              return 0
+            end
+            if redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf') >= tonumber(ARGV[2]) then
+              return 4
+            end
+            redis.call('ZADD', KEYS[1], now, ARGV[1])
+            redis.call('EXPIRE', KEYS[1], 86400)
+            redis.call('HSET', KEYS[4], ARGV[1], string.format('%.0f', generation))
+            redis.call('EXPIRE', KEYS[4], 86400)
+            redis.call('SET', KEYS[5], ARGV[1], 'EX', ARGV[4])
+            return 0
+        "#,
+        )
+    });
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    let code: u8 = RESERVE
+        .key(format!("{CONTACT_BUDGET_PREFIX}:{owner}"))
+        .key(format!("{}{owner}", crate::activity::STATE_PREFIX))
+        .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
+        .key(format!("{CONTACT_GENERATIONS_PREFIX}:{owner}"))
+        .key(format!("{CONTACT_WINDOW_PREFIX}:{owner}:{window}"))
+        .arg(identity)
+        .arg(limits.hourly_cap)
+        .arg(generation.map(|g| g.to_string()).unwrap_or_default())
+        .arg(limits.window_secs)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    let decision = match code {
+        0 => ContactDecision::Allowed,
+        1 => ContactDecision::Active,
+        2 => ContactDecision::StaleVisit,
+        3 => ContactDecision::Coalesced,
+        _ => ContactDecision::Capped,
+    };
+    match decision {
+        ContactDecision::Allowed => {}
+        ContactDecision::Coalesced => outcome("dm_coalesced"),
+        ContactDecision::Active => outcome("active"),
+        ContactDecision::StaleVisit => outcome("stale_visit"),
+        ContactDecision::Capped => outcome("dm_contact_capped"),
+    }
+    Ok(decision)
+}
+
+/// Recheck a contact reservation immediately before the provider request.
+/// Never charges the budget or opens a window.
+pub async fn validate_contact_reservation(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+) -> Result<bool> {
+    static VALIDATE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            local now = tonumber(redis.call('TIME')[1])
+            redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+            if redis.call('ZCARD', KEYS[3]) > 0 then return 0 end
+            local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
+            if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= generation then return 0 end
+            local owner = redis.call('GET', KEYS[5])
+            if owner and owner ~= ARGV[1] then return 0 end
+            local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+            if not score or tonumber(score) <= now - 86400 then return 0 end
+            local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
+            if reserved ~= generation then return 0 end
+            return 1
+        "#,
+        )
+    });
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    VALIDATE
+        .key(format!("{CONTACT_BUDGET_PREFIX}:{owner}"))
+        .key(format!("{}{owner}", crate::activity::STATE_PREFIX))
+        .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
+        .key(format!("{CONTACT_GENERATIONS_PREFIX}:{owner}"))
+        .key(format!("{CONTACT_WINDOW_PREFIX}:{owner}:{window}"))
+        .arg(identity)
+        .arg(generation.map(|g| g.to_string()).unwrap_or_default())
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)
 }
 
 /// Atomically authorize one account interruption. Generation-aware queued work
@@ -169,7 +334,7 @@ pub async fn reserve_budget_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<BudgetDecision> {
-    let (budget, generations, other_budget, other_generations) = class.budget_prefixes();
+    let (budget, generations, other_budget, other_generations) = shared_budget_prefixes(class)?;
     let mut conn = pool
         .get()
         .await
@@ -289,7 +454,7 @@ pub async fn validate_reservation_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<bool> {
-    let (budget, generations, other_budget, _) = class.budget_prefixes();
+    let (budget, generations, other_budget, _) = shared_budget_prefixes(class)?;
     let mut conn = pool
         .get()
         .await
