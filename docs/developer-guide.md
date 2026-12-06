@@ -181,7 +181,8 @@ encrypted kind-3083 preferences (see [User Preferences](#user-preferences)). A
 - `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set (the raw ticket hash is never used
   in its place);
 - the explicit 1059 consent and `directMessageRouting` device gates below pass;
-- the ticket's hash is in the recipient's registered set.
+- the ticket's hash is in the recipient's registered set and not in their
+  revoked set.
 
 The ticket hash is the unpadded base64url encoding of the first 16 bytes of
 SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
@@ -494,15 +495,30 @@ Users can optionally send a Kind 3083 event to control which notification types 
 
 `dmTicketHashes` lists the hashes of the push tickets the account has issued
 (see [Contact messages and push tickets](#contact-messages-and-push-tickets)).
-`dmTicketRevokedHashes` is the tombstone list, which only grows. The service
-stores the active hashes minus the revoked ones, so a revoked hash never
-delivers even when a stale device still lists it as active. At most 2000 are
-kept, in the client's order after revocation; the overflow is dropped and
-counted on `push_dm_ticket_hashes_dropped_total{reason="overflow"}`, and
-malformed entries are dropped as `reason="invalid"` without failing the rest of
-the snapshot. The set is replaced by each newer snapshot behind the same
-version guard as the kind list, so an omitted list clears it and a replayed
-older snapshot cannot restore a ticket.
+`dmTicketRevokedHashes` is the tombstone list, which mobile only grows,
+newest first. Each is stored as its own Redis set
+(`dm_ticket_hashes:{pubkey}` and `dm_ticket_revoked_hashes:{pubkey}`), and a
+hash in the revoked set never delivers, even while a stale device still lists
+it as active.
+
+Each list replaces its stored set only when the snapshot carries it:
+
+- **Key omitted** (or `null`, or anything other than a JSON array): the stored
+  set is unchanged. Mobile publishes ordinary preference changes, such as
+  toggling likes, without the ticket keys, and those must not drop a
+  registration or a tombstone.
+- **Explicit `[]`**: the stored set is cleared.
+- **A list**: the stored set is replaced by it.
+
+Both sets advance behind the same version guard as the kind list, so a
+replayed older snapshot cannot restore a ticket or remove a tombstone.
+
+At most 2000 registered hashes are kept, in the client's order, after
+removing any revoked in the same snapshot. The overflow is dropped and counted
+on `push_dm_ticket_hashes_dropped_total{reason="overflow"}`. At most 2400
+revoked hashes are kept, newest first (`reason="revoked_overflow"`). Malformed
+entries are dropped as `reason="invalid"` or `reason="revoked_invalid"`
+without failing the rest of the snapshot.
 
 These values are notification preference categories, not necessarily trigger event kinds. Category `1` controls comments and mentions triggered by supported kinds such as 1111, 30023, and 34236; it does not enable kind-1 text-note pushes. If no preferences are set, the service uses `[1, 7, 16, 30023, 34236]`. Kind 3 contact lists are not notification triggers in this service.
 

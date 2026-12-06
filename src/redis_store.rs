@@ -195,14 +195,20 @@ pub(crate) async fn direct_message_tokens(
     let ((prefs, routing_owners), registered): ((Option<String>, Vec<Option<String>>), bool) =
         match ticket_hash {
             Some(hash) => {
+                // A tombstone vetoes the hash even while it is still registered.
                 pipe.cmd("SISMEMBER")
                     .arg(crate::preferences::build_dm_ticket_hashes_key(&owner))
+                    .arg(hash)
+                    .cmd("SISMEMBER")
+                    .arg(crate::preferences::build_dm_ticket_revoked_hashes_key(
+                        &owner,
+                    ))
                     .arg(hash);
-                let (prefs, routing_owners, registered) = pipe
+                let (prefs, routing_owners, registered, revoked): (_, _, bool, bool) = pipe
                     .query_async(&mut *conn)
                     .await
                     .map_err(ServiceError::Redis)?;
-                ((prefs, routing_owners), registered)
+                ((prefs, routing_owners), registered && !revoked)
             }
             None => (
                 pipe.query_async(&mut *conn)

@@ -119,6 +119,7 @@ impl NotificationType {
 const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
 const DM_TICKET_HASHES_KEY_PREFIX: &str = "dm_ticket_hashes:";
+const DM_TICKET_REVOKED_HASHES_KEY_PREFIX: &str = "dm_ticket_revoked_hashes:";
 
 /// Build the Redis key for a user's preferences
 pub fn build_preferences_key(pubkey: &str) -> String {
@@ -135,6 +136,14 @@ fn build_campaign_consent_key(pubkey: &str) -> String {
 /// the same version guard as the kind list that carries DM consent.
 pub(crate) fn build_dm_ticket_hashes_key(pubkey: &str) -> String {
     format!("{DM_TICKET_HASHES_KEY_PREFIX}{pubkey}")
+}
+
+/// Redis set of the account's revoked DM ticket hashes (tombstones).
+///
+/// A hash in this set is never delivered, even while it is also registered.
+/// Written only by [`apply_preference_event`], like the registered set.
+pub(crate) fn build_dm_ticket_revoked_hashes_key(pubkey: &str) -> String {
+    format!("{DM_TICKET_REVOKED_HASHES_KEY_PREFIX}{pubkey}")
 }
 
 /// Only an account's stored kind list can grant consent for a DM alert.
@@ -160,18 +169,25 @@ pub async fn campaign_consent_enabled(pool: &RedisPool, pubkey: &str) -> Result<
 }
 
 /// Apply one signed preference snapshot. The event order, both kinds of
-/// consent and the registered DM ticket hashes advance in one write, across
-/// both live and bootstrap consumers. The snapshot replaces the hash set, so a
-/// snapshot without hashes clears it.
+/// consent and the DM ticket sets advance in one write, across both live and
+/// bootstrap consumers.
+///
+/// Each ticket list replaces its stored set only when the snapshot carries it.
+/// `None` (the key was omitted) keeps the stored set, so an ordinary
+/// preference change does not drop a registration or a tombstone. An empty
+/// list clears the set.
 pub(crate) async fn apply_preference_event(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
     prefs: &UserPreferences,
     campaigns_enabled: bool,
-    dm_ticket_hashes: &[String],
+    dm_ticket_hashes: Option<&[String]>,
+    dm_ticket_revoked_hashes: Option<&[String]>,
 ) -> Result<bool> {
     // The first 20 characters sort as an unsigned timestamp without Lua's
     // f64 rounding. Among events at the same second the lower event id wins.
+    // ARGV[5] and ARGV[6] are the list lengths, -1 for an omitted list; the
+    // registered hashes follow, then the revoked ones.
     static REPLACE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
@@ -183,10 +199,19 @@ pub(crate) async fn apply_preference_event(
                 end
             end
             redis.call('MSET', KEYS[1], ARGV[1] .. ARGV[2], KEYS[2], ARGV[3], KEYS[3], ARGV[4])
-            redis.call('DEL', KEYS[4])
-            if #ARGV > 4 then
-                redis.call('SADD', KEYS[4], unpack(ARGV, 5))
+            local cursor = 7
+            local function replace(key, count)
+                if count < 0 then
+                    return
+                end
+                redis.call('DEL', key)
+                if count > 0 then
+                    redis.call('SADD', key, unpack(ARGV, cursor, cursor + count - 1))
+                end
+                cursor = cursor + count
             end
+            replace(KEYS[4], tonumber(ARGV[5]))
+            replace(KEYS[5], tonumber(ARGV[6]))
             return 1
         "#,
         )
@@ -198,17 +223,25 @@ pub(crate) async fn apply_preference_event(
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
+    let count = |list: Option<&[String]>| list.map_or(-1, |list| list.len() as i64);
     let mut invocation = REPLACE.prepare_invoke();
     invocation
         .key(format!("user_preference_version:{owner}"))
         .key(build_preferences_key(&owner))
         .key(build_campaign_consent_key(&owner))
         .key(build_dm_ticket_hashes_key(&owner))
+        .key(build_dm_ticket_revoked_hashes_key(&owner))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
-        .arg(campaigns_enabled);
-    for hash in dm_ticket_hashes {
+        .arg(campaigns_enabled)
+        .arg(count(dm_ticket_hashes))
+        .arg(count(dm_ticket_revoked_hashes));
+    for hash in dm_ticket_hashes
+        .into_iter()
+        .chain(dm_ticket_revoked_hashes)
+        .flatten()
+    {
         invocation.arg(hash);
     }
     invocation

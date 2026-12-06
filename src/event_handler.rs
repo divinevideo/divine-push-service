@@ -498,10 +498,17 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         campaigns_enabled: bool,
         // Read leniently: serde would quote a malformed entry in the parse
         // error logged below, and these values must never reach a log.
-        #[serde(default, deserialize_with = "crate::dm_ticket::lenient_hash_list")]
-        dm_ticket_hashes: Vec<String>,
-        #[serde(default, deserialize_with = "crate::dm_ticket::lenient_hash_list")]
-        dm_ticket_revoked_hashes: Vec<String>,
+        // `None` (omitted, null or not a list) leaves the stored set unchanged.
+        #[serde(
+            default,
+            deserialize_with = "crate::dm_ticket::lenient_optional_hash_list"
+        )]
+        dm_ticket_hashes: Option<Vec<String>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::dm_ticket::lenient_optional_hash_list"
+        )]
+        dm_ticket_revoked_hashes: Option<Vec<String>>,
     }
 
     let payload: PreferencesPayload = match serde_json::from_str(&decrypted) {
@@ -517,11 +524,25 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     let prefs = UserPreferences {
         kinds: payload.kinds,
     };
-    let registered = crate::dm_ticket::registered_hashes(
-        &payload.dm_ticket_hashes,
-        &payload.dm_ticket_revoked_hashes,
-        crate::dm_ticket::MAX_TICKET_HASHES,
-    );
+    // Revocations in this snapshot are subtracted before the cap. Stored
+    // tombstones are not, but delivery checks them, so they still veto.
+    let registered = payload.dm_ticket_hashes.as_deref().map(|hashes| {
+        crate::dm_ticket::registered_hashes(
+            hashes,
+            payload
+                .dm_ticket_revoked_hashes
+                .as_deref()
+                .unwrap_or_default(),
+            crate::dm_ticket::MAX_TICKET_HASHES,
+        )
+    });
+    let revoked = payload.dm_ticket_revoked_hashes.as_deref().map(|hashes| {
+        crate::dm_ticket::registered_hashes(
+            hashes,
+            &[],
+            crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
+        )
+    });
 
     // As with other device controls, a far-future timestamp cannot pin the
     // version forever and prevent the owner from withdrawing consent.
@@ -538,20 +559,35 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         event,
         &prefs,
         payload.campaigns_enabled,
-        &registered.hashes,
+        registered.as_ref().map(|set| set.hashes.as_slice()),
+        revoked.as_ref().map(|set| set.hashes.as_slice()),
     )
     .await?
     {
-        if registered.overflow > 0 {
-            crate::metrics::dm_ticket_hashes_dropped("overflow", registered.overflow as u64);
+        if let Some(registered) = &registered {
+            if registered.overflow > 0 {
+                crate::metrics::dm_ticket_hashes_dropped("overflow", registered.overflow as u64);
+            }
+            if registered.invalid > 0 {
+                crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
+            }
         }
-        if registered.invalid > 0 {
-            crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
+        if let Some(revoked) = &revoked {
+            if revoked.overflow > 0 {
+                crate::metrics::dm_ticket_hashes_dropped(
+                    "revoked_overflow",
+                    revoked.overflow as u64,
+                );
+            }
+            if revoked.invalid > 0 {
+                crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
+            }
         }
         info!(
             event_id = %event.id,
             pubkey = %event.pubkey,
-            dm_ticket_count = registered.hashes.len(),
+            dm_ticket_count = ?registered.as_ref().map(|set| set.hashes.len()),
+            dm_ticket_revoked_count = ?revoked.as_ref().map(|set| set.hashes.len()),
             "Updated user preferences"
         );
     }
@@ -8603,6 +8639,26 @@ mod tests {
                     .unwrap();
             }
 
+            /// Apply a raw preference payload as a newer snapshot.
+            async fn apply(&self, payload: serde_json::Value) {
+                let event = self.preference_event(payload);
+                handle_preferences_update(&self.state, &event)
+                    .await
+                    .unwrap();
+            }
+
+            async fn stored_kinds(&self) -> Vec<u16> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let stored: String = redis::cmd("GET")
+                    .arg(preferences::build_preferences_key(&self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                serde_json::from_str::<UserPreferences>(&stored)
+                    .unwrap()
+                    .kinds
+            }
+
             async fn register(&self, tickets: &[&str]) {
                 self.publish(
                     vec![1059],
@@ -8777,6 +8833,88 @@ mod tests {
 
             fixture.send(20_031, contact(&first)).await.unwrap();
 
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_likes_toggle_without_ticket_keys_keeps_a_registered_ticket_deliverable() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059, 7] }))
+                .await;
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059, 7],
+                "the newer snapshot must have been applied"
+            );
+
+            fixture.send(20_032, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_explicit_empty_hash_list_clears_the_registration() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059], "dmTicketHashes": [] }))
+                .await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_033, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_ticket_rejected"} 1"#),
+                "{rendered}"
+            );
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_omitted_revoked_key_keeps_prior_tombstones() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture
+                .publish(vec![1059], vec![hash_of(&kept)], vec![hash_of(&revoked)])
+                .await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059, 7],
+                    "dmTicketHashes": [hash_of(&kept), hash_of(&revoked)],
+                }))
+                .await;
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+
+            fixture.send(20_034, contact(&revoked)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "a stored tombstone must veto a re-listed hash"
+            );
+            fixture.send(20_035, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_revocation_without_a_hash_list_vetoes_the_stored_registration() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+
+            fixture.send(20_036, contact(&first)).await.unwrap();
             assert!(fixture.mock.get_sent_messages().is_empty());
         }
 

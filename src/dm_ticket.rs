@@ -27,6 +27,10 @@ pub const TICKET_HASH_LEN: usize = 22;
 /// under NIP-44's 65,535-byte limit.
 pub const MAX_TICKET_HASHES: usize = 2000;
 
+/// Most revoked hashes stored per account. Mobile caps its newest-first
+/// tombstone list at 2400 entries, so a well-formed list always fits.
+pub const MAX_REVOKED_TICKET_HASHES: usize = 2400;
+
 /// A contact's push ticket: 32 bytes presented as 64 lowercase hex characters.
 pub struct PushTicket([u8; 32]);
 
@@ -143,24 +147,30 @@ pub fn registered_hashes(active: &[String], revoked: &[String], max: usize) -> R
     result
 }
 
-/// Reads a list of hash strings without echoing a malformed value.
+/// Reads an optional list of hash strings without echoing a malformed value.
+///
+/// Only a JSON array counts as present. A missing key, `null` or any other
+/// value reads as `None`, which the preferences handler treats as "unchanged",
+/// so a malformed revoked list can never wipe stored tombstones.
 ///
 /// A typed `Vec<String>` would make serde quote an offending entry in its
-/// error, and the preferences handler logs that error. A non-list counts as
-/// empty; a non-string entry becomes an invalid (empty) entry.
-pub fn lenient_hash_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+/// error, and the preferences handler logs that error. A non-string entry
+/// becomes an invalid (empty) entry. Use with `#[serde(default)]`.
+pub fn lenient_optional_hash_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: Deserializer<'de>,
 {
     Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Array(values) => values
-            .into_iter()
-            .map(|value| match value {
-                serde_json::Value::String(value) => value,
-                _ => String::new(),
-            })
-            .collect(),
-        _ => Vec::new(),
+        serde_json::Value::Array(values) => Some(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    serde_json::Value::String(value) => value,
+                    _ => String::new(),
+                })
+                .collect(),
+        ),
+        _ => None,
     })
 }
 
@@ -264,14 +274,26 @@ mod tests {
     fn lenient_list_never_echoes_a_malformed_value() {
         #[derive(Deserialize)]
         struct Payload {
-            #[serde(default, deserialize_with = "lenient_hash_list")]
-            hashes: Vec<String>,
+            #[serde(default, deserialize_with = "lenient_optional_hash_list")]
+            hashes: Option<Vec<String>>,
         }
         let parsed: Payload =
             serde_json::from_str(r#"{"hashes":["Zmh6rfhivXdsj8GLjp-OIA",7]}"#).unwrap();
-        assert_eq!(parsed.hashes, vec!["Zmh6rfhivXdsj8GLjp-OIA", ""]);
-        let parsed: Payload =
-            serde_json::from_str(r#"{"hashes":"Zmh6rfhivXdsj8GLjp-OIA"}"#).unwrap();
-        assert!(parsed.hashes.is_empty());
+        assert_eq!(parsed.hashes.unwrap(), vec!["Zmh6rfhivXdsj8GLjp-OIA", ""]);
+    }
+
+    #[test]
+    fn only_an_array_counts_as_a_present_list() {
+        #[derive(Deserialize)]
+        struct Payload {
+            #[serde(default, deserialize_with = "lenient_optional_hash_list")]
+            hashes: Option<Vec<String>>,
+        }
+        let read = |json: &str| serde_json::from_str::<Payload>(json).unwrap().hashes;
+        assert_eq!(read(r#"{}"#), None);
+        assert_eq!(read(r#"{"hashes":null}"#), None);
+        assert_eq!(read(r#"{"hashes":"Zmh6rfhivXdsj8GLjp-OIA"}"#), None);
+        assert_eq!(read(r#"{"hashes":{}}"#), None);
+        assert_eq!(read(r#"{"hashes":[]}"#), Some(Vec::new()));
     }
 }
