@@ -120,6 +120,8 @@ const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
 const DM_TICKET_HASHES_KEY_PREFIX: &str = "dm_ticket_hashes:";
 const DM_TICKET_REVOKED_HASHES_KEY_PREFIX: &str = "dm_ticket_revoked_hashes:";
+const DM_TICKET_HASHES_VERSION_KEY_PREFIX: &str = "dm_ticket_hashes_version:";
+const DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX: &str = "dm_ticket_revoked_hashes_version:";
 
 /// Build the Redis key for a user's preferences
 pub fn build_preferences_key(pubkey: &str) -> String {
@@ -132,8 +134,8 @@ fn build_campaign_consent_key(pubkey: &str) -> String {
 
 /// Redis set of the account's registered DM ticket hashes.
 ///
-/// Written only by [`apply_preference_event`], in the same script and behind
-/// the same version guard as the kind list that carries DM consent.
+/// Written only by [`apply_preference_event`], in the same script as the kind
+/// list that carries DM consent, behind its own version stamp.
 pub(crate) fn build_dm_ticket_hashes_key(pubkey: &str) -> String {
     format!("{DM_TICKET_HASHES_KEY_PREFIX}{pubkey}")
 }
@@ -168,14 +170,34 @@ pub async fn campaign_consent_enabled(pool: &RedisPool, pubkey: &str) -> Result<
     Ok(value.unwrap_or(false))
 }
 
-/// Apply one signed preference snapshot. The event order, both kinds of
-/// consent and the DM ticket sets advance in one write, across both live and
-/// bootstrap consumers.
+/// Which parts of a preference snapshot were applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PreferenceWrite {
+    /// The kind list and campaign consent.
+    pub preferences: bool,
+    /// The registered DM ticket hashes.
+    pub dm_ticket_hashes: bool,
+    /// The revoked DM ticket hashes.
+    pub dm_ticket_revoked_hashes: bool,
+}
+
+impl PreferenceWrite {
+    pub(crate) fn any(self) -> bool {
+        self.preferences || self.dm_ticket_hashes || self.dm_ticket_revoked_hashes
+    }
+}
+
+/// Apply one signed preference snapshot in one atomic write, across both live
+/// and bootstrap consumers.
 ///
-/// Each ticket list replaces its stored set only when the snapshot carries it.
-/// `None` (the key was omitted) keeps the stored set, so an ordinary
-/// preference change does not drop a registration or a tombstone. An empty
-/// list clears the set.
+/// The kind list (with both kinds of consent), the registered ticket hashes
+/// and the revoked ticket hashes each carry their own `created_at:event_id`
+/// version and apply only from a newer snapshot. A list's version is compared
+/// and advanced only when the snapshot carries that list, so a keyless
+/// snapshot (an ordinary preference change) cannot make an older snapshot's
+/// tombstones unappliable. Last writer wins per list; nothing is merged.
+///
+/// `None` (the key was omitted) keeps the stored set. An empty list clears it.
 pub(crate) async fn apply_preference_event(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
@@ -183,36 +205,47 @@ pub(crate) async fn apply_preference_event(
     campaigns_enabled: bool,
     dm_ticket_hashes: Option<&[String]>,
     dm_ticket_revoked_hashes: Option<&[String]>,
-) -> Result<bool> {
-    // The first 20 characters sort as an unsigned timestamp without Lua's
-    // f64 rounding. Among events at the same second the lower event id wins.
-    // ARGV[5] and ARGV[6] are the list lengths, -1 for an omitted list; the
-    // registered hashes follow, then the revoked ones.
+) -> Result<PreferenceWrite> {
+    // A version's first 20 characters sort as an unsigned timestamp without
+    // Lua's f64 rounding. Among events at the same second the lower event id
+    // wins. ARGV[5] and ARGV[6] are the list lengths, -1 for an omitted list;
+    // the registered hashes follow, then the revoked ones. The result is a
+    // bitmask: 1 preferences, 2 registered hashes, 4 revoked hashes.
     static REPLACE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
-            local old = redis.call('GET', KEYS[1])
-            if old then
-                local old_at = old:sub(1, 20)
-                if old_at > ARGV[1] or (old_at == ARGV[1] and old:sub(21) <= ARGV[2]) then
-                    return 0
+            local stamp = ARGV[1] .. ARGV[2]
+            local function newer(version)
+                local old = redis.call('GET', version)
+                if not old then
+                    return true
                 end
+                local old_at = old:sub(1, 20)
+                return not (old_at > ARGV[1] or (old_at == ARGV[1] and old:sub(21) <= ARGV[2]))
             end
-            redis.call('MSET', KEYS[1], ARGV[1] .. ARGV[2], KEYS[2], ARGV[3], KEYS[3], ARGV[4])
+            local applied = 0
+            if newer(KEYS[1]) then
+                redis.call('MSET', KEYS[1], stamp, KEYS[2], ARGV[3], KEYS[3], ARGV[4])
+                applied = 1
+            end
             local cursor = 7
-            local function replace(key, count)
+            local function replace(key, version, count, bit)
                 if count < 0 then
                     return
                 end
-                redis.call('DEL', key)
-                if count > 0 then
-                    redis.call('SADD', key, unpack(ARGV, cursor, cursor + count - 1))
+                if newer(version) then
+                    redis.call('SET', version, stamp)
+                    redis.call('DEL', key)
+                    if count > 0 then
+                        redis.call('SADD', key, unpack(ARGV, cursor, cursor + count - 1))
+                    end
+                    applied = applied + bit
                 end
                 cursor = cursor + count
             end
-            replace(KEYS[4], tonumber(ARGV[5]))
-            replace(KEYS[5], tonumber(ARGV[6]))
-            return 1
+            replace(KEYS[4], KEYS[6], tonumber(ARGV[5]), 2)
+            replace(KEYS[5], KEYS[7], tonumber(ARGV[6]), 4)
+            return applied
         "#,
         )
     });
@@ -231,6 +264,10 @@ pub(crate) async fn apply_preference_event(
         .key(build_campaign_consent_key(&owner))
         .key(build_dm_ticket_hashes_key(&owner))
         .key(build_dm_ticket_revoked_hashes_key(&owner))
+        .key(format!("{DM_TICKET_HASHES_VERSION_KEY_PREFIX}{owner}"))
+        .key(format!(
+            "{DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX}{owner}"
+        ))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
@@ -244,10 +281,15 @@ pub(crate) async fn apply_preference_event(
     {
         invocation.arg(hash);
     }
-    invocation
+    let applied: u8 = invocation
         .invoke_async(&mut *conn)
         .await
-        .map_err(ServiceError::Redis)
+        .map_err(ServiceError::Redis)?;
+    Ok(PreferenceWrite {
+        preferences: applied & 1 != 0,
+        dm_ticket_hashes: applied & 2 != 0,
+        dm_ticket_revoked_hashes: applied & 4 != 0,
+    })
 }
 
 /// Stores notification kinds and campaign consent as one atomic preference update.

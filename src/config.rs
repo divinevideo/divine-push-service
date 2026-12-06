@@ -62,6 +62,9 @@ pub struct DmSettings {
     pub contact_window_secs: u64,
 }
 
+/// Shortest accepted collapse secret: a full 256-bit HMAC key.
+const MIN_COLLAPSE_SECRET_BYTES: usize = 32;
+
 fn default_contact_hourly_cap() -> u64 {
     60
 }
@@ -98,8 +101,14 @@ impl std::fmt::Debug for DmSettings {
 impl DmSettings {
     /// Rejects values that would silently disable or unbound contact pushes.
     pub fn validate(&self) -> Result<(), String> {
-        if self.collapse_secret.as_deref().is_some_and(str::is_empty) {
-            return Err("dm.collapse_secret must not be empty when configured".to_string());
+        if self
+            .collapse_secret
+            .as_deref()
+            .is_some_and(|secret| secret.len() < MIN_COLLAPSE_SECRET_BYTES)
+        {
+            return Err(format!(
+                "dm.collapse_secret must be at least {MIN_COLLAPSE_SECRET_BYTES} bytes when configured"
+            ));
         }
         if self.contact_hourly_cap == 0 {
             return Err("dm.contact_hourly_cap must be greater than 0".to_string());
@@ -1246,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn contact_dm_settings_reject_an_empty_secret_and_zero_bounds() {
+    fn contact_dm_settings_reject_a_short_secret_and_zero_bounds() {
         let mut settings = load_runtime_settings("settings.yaml");
         settings.dm.collapse_secret = Some(String::new());
         assert!(settings
@@ -1254,7 +1263,15 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("dm.collapse_secret"));
-        settings.dm.collapse_secret = Some("synthetic-secret".into());
+        settings.dm.collapse_secret = Some("s".repeat(31));
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("at least 32 bytes"));
+        settings.dm.collapse_secret = Some("s".repeat(32));
+        assert!(settings.validate().is_ok(), "32 bytes is enough");
+        settings.dm.collapse_secret = Some("synthetic-secret-0123456789abcdef".into());
         settings.dm.contact_hourly_cap = 0;
         assert!(settings.validate().is_err());
         settings.dm.contact_hourly_cap = 60;

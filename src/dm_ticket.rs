@@ -107,7 +107,9 @@ pub fn collapse_id(secret: &[u8], recipient: &PublicKey, hash: &TicketHash) -> S
 }
 
 /// The registered set derived from one preferences snapshot.
-#[derive(Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` shows only counts: the hashes must never reach a log.
+#[derive(Default, PartialEq, Eq)]
 pub struct RegisteredHashes {
     /// Canonical hashes to store, in the client's order, at most the cap.
     pub hashes: Vec<String>,
@@ -115,6 +117,16 @@ pub struct RegisteredHashes {
     pub overflow: usize,
     /// Entries that were not a canonical hash.
     pub invalid: usize,
+}
+
+impl std::fmt::Debug for RegisteredHashes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredHashes")
+            .field("hashes", &format_args!("<{} redacted>", self.hashes.len()))
+            .field("overflow", &self.overflow)
+            .field("invalid", &self.invalid)
+            .finish()
+    }
 }
 
 /// Active hashes minus revoked ones, deduplicated and capped.
@@ -225,6 +237,16 @@ mod tests {
         let other = nostr_sdk::Keys::generate().public_key();
         assert_ne!(id, collapse_id(b"secret-one", &other, &hash));
         assert!(!id.contains(&hash.encoded()));
+    }
+
+    #[test]
+    fn registered_hashes_debug_shows_counts_not_hashes() {
+        let a = PushTicket::parse(&"0".repeat(64)).unwrap().hash().encoded();
+        let result = registered_hashes(&[a.clone(), "nope".into()], &[], MAX_TICKET_HASHES);
+        let rendered = format!("{result:?}");
+        assert!(!rendered.contains(&a), "{rendered}");
+        assert!(rendered.contains("<1 redacted>"), "{rendered}");
+        assert!(rendered.contains("invalid: 1"), "{rendered}");
     }
 
     #[test]

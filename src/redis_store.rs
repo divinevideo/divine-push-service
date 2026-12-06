@@ -168,6 +168,35 @@ pub async fn all_registered_pubkeys(pool: &RedisPool) -> Result<Vec<String>> {
     Ok(pubkeys.into_iter().collect())
 }
 
+/// True when `recipient` has registered `ticket_hash` and not revoked it.
+///
+/// Read-only, so a made-up ticket leaves no state behind. Delivery checks
+/// again in [`direct_message_tokens`], in the same snapshot as consent.
+pub(crate) async fn contact_ticket_allowed(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    ticket_hash: &str,
+) -> Result<bool> {
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
+    let (registered, revoked): (bool, bool) = redis::pipe()
+        .cmd("SISMEMBER")
+        .arg(crate::preferences::build_dm_ticket_hashes_key(&owner))
+        .arg(ticket_hash)
+        .cmd("SISMEMBER")
+        .arg(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
+        .arg(ticket_hash)
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(registered && !revoked)
+}
+
 /// Filter awake devices against the current account choice and the owner
 /// of each device's routing capability in the same Redis snapshot.
 pub(crate) async fn direct_message_tokens(
