@@ -698,21 +698,40 @@ fn default_token_max_age() -> i64 {
     90
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct ServerSettings {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
-    /// Bearer token for trusted internal notification requests.
+    /// Bearer token for trusted internal notification requests, accepted for
+    /// every internal endpoint and every direct-message type.
     ///
-    /// The internal endpoint is unavailable when this is unset.
+    /// The internal endpoint is unavailable when neither token is set.
     #[serde(default)]
     pub internal_api_token: Option<String>,
+    /// Bearer token scoped to the relay's contact-DM alerts: accepted on the
+    /// direct-message hook only for `messageType: direct_message`.
+    ///
+    /// Env override: `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN`.
+    #[serde(default)]
+    pub relay_notify_token: Option<String>,
+}
+
+impl std::fmt::Debug for ServerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |token: &Option<String>| token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("ServerSettings")
+            .field("listen_addr", &self.listen_addr)
+            .field("internal_api_token", &redacted(&self.internal_api_token))
+            .field("relay_notify_token", &redacted(&self.relay_notify_token))
+            .finish()
+    }
 }
 
 fn default_server_settings() -> ServerSettings {
     ServerSettings {
         listen_addr: default_listen_addr(),
         internal_api_token: None,
+        relay_notify_token: None,
     }
 }
 
@@ -1000,6 +1019,22 @@ impl Settings {
             ));
         }
 
+        if let Some(relay) = self.server.relay_notify_token.as_deref() {
+            if relay.is_empty() {
+                return Err(ConfigError::Message(
+                    "server.relay_notify_token must not be empty when configured".to_string(),
+                ));
+            }
+            // A shared value would authenticate as the internal token and
+            // silently lift the relay's direct_message-only scope.
+            if self.server.internal_api_token.as_deref() == Some(relay) {
+                return Err(ConfigError::Message(
+                    "server.relay_notify_token must differ from server.internal_api_token"
+                        .to_string(),
+                ));
+            }
+        }
+
         // The bypass skips the kind 3083 consent and quiet-hours checks for
         // every recipient, so it is only safe narrowed to known staff. An
         // empty allowlist means "no restriction", which would let a campaign
@@ -1256,6 +1291,46 @@ mod tests {
                 "video-coordinate delivery records must outlive event-id claims"
             );
         }
+    }
+
+    #[test]
+    fn relay_notify_token_accepts_the_documented_environment_override() {
+        const NAME: &str = "NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN";
+        let _guard = EnvVarGuard(NAME);
+        std::env::set_var(NAME, "relay-environment-token");
+
+        let settings = Settings::new().unwrap();
+
+        assert_eq!(
+            settings.server.relay_notify_token.as_deref(),
+            Some("relay-environment-token")
+        );
+    }
+
+    #[test]
+    fn relay_notify_token_must_be_non_empty_and_distinct() {
+        let mut settings = load_runtime_settings("settings.yaml");
+        assert!(settings.server.relay_notify_token.is_none());
+        settings.server.relay_notify_token = Some(String::new());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("server.relay_notify_token"));
+        settings.server.internal_api_token = Some("synthetic-internal".into());
+        settings.server.relay_notify_token = Some("synthetic-internal".into());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("must differ"));
+        settings.server.relay_notify_token = Some("synthetic-relay".into());
+        assert!(settings.validate().is_ok());
+        let rendered = format!("{:?}", settings.server);
+        assert!(
+            !rendered.contains("synthetic-internal") && !rendered.contains("synthetic-relay"),
+            "{rendered}"
+        );
     }
 
     #[test]

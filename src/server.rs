@@ -7,7 +7,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use nostr_sdk::{EventId, PublicKey};
@@ -67,6 +67,7 @@ pub struct ServerState {
     health: Arc<TaskHealth>,
     metrics: PrometheusHandle,
     internal_api_token: Option<String>,
+    relay_notify_token: Option<String>,
     direct_message_delivery: Arc<dyn DirectMessageDelivery>,
     activity_pool: Option<crate::redis_store::RedisPool>,
 }
@@ -83,6 +84,7 @@ impl ServerState {
             health,
             metrics,
             internal_api_token: app_state.settings.server.internal_api_token.clone(),
+            relay_notify_token: app_state.settings.server.relay_notify_token.clone(),
             activity_pool: Some(app_state.redis_pool.clone()),
             direct_message_delivery: Arc::new(AppDirectMessageDelivery { app_state, token }),
         }
@@ -283,9 +285,18 @@ async fn metrics(
 
 async fn direct_message(
     State(state): State<ServerState>,
+    Extension(caller): Extension<DirectMessageCaller>,
     Json(request): Json<DirectMessageRequest>,
 ) -> Response {
     let message_type = request.message_type.label();
+    // The relay token is scoped to contact alerts. Any other type is refused
+    // before validation, exactly as a wrong token would be.
+    if caller == DirectMessageCaller::Relay
+        && !matches!(request.message_type, DirectMessageType::DirectMessage)
+    {
+        crate::metrics::internal_dm_request("unauthorized", message_type);
+        return error_response(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
     let invalid = |message| {
         crate::metrics::internal_dm_request("invalid", message_type);
         error_response(StatusCode::BAD_REQUEST, message)
@@ -333,23 +344,40 @@ async fn direct_message(
     }
 }
 
+/// Which credential authenticated a direct-message request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectMessageCaller {
+    /// `server.internal_api_token`: every message type.
+    Internal,
+    /// `server.relay_notify_token`: `direct_message` only.
+    Relay,
+}
+
 async fn require_internal_api_token(
     State(state): State<ServerState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(expected_token) = state.internal_api_token.as_deref() else {
+    let internal = state.internal_api_token.as_deref();
+    let relay = state.relay_notify_token.as_deref();
+    if internal.is_none() && relay.is_none() {
         crate::metrics::internal_dm_request("disabled", "unknown");
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "Internal push endpoint is not configured",
         );
-    };
+    }
 
-    if !has_bearer_token(request.headers(), expected_token) {
+    let headers = request.headers();
+    let caller = if internal.is_some_and(|token| has_bearer_token(headers, token)) {
+        DirectMessageCaller::Internal
+    } else if relay.is_some_and(|token| has_bearer_token(headers, token)) {
+        DirectMessageCaller::Relay
+    } else {
         crate::metrics::internal_dm_request("unauthorized", "unknown");
         return error_response(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
+    };
+    request.extensions_mut().insert(caller);
 
     next.run(request).await
 }
@@ -367,6 +395,7 @@ fn has_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
         return false;
     }
 
+    // blake3::Hash compares in constant time.
     blake3::hash(provided_token.as_bytes()) == blake3::hash(expected_token.as_bytes())
 }
 
@@ -510,6 +539,7 @@ mod tests {
             health,
             metrics,
             internal_api_token: Some("test-token".to_string()),
+            relay_notify_token: None,
             activity_pool: None,
             direct_message_delivery: Arc::new(MockDelivery::default()),
         }
@@ -773,6 +803,7 @@ mod tests {
             health: Arc::new(TaskHealth::new()),
             metrics: handle,
             internal_api_token: Some("test-token".to_string()),
+            relay_notify_token: None,
             activity_pool: None,
             direct_message_delivery: Arc::new(MockDelivery::default()),
         })
@@ -886,6 +917,7 @@ mod tests {
             health: Arc::new(TaskHealth::new()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
+            relay_notify_token: None,
             activity_pool: None,
             direct_message_delivery: delivery.clone(),
         };
@@ -913,6 +945,7 @@ mod tests {
             health: Arc::new(TaskHealth::new()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
+            relay_notify_token: None,
             activity_pool: None,
             direct_message_delivery: delivery,
         }
@@ -947,6 +980,126 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    const RELAY_TOKEN: &str = "relay-test-token";
+    const MESSAGE_TYPES: [&str; 3] = ["direct_message", "moderation_notice", "report_outcome"];
+
+    fn scoped_state(delivery: Arc<MockDelivery>, relay: Option<&str>) -> ServerState {
+        ServerState {
+            relay_notify_token: relay.map(str::to_string),
+            ..contact_state(delivery)
+        }
+    }
+
+    /// Posts a valid request of `message_type` (with a ticket only where one
+    /// is required) under `token`.
+    async fn post_as(state: ServerState, token: &str, message_type: &str) -> (StatusCode, String) {
+        let mut request = serde_json::json!({
+            "eventId": "1".repeat(64),
+            "recipientPubkey": nostr_sdk::Keys::generate().public_key().to_hex(),
+            "messageType": message_type,
+        });
+        if message_type == "direct_message" {
+            request["ticket"] = "ab".repeat(32).into();
+        }
+        let response = router(state)
+            .oneshot(direct_message_request(Some(token), &request.to_string()))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn relay_token_delivers_a_direct_message() {
+        let delivery = Arc::new(MockDelivery::default());
+        let (status, _) = post_as(
+            scoped_state(delivery.clone(), Some(RELAY_TOKEN)),
+            RELAY_TOKEN,
+            "direct_message",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(*delivery.kinds.lock().unwrap(), ["direct_message"]);
+    }
+
+    #[tokio::test]
+    async fn relay_token_is_refused_like_a_wrong_token_for_other_types() {
+        let delivery = Arc::new(MockDelivery::default());
+        for message_type in ["moderation_notice", "report_outcome"] {
+            let state = scoped_state(delivery.clone(), Some(RELAY_TOKEN));
+            let relay = post_as(state.clone(), RELAY_TOKEN, message_type).await;
+            let wrong = post_as(state, "wrong-token", message_type).await;
+            assert_eq!(relay.0, StatusCode::UNAUTHORIZED, "{message_type}");
+            assert_eq!(relay, wrong, "{message_type}");
+        }
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_only_configuration_still_scopes_the_relay_token() {
+        let delivery = Arc::new(MockDelivery::default());
+        let mut state = scoped_state(delivery.clone(), Some(RELAY_TOKEN));
+        state.internal_api_token = None;
+
+        let (status, _) = post_as(state.clone(), RELAY_TOKEN, "direct_message").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = post_as(state, RELAY_TOKEN, "moderation_notice").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(*delivery.kinds.lock().unwrap(), ["direct_message"]);
+    }
+
+    #[tokio::test]
+    async fn internal_token_works_for_every_type_alongside_a_relay_token() {
+        let delivery = Arc::new(MockDelivery::default());
+        for message_type in MESSAGE_TYPES {
+            let (status, _) = post_as(
+                scoped_state(delivery.clone(), Some(RELAY_TOKEN)),
+                "test-token",
+                message_type,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{message_type}");
+        }
+        assert_eq!(*delivery.kinds.lock().unwrap(), MESSAGE_TYPES);
+    }
+
+    #[tokio::test]
+    async fn an_unset_relay_token_changes_nothing() {
+        let delivery = Arc::new(MockDelivery::default());
+        for message_type in MESSAGE_TYPES {
+            let state = scoped_state(delivery.clone(), None);
+            let (status, _) = post_as(state.clone(), "test-token", message_type).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{message_type}");
+            let (status, _) = post_as(state, RELAY_TOKEN, message_type).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{message_type}");
+        }
+        assert_eq!(*delivery.kinds.lock().unwrap(), MESSAGE_TYPES);
+    }
+
+    #[tokio::test]
+    async fn relay_token_is_refused_on_the_activity_endpoint() {
+        let response = router(scoped_state(
+            Arc::new(MockDelivery::default()),
+            Some(RELAY_TOKEN),
+        ))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/v1/activity")
+                .header("content-type", "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {RELAY_TOKEN}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1040,6 +1193,7 @@ mod tests {
             health: Arc::new(TaskHealth::new()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
+            relay_notify_token: None,
             activity_pool: None,
             direct_message_delivery: Arc::new(FailingDelivery(ServiceError::Internal(
                 "private Redis host".to_string(),
@@ -1068,6 +1222,7 @@ mod tests {
             health: Arc::new(TaskHealth::new()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
+            relay_notify_token: None,
             activity_pool: None,
             direct_message_delivery: Arc::new(FailingDelivery(ServiceError::Cancelled)),
         };
