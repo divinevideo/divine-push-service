@@ -197,7 +197,8 @@ about the recipient's tickets. The refusal is counted on
 `dm_contact_unconfigured` (secret unset) or `dm_ticket_rejected` (unknown or
 revoked ticket). The ticket is checked in the same Redis snapshot as consent and
 device capability, both before the delivery claim and again before the budget
-is reserved, so a revocation landing mid-delivery still stops the push.
+is reserved, and once more with the reservation immediately before the provider
+request, so a revocation applied before that last check stops the push.
 
 Contact messages are their own delivery class:
 

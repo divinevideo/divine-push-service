@@ -277,19 +277,25 @@ pub async fn reserve_contact_message(
     Ok(decision)
 }
 
-/// Recheck a contact reservation immediately before the provider request.
-/// Never charges the budget or opens a window.
+/// Recheck a contact reservation, and that `ticket_hash` is still registered
+/// and not revoked, immediately before the provider request. Never charges the
+/// budget or opens a window.
 pub async fn validate_contact_reservation(
     pool: &RedisPool,
     recipient: &PublicKey,
     identity: &str,
     window: &str,
     generation: Option<u64>,
+    ticket_hash: &str,
 ) -> Result<bool> {
     static VALIDATE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
             local now = tonumber(redis.call('TIME')[1])
+            -- A revocation applied since the preflight ticket check stops
+            -- the push.
+            if redis.call('SISMEMBER', KEYS[6], ARGV[3]) == 0 then return 0 end
+            if redis.call('SISMEMBER', KEYS[7], ARGV[3]) == 1 then return 0 end
             redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
             if redis.call('ZCARD', KEYS[3]) > 0 then return 0 end
             local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
@@ -315,8 +321,13 @@ pub async fn validate_contact_reservation(
         .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
         .key(format!("{CONTACT_GENERATIONS_PREFIX}:{owner}"))
         .key(format!("{CONTACT_WINDOW_PREFIX}:{owner}:{window}"))
+        .key(crate::preferences::build_dm_ticket_hashes_key(&owner))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
         .arg(identity)
         .arg(generation.map(|g| g.to_string()).unwrap_or_default())
+        .arg(ticket_hash)
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)
