@@ -156,7 +156,8 @@ Trusted senders request a generic direct-message push with
   accepted for `direct_message`, so single-token setups keep working. Giving
   the relay its own token limits what a leaked relay credential can send.
 - The relay token must differ from the internal token (startup fails
-  otherwise), since a shared value would authenticate with full scope.
+  otherwise), since a shared value would authenticate with full scope. It must
+  also have no surrounding whitespace, which could never match a bearer header.
 - Both tokens are compared in constant time and never logged; `Debug` output of
   the server settings redacts them.
 - The endpoint is unavailable (`503`) only when neither token is set.
