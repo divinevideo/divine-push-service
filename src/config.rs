@@ -1027,10 +1027,10 @@ impl Settings {
                     "server.relay_notify_token must not be empty when configured".to_string(),
                 ));
             }
-            // Such a token cannot be sent in the usual `Bearer <token>` form
-            // (header parsing drops trailing whitespace), so the relay would
-            // get 401 on every request. A secret written from a file with a
-            // trailing newline is the usual cause.
+            // Trailing whitespace never arrives in a header, so such a token
+            // would get 401 on every request; a secret written from a file
+            // with a trailing newline is the usual cause. Leading whitespace
+            // is refused as the same kind of mistake.
             if relay.trim() != relay {
                 return Err(ConfigError::Message(
                     "server.relay_notify_token must not have surrounding whitespace".to_string(),
