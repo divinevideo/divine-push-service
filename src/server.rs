@@ -476,7 +476,11 @@ mod tests {
             kind: event_handler::DirectMessageKind,
         ) -> Result<()> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.kinds.lock().unwrap().push(kind.metric_label());
+            self.kinds.lock().unwrap().push(match kind {
+                event_handler::DirectMessageKind::ModerationNotice => "moderation_notice",
+                event_handler::DirectMessageKind::ReportOutcome => "report_outcome",
+                event_handler::DirectMessageKind::Contact(_) => "direct_message",
+            });
             Ok(())
         }
     }
