@@ -1164,6 +1164,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn internal_dm_requests_are_counted_by_their_wire_message_type() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        {
+            let _local = ::metrics::set_default_local_recorder(&recorder);
+            let delivery = Arc::new(MockDelivery::default());
+            for (message_type, ticket) in [
+                ("moderation_notice", None),
+                ("report_outcome", None),
+                ("direct_message", Some("ab".repeat(32))),
+            ] {
+                let (status, _) = post_classified(
+                    contact_state(delivery.clone()),
+                    message_type,
+                    ticket.as_deref(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{message_type}");
+            }
+        }
+        handle.run_upkeep();
+        let rendered = handle.render();
+        for message_type in ["moderation_notice", "report_outcome", "direct_message"] {
+            let line = format!(
+                r#"push_internal_dm_requests_total{{outcome="processed",message_type="{message_type}"}} 1"#
+            );
+            assert!(rendered.contains(&line), "{rendered}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_non_string_ticket_gets_the_static_400_without_echoing_it() {
         let delivery = Arc::new(MockDelivery::default());
         for ticket in [
