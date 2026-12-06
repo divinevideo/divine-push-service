@@ -191,8 +191,11 @@ SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
 client pins the same vectors: ticket `"0"*64` hashes to
 `Zmh6rfhivXdsj8GLjp-OIA`, and `"ab"*32` to `mi2y4j8VBM0FZgZVOsBJxQ`.
 
-Any other outcome returns the hook's normal `204`, so a caller learns nothing
-about the recipient's tickets. The refusal is counted on
+Any other outcome returns the hook's normal `204`, the same status as a
+delivered push, so the status alone does not reveal the recipient's tickets.
+Timing still can: only a registered ticket goes on to delivery, which takes
+longer and can return `5xx` during a provider failure. The caller must not
+pass this hook's status or latency back to the sender. The refusal is counted on
 `push_delivery_policy_total` as `dm_contact_disabled` (switch off),
 `dm_contact_unconfigured` (secret unset) or `dm_ticket_rejected` (unknown or
 revoked ticket). The ticket is checked in the same Redis snapshot as consent and
