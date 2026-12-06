@@ -556,7 +556,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         return Ok(());
     }
 
-    if preferences::apply_preference_event(
+    let written = preferences::apply_preference_event(
         &state.redis_pool,
         event,
         &prefs,
@@ -564,32 +564,39 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         registered.as_ref().map(|set| set.hashes.as_slice()),
         revoked.as_ref().map(|set| set.hashes.as_slice()),
     )
-    .await?
+    .await?;
+    if let Some(registered) = registered.as_ref().filter(|_| written.dm_ticket_hashes) {
+        if registered.overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("overflow", registered.overflow as u64);
+        }
+        if registered.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
+        }
+    }
+    if let Some(revoked) = revoked
+        .as_ref()
+        .filter(|_| written.dm_ticket_revoked_hashes)
     {
-        if let Some(registered) = &registered {
-            if registered.overflow > 0 {
-                crate::metrics::dm_ticket_hashes_dropped("overflow", registered.overflow as u64);
-            }
-            if registered.invalid > 0 {
-                crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
-            }
+        if revoked.overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_overflow", revoked.overflow as u64);
         }
-        if let Some(revoked) = &revoked {
-            if revoked.overflow > 0 {
-                crate::metrics::dm_ticket_hashes_dropped(
-                    "revoked_overflow",
-                    revoked.overflow as u64,
-                );
-            }
-            if revoked.invalid > 0 {
-                crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
-            }
+        if revoked.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
         }
+    }
+    if written.any() {
         info!(
             event_id = %event.id,
             pubkey = %event.pubkey,
-            dm_ticket_count = ?registered.as_ref().map(|set| set.hashes.len()),
-            dm_ticket_revoked_count = ?revoked.as_ref().map(|set| set.hashes.len()),
+            preferences_applied = written.preferences,
+            dm_ticket_count = ?registered
+                .as_ref()
+                .filter(|_| written.dm_ticket_hashes)
+                .map(|set| set.hashes.len()),
+            dm_ticket_revoked_count = ?revoked
+                .as_ref()
+                .filter(|_| written.dm_ticket_revoked_hashes)
+                .map(|set| set.hashes.len()),
             "Updated user preferences"
         );
     }
@@ -1965,8 +1972,17 @@ pub async fn send_direct_message_notification(
                 return Ok(());
             };
             let hash = ticket.hash();
+            let ticket_hash = hash.encoded();
+            // Checked before any delivery state (work generation, claim or
+            // budget) is written, so a made-up ticket leaves nothing behind.
+            if !redis_store::contact_ticket_allowed(&state.redis_pool, target_pubkey, &ticket_hash)
+                .await?
+            {
+                crate::notification_delivery::outcome("dm_ticket_rejected");
+                return Ok(());
+            }
             Some(ContactContext {
-                ticket_hash: hash.encoded(),
+                ticket_hash,
                 pseudonym: crate::dm_ticket::collapse_id(secret.as_bytes(), target_pubkey, &hash),
             })
         }
@@ -9654,7 +9670,7 @@ mod tests {
     mod contact_dm {
         use super::*;
 
-        const SECRET: &str = "synthetic-collapse-secret";
+        const SECRET: &str = "synthetic-collapse-secret-0123456789";
 
         fn ticket(seed: u64) -> String {
             let mut bytes = [0u8; 32];
@@ -9737,6 +9753,10 @@ mod tests {
             }
 
             fn preference_event(&self, payload: serde_json::Value) -> Event {
+                self.preference_event_at(payload, next_device_control_timestamp())
+            }
+
+            fn preference_event_at(&self, payload: serde_json::Value, at: Timestamp) -> Event {
                 let ciphertext = nostr_sdk::nips::nip44::encrypt(
                     self.user.secret_key(),
                     &self.service.public_key(),
@@ -9745,7 +9765,7 @@ mod tests {
                 )
                 .unwrap();
                 EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), ciphertext)
-                    .custom_created_at(next_device_control_timestamp())
+                    .custom_created_at(at)
                     .tag(Tag::public_key(self.service.public_key()))
                     .sign_with_keys(&self.user)
                     .unwrap()
@@ -9768,6 +9788,59 @@ mod tests {
                 handle_preferences_update(&self.state, &event)
                     .await
                     .unwrap();
+            }
+
+            async fn apply_event(&self, event: &Event) {
+                handle_preferences_update(&self.state, event).await.unwrap();
+            }
+
+            fn window_key(&self, ticket: &str) -> String {
+                let pseudonym = crate::dm_ticket::collapse_id(
+                    SECRET.as_bytes(),
+                    &self.owner(),
+                    &crate::dm_ticket::PushTicket::parse(ticket).unwrap().hash(),
+                );
+                format!(
+                    "delivery_contact_window:{}:{pseudonym}",
+                    self.owner().to_hex()
+                )
+            }
+
+            /// Feed events through the real handler loop, as relays deliver them.
+            async fn ingest(&self, events: Vec<(Event, EventContext)>) {
+                let (tx, rx) = tokio::sync::mpsc::channel(events.len());
+                for (event, context) in events {
+                    tx.send((Box::new(event), context)).await.unwrap();
+                }
+                drop(tx);
+                run(self.state.clone(), rx, CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+
+            /// Every Redis key naming the owner, sorted.
+            async fn owner_keys(&self) -> Vec<String> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let mut keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!("*{}*", self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            }
+
+            async fn work_generation_keys(&self) -> usize {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!(
+                        "notification_work_generation:{}:*",
+                        self.owner().to_hex()
+                    ))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                keys.len()
             }
 
             async fn stored_kinds(&self) -> Vec<u16> {
@@ -10039,6 +10112,255 @@ mod tests {
 
             fixture.send(20_036, contact(&first)).await.unwrap();
             assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_newer_keyless_snapshot_cannot_swallow_an_older_tombstone() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let tombstone = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketRevokedHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&tombstone).await;
+
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059, 7],
+                "the older snapshot must lose on the kind list"
+            );
+            fixture.send(20_037, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ingress_keeps_an_older_tombstone_behind_a_newer_keyless_snapshot() {
+            use EventContext::{Historical, Live};
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let tombstone = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketRevokedHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture
+                .ingest(vec![(keyless, Live), (tombstone, Historical)])
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_048, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_same_second_keyless_snapshot_with_a_lower_id_cannot_swallow_a_tombstone() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let at = next_device_control_timestamp();
+            // NIP-44 nonces make every event id random; retry until the keyless
+            // snapshot wins the same-second tie on the kind list.
+            let (keyless, tombstone) = loop {
+                let keyless =
+                    fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), at);
+                let tombstone = fixture.preference_event_at(
+                    serde_json::json!({
+                        "kinds": [1059],
+                        "dmTicketRevokedHashes": [hash_of(&first)],
+                    }),
+                    at,
+                );
+                if keyless.id.to_hex() < tombstone.id.to_hex() {
+                    break (keyless, tombstone);
+                }
+            };
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&tombstone).await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_038, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_tombstone_followed_by_a_keyless_snapshot_still_vetoes() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059, 7] }))
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_039, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_older_keyed_replay_cannot_restore_a_revoked_ticket() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let older = fixture.preference_event(serde_json::json!({
+                "kinds": [1059],
+                "dmTicketHashes": [hash_of(&first)],
+                "dmTicketRevokedHashes": [],
+            }));
+            fixture.apply_event(&older).await;
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketHashes": [],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+
+            fixture.apply_event(&older).await;
+
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", preferences::build_dm_ticket_hashes_key(&owner))
+                    .await,
+                0,
+                "the cleared list stays cleared"
+            );
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_revoked_hashes_key(&owner)
+                    )
+                    .await,
+                1,
+                "the tombstone stays"
+            );
+            fixture.send(20_040, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_keyed_list_older_than_a_keyless_snapshot_still_applies() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let keyed = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&keyed).await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_043, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_made_up_ticket_leaves_no_work_generation() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let before = fixture.owner_keys().await;
+            fixture.send(20_044, contact(&ticket(2))).await.unwrap();
+            assert_eq!(fixture.owner_keys().await, before, "no key was written");
+            assert_eq!(fixture.work_generation_keys().await, 0);
+
+            fixture.send(20_045, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.work_generation_keys().await,
+                1,
+                "a registered ticket does record its work generation"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_replay_of_a_delivered_wrap_does_not_reopen_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.send(20_049, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let removed: u64 = redis::cmd("DEL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(removed, 1);
+
+            fixture.send(20_049, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the replay is stopped by its claim"
+            );
+            fixture.send(20_050, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                2,
+                "a new wrap after the window lapsed still delivers"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owners_retry_after_its_window_expired_holds_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_046, contact(&first)).await.is_err());
+            // The owner's window lapses before it retries.
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let removed: u64 = redis::cmd("DEL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(removed, 1, "the failed attempt opened the window");
+            fixture.mock.clear();
+
+            fixture.send(20_046, contact(&first)).await.unwrap();
+            fixture.send(20_047, contact(&first)).await.unwrap();
+
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "another wrap must not push again within 30 s of the retry"
+            );
         }
 
         #[tokio::test]

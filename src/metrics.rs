@@ -65,7 +65,7 @@ pub fn init() -> PrometheusHandle {
     );
     metrics::describe_counter!(
         DM_TICKET_HASHES_DROPPED_TOTAL,
-        "Registered DM ticket hashes dropped from a preferences snapshot, counted by bounded reason (overflow|invalid)"
+        "DM ticket hashes dropped from a preferences snapshot, counted by bounded reason (overflow|invalid for registered hashes, revoked_overflow|revoked_invalid for revoked hashes)"
     );
     metrics::describe_counter!(
         TOKENS_PRUNED_TOTAL,

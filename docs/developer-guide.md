@@ -178,11 +178,13 @@ encrypted kind-3083 preferences (see [User Preferences](#user-preferences)). A
 `direct_message` delivers only when all of these hold:
 
 - the rollout switch `NOSTR_PUSH__DM__CONTACT_ENABLED` is on (default `false`);
-- `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set (the raw ticket hash is never used
-  in its place);
+- `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set, at least 32 bytes (the raw ticket
+  hash is never used in its place; a shorter secret fails startup);
 - the explicit 1059 consent and `directMessageRouting` device gates below pass;
 - the ticket's hash is in the recipient's registered set and not in their
-  revoked set.
+  revoked set. This is checked before any delivery state is written, so a
+  made-up ticket leaves nothing behind, and again in the same Redis snapshot as
+  consent.
 
 The ticket hash is the unpadded base64url encoding of the first 16 bytes of
 SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
@@ -208,7 +210,9 @@ Contact messages are their own delivery class:
   Separate tickets for one contact occupy separate windows.
 - **Retries:** after a confirmed all-token retryable FCM failure the claim is
   released and the hook returns `5xx`. A retry of the owning wrap resumes its
-  decision without charging the budget again or opening another window.
+  decision without charging the budget again. If its window has expired the
+  retry re-opens it for itself, so a different wrap still cannot push within
+  30 seconds of the retry's push.
   Ambiguous sends keep the claim, as for every other push.
 - **Collapse:** the push carries a transport collapse identity, mapped to
   `android.collapse_key` and `apns-collapse-id`: the unpadded base64url
@@ -510,8 +514,13 @@ Each list replaces its stored set only when the snapshot carries it:
 - **Explicit `[]`**: the stored set is cleared.
 - **A list**: the stored set is replaced by it.
 
-Both sets advance behind the same version guard as the kind list, so a
-replayed older snapshot cannot restore a ticket or remove a tombstone.
+The kind list and each ticket list carry their own `created_at:event_id`
+version, with the same ordering rule (newer `created_at` wins; within one
+second the lower event id wins). A list's version is compared and advanced
+only when the snapshot carries that list. So a keyless snapshot with a newer
+timestamp cannot cause an older snapshot's tombstones to be discarded, and a
+replayed older snapshot still cannot restore a ticket or remove a tombstone.
+Last writer wins per list; the service does not merge lists.
 
 At most 2000 registered hashes are kept, in the client's order, after
 removing any revoked in the same snapshot. The overflow is dropped and counted
@@ -786,7 +795,11 @@ The canonical registration and removal rules live in the push specification's
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
-| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced atomically with `user_preferences:{pubkey}` by each newer kind-3083 snapshot |
+| `user_preference_version:{pubkey}` | String | `created_at:event_id` of the kind-3083 snapshot whose kind list and campaign consent are stored |
+| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences) |
+| `dm_ticket_hashes_version:{pubkey}` | String | `created_at:event_id` of the snapshot that last replaced `dm_ticket_hashes:{pubkey}` |
+| `dm_ticket_revoked_hashes:{pubkey}` | Set | Revoked DM ticket hashes (tombstones), replaced by a newer snapshot that carries `dmTicketRevokedHashes`. A hash here never delivers |
+| `dm_ticket_revoked_hashes_version:{pubkey}` | String | `created_at:event_id` of the snapshot that last replaced `dm_ticket_revoked_hashes:{pubkey}` |
 | `delivery_contact_budget:{pubkey}`, `delivery_contact_generations:{pubkey}` | Sorted Set, Hash | Contact-message reservations (one member per wrap) for the 60-per-hour guardrail, and the visit generation each was reserved under |
 | `delivery_contact_window:{pubkey}:{pseudonym}` | String | The wrap that owns a ticket's 30-second decision window. Keyed by the HMAC pseudonym, never the ticket hash |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
