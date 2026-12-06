@@ -182,6 +182,7 @@ pub(crate) struct PreferenceWrite {
 }
 
 impl PreferenceWrite {
+    /// Whether any part of the snapshot was applied.
     pub(crate) fn any(self) -> bool {
         self.preferences || self.dm_ticket_hashes || self.dm_ticket_revoked_hashes
     }

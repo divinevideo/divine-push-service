@@ -178,6 +178,8 @@ pub fn internal_dm_request(outcome: &'static str, message_type: &'static str) {
     .increment(1);
 }
 
+/// Counts DM ticket hashes dropped from a kind-3083 snapshot. `reason` is
+/// `overflow`, `invalid`, `revoked_overflow` or `revoked_invalid`.
 pub fn dm_ticket_hashes_dropped(reason: &'static str, count: u64) {
     metrics::counter!(DM_TICKET_HASHES_DROPPED_TOTAL, "reason" => reason).increment(count);
 }
