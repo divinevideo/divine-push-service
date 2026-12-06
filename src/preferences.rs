@@ -192,8 +192,8 @@ impl PreferenceWrite {
 /// and bootstrap consumers.
 ///
 /// The kind list (with both kinds of consent), the registered ticket hashes
-/// and the revoked ticket hashes each carry their own `created_at:event_id`
-/// version and apply only from a newer snapshot. A list's version is compared
+/// and the revoked ticket hashes each carry their own version (the 20-digit
+/// `created_at` followed by the event id) and apply only from a newer snapshot. A list's version is compared
 /// and advanced only when the snapshot carries that list, so a keyless
 /// snapshot (an ordinary preference change) cannot make an older snapshot's
 /// tombstones unappliable. Last writer wins per list; nothing is merged.
