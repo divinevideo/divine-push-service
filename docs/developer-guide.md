@@ -210,9 +210,9 @@ Contact messages are their own delivery class:
   Separate tickets for one contact occupy separate windows.
 - **Retries:** after a confirmed all-token retryable FCM failure the claim is
   released and the hook returns `5xx`. A retry of the owning wrap resumes its
-  decision without charging the budget again. If its window has expired the
-  retry re-opens it for itself, so a different wrap still cannot push within
-  30 seconds of the retry's push.
+  decision without charging the budget again. The retry re-opens its window,
+  or restarts it if it is still open, so a different wrap still cannot push
+  within 30 seconds of the retry's push.
   Ambiguous sends keep the claim, as for every other push.
 - **Collapse:** the push carries a transport collapse identity, mapped to
   `android.collapse_key` and `apns-collapse-id`: the unpadded base64url

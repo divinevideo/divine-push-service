@@ -10364,6 +10364,39 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn the_owners_retry_inside_its_window_restarts_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_201, contact(&first)).await.is_err());
+            // The retry arrives near the end of the failed attempt's window.
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let _: () = redis::cmd("EXPIRE")
+                .arg(fixture.window_key(&first))
+                .arg(2)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            fixture.mock.clear();
+
+            fixture.send(20_201, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let ttl: i64 = redis::cmd("TTL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert!(
+                ttl > 2,
+                "the retry's push restarts the 30 s window, ttl {ttl}"
+            );
+        }
+
+        #[tokio::test]
         async fn two_messages_within_30_s_from_one_ticket_deliver_one_push() {
             let fixture = Fixture::new().await;
             let first = ticket(1);

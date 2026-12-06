@@ -184,7 +184,8 @@ pub enum ContactDecision {
 /// The first wrap for a recipient and ticket charges the recipient's contact
 /// budget and owns the ticket's decision window. A different wrap inside that
 /// window is coalesced. The owning wrap's retry resumes its decision: it is not
-/// charged again, and if its window has expired it re-opens it for itself.
+/// charged again, and it re-opens its window, or restarts it if it is still
+/// open, so the window runs from the retry's push.
 /// Presence and visit fencing match the other classes.
 pub async fn reserve_contact_message(
     pool: &RedisPool,
@@ -210,9 +211,10 @@ pub async fn reserve_contact_message(
             if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
               local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
               if reserved ~= generation then return 2 end
-              -- A retry after the window expired re-opens it, so another
-              -- wrap cannot push again within the window of this push.
-              redis.call('SET', KEYS[5], ARGV[1], 'NX', 'EX', ARGV[4])
+              -- The retry re-opens its window, or restarts it if it is still
+              -- open, so another wrap cannot push within the window of this
+              -- push. The owner check above leaves the key absent or ours.
+              redis.call('SET', KEYS[5], ARGV[1], 'EX', ARGV[4])
               return 0
             end
             if redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf') >= tonumber(ARGV[2]) then
