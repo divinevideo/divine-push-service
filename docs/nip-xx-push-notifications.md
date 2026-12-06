@@ -28,6 +28,8 @@ All event content fields MUST contain NIP-44 ciphertext strings. The decrypted p
 
 A service MAY additionally read a public NIP-51 list to support per-author
 subscriptions; see [Author subscriptions](#author-subscriptions-kind-30000).
+The same list MAY carry series subscriptions; see
+[Series subscriptions](#series-subscriptions-divine-extension).
 That list is deliberately **not** encrypted, because the service must be able to
 read it. It is not one of the control kinds above and carries no ciphertext.
 
@@ -252,8 +254,9 @@ Requirements:
 - `content` MUST be empty. Encrypting it would make the list unreadable to the
   service and defeat the mechanism.
 - `p` tags MUST carry full-length hex pubkeys.
-- An empty `p` set is **valid** and means "no subscriptions". Services MUST treat
-  it as a clearing update, not as a malformed event.
+- An empty `p` set is **valid** and clears the subscriber's author subscriptions.
+  Services MUST apply the update even when there are no `p` tags. Series
+  subscriptions are read independently from the same list's `a` tags.
 - Services MUST ignore kind 30000 events whose `d` tag is not exactly `notify`.
 - Services MUST NOT age these events out on a replay horizon. A list published
   long ago and never edited is still current.
@@ -272,6 +275,65 @@ SHOULD surface that rather than implying the subscription is private.
 
 Notifications generated this way SHOULD be rate-limited per (subscriber, author);
 a prolific author otherwise trains users into disabling notifications entirely.
+
+### Series subscriptions (Divine extension)
+
+**This is a Divine extension to NIP-51, not part of it.** NIP-51 defines kind
+30000 follow sets with `p` tags only. Clients that do not know this extension
+ignore the extra tags, so publishing them does not break the list for anyone
+else, and a service that does not support it keeps working from the `p` tags.
+
+A series is a NIP-51 kind 30005 list owned by its creator. A video (kind 34236)
+that is an episode of a series names it with a marked `a` tag:
+
+```json
+["a", "30005:<creator-pubkey-hex>:<series-d-tag>", "", "series"]
+```
+
+To be told about new episodes, a user adds one `a` tag per series to the same
+`d=notify` list that holds their author subscriptions:
+
+```json
+{
+  "kind": 30000,
+  "tags": [
+    ["d", "notify"],
+    ["title", "Notify"],
+    ["p", "<author-pubkey-hex>"],
+    ["a", "30005:<creator-pubkey-hex>:<series-d-tag>"]
+  ],
+  "content": ""
+}
+```
+
+A list may hold only `p` tags, only `a` tags, both, or neither.
+
+Requirements:
+
+- Every requirement of [Author subscriptions](#author-subscriptions-kind-30000)
+  applies to the list as a whole. In particular, each publish replaces the `p`
+  set and the `a` set together, so a list with no `a` tags clears every series
+  subscription, and the out-of-order and tie rules cover both sets with one
+  guard.
+- An `a` tag subscribes to a series only when its value is a canonical kind
+  30005 coordinate: `30005:`, the creator's pubkey as 64 lowercase hex
+  characters, `:`, and a non-empty `d` tag. Services MUST ignore other `a` tags,
+  including coordinates of other kinds. The coordinate is compared as an exact
+  string, so clients MUST write it in that form.
+- On a video, only an `a` tag whose fourth element is `series` names the
+  series. Services MUST honour it only when the coordinate's pubkey equals the
+  video's author: anyone can tag their own video with any coordinate, and
+  honouring a foreign one would let a stranger push their videos to another
+  creator's subscribers. When several marked tags qualify, the first one wins.
+- A series subscription qualifies only for episodes of that series. When both
+  an author subscription and a series subscription qualify for the same
+  notification, services MUST deduplicate delivery per recipient and video.
+- Series notifications are author notifications: the same per-(subscriber,
+  author) rate limit, the same preference category, and the same per-recipient
+  deduplication across NIP-33 edits apply, keyed by the video's author.
+
+Series subscriptions are as public as author subscriptions. Clients SHOULD say
+so rather than implying a series bell is private.
 
 ## Notification Triggers
 

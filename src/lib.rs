@@ -21,6 +21,7 @@ pub mod redis_connection;
 pub mod redis_store;
 pub mod release_eligibility;
 pub mod roster_publisher;
+pub mod series;
 pub mod server;
 pub mod services;
 pub mod state;

@@ -37,11 +37,11 @@ The service subscribes to trigger events on its relay and notifies the tagged re
 | Comment | 1111 | NIP-22 comment on a user's video or article |
 | Mention | 30023, 34236 | Long-form content or video mentioning a user |
 | Repost | 16 | Repost of a user's note (NIP-18) |
-| New post | 34236 | A creator the user subscribed to ("belled") published a video |
+| New post | 34236 | A creator the user subscribed to ("belled") published a video, or a new episode came out in a series the user belled |
 
 Preference category `1` controls comment and mention delivery for these supported trigger kinds. The service does not subscribe to kind-1 text notes because Divine does not surface them in the notification Inbox.
 
-New-post notifications are the one type not anchored to a `p` tag on the trigger event. Recipients come from the subscriber's own NIP-51 list (kind 30000, `d=notify`), so the service resolves them from a Redis reverse index rather than from the video. They are rate-limited to one push per (subscriber, creator) per hour, and fan-out is paged and delivered with bounded concurrency so one popular creator cannot force one unbounded Redis read or sequential delivery loop. The in-app feed is not throttled. See [the protocol doc](docs/nip-xx-push-notifications.md) for the list shape.
+New-post notifications are the one type not anchored to a `p` tag on the trigger event. Recipients come from the subscriber's own NIP-51 list (kind 30000, `d=notify`): its `p` tags subscribe to a creator, and its `a` tags, a Divine extension, subscribe to a series and are read when a video names that series as the one it is an episode of. The service resolves both from Redis reverse indexes rather than from the video, and a subscriber reached through both gets one push. They are rate-limited to one push per (subscriber, creator) per hour, and fan-out is paged and delivered with bounded concurrency so one popular creator cannot force one unbounded Redis read or sequential delivery loop. The in-app feed is not throttled. See [the protocol doc](docs/nip-xx-push-notifications.md) for the list shape.
 
 Divine video comments are NIP-22 `kind:1111` and notify both the root video author and the direct parent author (deduplicated when they coincide). Follow notifications are not handled by this service, so it does not subscribe to kind 3 contact lists.
 
