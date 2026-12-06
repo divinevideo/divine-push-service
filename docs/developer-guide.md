@@ -524,10 +524,11 @@ Each list replaces its stored set only when the snapshot carries it:
 - **Explicit `[]`**: the stored set is cleared.
 - **A list**: the stored set is replaced by it.
 
-The kind list and each ticket list carry their own `created_at:event_id`
-version, with the same ordering rule (newer `created_at` wins; within one
-second the lower event id wins). A list's version is compared and advanced
-only when the snapshot carries that list. So a keyless snapshot with a newer
+The kind list and each ticket list carry their own version, made of the
+snapshot's `created_at` and event id, with the same ordering rule (newer
+`created_at` wins; within one second the lower event id wins). A list's
+version is compared and advanced only when the snapshot carries that list. So
+a keyless snapshot with a newer
 timestamp cannot cause an older snapshot's tombstones to be discarded, and a
 replayed older snapshot still cannot restore a ticket or remove a tombstone.
 Last writer wins per list; the service does not merge lists.
@@ -762,11 +763,11 @@ The canonical registration and removal rules live in the push specification's
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
-| `user_preference_version:{pubkey}` | String | `created_at:event_id` of the kind-3083 snapshot whose kind list and campaign consent are stored |
+| `user_preference_version:{pubkey}` | String | Version of the kind-3083 snapshot whose kind list and campaign consent are stored: its `created_at` zero-padded to 20 digits, followed directly by its event id (no separator) |
 | `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences) |
-| `dm_ticket_hashes_version:{pubkey}` | String | `created_at:event_id` of the snapshot that last replaced `dm_ticket_hashes:{pubkey}` |
+| `dm_ticket_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
 | `dm_ticket_revoked_hashes:{pubkey}` | Set | Revoked DM ticket hashes (tombstones), replaced by a newer snapshot that carries `dmTicketRevokedHashes`. A hash here never delivers |
-| `dm_ticket_revoked_hashes_version:{pubkey}` | String | `created_at:event_id` of the snapshot that last replaced `dm_ticket_revoked_hashes:{pubkey}` |
+| `dm_ticket_revoked_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_revoked_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
 | `delivery_contact_budget:{pubkey}`, `delivery_contact_generations:{pubkey}` | Sorted Set, Hash | Contact-message reservations (one member per wrap) for the 60-per-hour guardrail, and the visit generation each was reserved under |
 | `delivery_contact_window:{pubkey}:{pseudonym}` | String | The wrap that owns a ticket's 30-second decision window. Keyed by the HMAC pseudonym, never the ticket hash |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
