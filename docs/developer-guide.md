@@ -206,7 +206,8 @@ Contact messages are their own delivery class:
   (`NOSTR_PUSH__DM__CONTACT_HOURLY_CAP`), outside the shared five/twenty
   budget. The 61st is dropped and counted as `dm_contact_capped`.
 - **Decision window:** one decision per recipient and ticket every 30 seconds
-  (`NOSTR_PUSH__DM__CONTACT_WINDOW_SECS`). The first wrap owns the window; a
+  (`NOSTR_PUSH__DM__CONTACT_WINDOW_SECS`, at most 86400; a longer window
+  fails startup). The first wrap owns the window; a
   different wrap on the same ticket inside it is coalesced (`dm_coalesced`).
   Separate tickets for one contact occupy separate windows.
 - **Retries:** after a confirmed all-token retryable FCM failure the claim is

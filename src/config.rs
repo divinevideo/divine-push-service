@@ -65,6 +65,11 @@ pub struct DmSettings {
 /// Shortest accepted collapse secret: a full 256-bit HMAC key.
 const MIN_COLLAPSE_SECRET_BYTES: usize = 32;
 
+/// Longest accepted decision window: the one-day lifetime of the contact
+/// reservation that owns it. Redis also rejects a far larger expiry at send
+/// time, after the reservation was already charged.
+const MAX_CONTACT_WINDOW_SECS: u64 = 86_400;
+
 fn default_contact_hourly_cap() -> u64 {
     60
 }
@@ -115,6 +120,11 @@ impl DmSettings {
         }
         if self.contact_window_secs == 0 {
             return Err("dm.contact_window_secs must be greater than 0".to_string());
+        }
+        if self.contact_window_secs > MAX_CONTACT_WINDOW_SECS {
+            return Err(format!(
+                "dm.contact_window_secs must be at most {MAX_CONTACT_WINDOW_SECS}"
+            ));
         }
         Ok(())
     }
@@ -1275,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn contact_dm_settings_reject_a_short_secret_and_zero_bounds() {
+    fn contact_dm_settings_reject_a_short_secret_and_out_of_range_bounds() {
         let mut settings = load_runtime_settings("settings.yaml");
         settings.dm.collapse_secret = Some(String::new());
         assert!(settings
@@ -1297,6 +1307,14 @@ mod tests {
         settings.dm.contact_hourly_cap = 60;
         settings.dm.contact_window_secs = 0;
         assert!(settings.validate().is_err());
+        settings.dm.contact_window_secs = u64::MAX;
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("dm.contact_window_secs must be at most 86400"));
+        settings.dm.contact_window_secs = 86_400;
+        assert!(settings.validate().is_ok(), "one day is the longest window");
         settings.dm.contact_window_secs = 30;
         assert!(settings.validate().is_ok());
         assert!(!format!("{:?}", settings.dm).contains("synthetic-secret"));
