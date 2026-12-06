@@ -140,9 +140,24 @@ five-per-hour/twenty-per-day guardrails with other pushes; contact messages
 limited by the shared one.
 
 Trusted senders request a generic direct-message push with
-`POST /internal/v1/direct-message` and the bearer token configured through
-`NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN`. The endpoint is unavailable when the
-token is unset.
+`POST /internal/v1/direct-message` and a bearer token. Two tokens are accepted:
+
+| Token | Accepted for | Typical caller |
+|---|---|---|
+| `NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN` | Every `messageType`, and `/internal/v1/activity` | Moderation and support tooling |
+| `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN` (optional) | `direct_message` only | The Divine relay's contact-DM alerts |
+
+- A request bearing the relay token with any other `messageType` gets the same
+  `401 {"error":"Unauthorized"}` as a wrong token, before the request is
+  validated or anything is delivered.
+- If the relay token is unset, nothing changes: the internal token is still
+  accepted for `direct_message`, so single-token setups keep working. Giving
+  the relay its own token limits what a leaked relay credential can send.
+- The relay token must differ from the internal token (startup fails
+  otherwise), since a shared value would authenticate with full scope.
+- Both tokens are compared in constant time and never logged; `Debug` output of
+  the server settings redacts them.
+- The endpoint is unavailable (`503`) only when neither token is set.
 
 ```json
 {

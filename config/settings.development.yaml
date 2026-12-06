@@ -85,6 +85,8 @@ notification:
 server:
   listen_addr: "0.0.0.0:8000"
   # Set via NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN to enable trusted push hooks.
+  # Optional relay credential, accepted only for direct_message requests:
+  # NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN.
 
 dm:
   # DM alerts from contacts holding the recipient's push ticket (`direct_message`
