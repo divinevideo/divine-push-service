@@ -515,7 +515,8 @@ Each list replaces its stored set only when the snapshot carries it:
   toggling likes, without the ticket keys, and those must not drop a
   registration or a tombstone.
 - **Explicit `[]`**: the stored set is cleared.
-- **A list**: the stored set is replaced by it.
+- **A list**: the stored set is replaced by it. A revoked list with a
+  malformed entry is the exception: it is not stored (see below).
 
 The kind list and each ticket list carry their own `created_at:event_id`
 version, with the same ordering rule (newer `created_at` wins; within one
@@ -528,9 +529,12 @@ Last writer wins per list; the service does not merge lists.
 At most 2000 registered hashes are kept, in the client's order, after
 removing any revoked in the same snapshot. The overflow is dropped and counted
 on `push_dm_ticket_hashes_dropped_total{reason="overflow"}`. At most 2400
-revoked hashes are kept, newest first (`reason="revoked_overflow"`). Malformed
-entries are dropped as `reason="invalid"` or `reason="revoked_invalid"`
-without failing the rest of the snapshot.
+revoked hashes are kept, newest first (`reason="revoked_overflow"`). A
+malformed registered entry is dropped as `reason="invalid"` without failing the
+rest of the snapshot. A revoked list with any malformed entry is not stored,
+so a client encoding error can never remove a stored tombstone. Its malformed
+entries are counted as `reason="revoked_invalid"`, and its valid entries still
+remove their hashes from the same snapshot's registered list.
 
 These values are notification preference categories, not necessarily trigger event kinds. Category `1` controls comments and mentions triggered by supported kinds such as 1111, 30023, and 34236; it does not enable kind-1 text-note pushes. If no preferences are set, the service uses `[1, 7, 16, 30023, 34236]`. Kind 3 contact lists are not notification triggers in this service.
 
