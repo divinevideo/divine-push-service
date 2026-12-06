@@ -9634,6 +9634,18 @@ mod tests {
                 .encoded()
         }
 
+        /// Runs `work` with a local metrics recorder and returns the rendering.
+        async fn rendered_metrics<F: std::future::Future<Output = ()>>(work: F) -> String {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            {
+                let _local = metrics::set_default_local_recorder(&recorder);
+                work.await;
+            }
+            handle.run_upkeep();
+            handle.render()
+        }
+
         fn contact(ticket: &str) -> DirectMessageKind {
             DirectMessageKind::Contact(crate::dm_ticket::PushTicket::parse(ticket).unwrap())
         }
@@ -9826,7 +9838,14 @@ mod tests {
             let fixture = Fixture::new().await;
             fixture.register(&[&ticket(1)]).await;
 
-            fixture.send(20_011, contact(&ticket(2))).await.unwrap();
+            let rendered = rendered_metrics(async {
+                fixture.send(20_011, contact(&ticket(2))).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_ticket_rejected"} 1"#),
+                "{rendered}"
+            );
 
             assert!(fixture.mock.get_sent_messages().is_empty());
             assert!(
@@ -9994,7 +10013,14 @@ mod tests {
             let first = ticket(1);
             fixture.register(&[&first]).await;
 
-            fixture.send(20_081, contact(&first)).await.unwrap();
+            let rendered = rendered_metrics(async {
+                fixture.send(20_081, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_contact_disabled"} 1"#),
+                "{rendered}"
+            );
 
             assert!(fixture.mock.get_sent_messages().is_empty());
             assert!(!fixture.claimed(20_081).await);
@@ -10015,7 +10041,15 @@ mod tests {
             let first = ticket(1);
             fixture.register(&[&first]).await;
 
-            fixture.send(20_091, contact(&first)).await.unwrap();
+            let rendered = rendered_metrics(async {
+                fixture.send(20_091, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered
+                    .contains(r#"push_delivery_policy_total{outcome="dm_contact_unconfigured"} 1"#),
+                "{rendered}"
+            );
 
             assert!(fixture.mock.get_sent_messages().is_empty());
             assert!(!fixture.claimed(20_091).await);
@@ -10039,13 +10073,28 @@ mod tests {
         async fn hashes_2001_keep_2000_in_the_registered_set() {
             let fixture = Fixture::new().await;
             let tickets: Vec<String> = (0..2001).map(ticket).collect();
-            fixture
-                .publish(
-                    vec![1059],
-                    tickets.iter().map(|ticket| hash_of(ticket)).collect(),
-                    Vec::new(),
-                )
-                .await;
+            let rendered = rendered_metrics(async {
+                fixture
+                    .publish(
+                        vec![1059],
+                        tickets
+                            .iter()
+                            .map(|ticket| hash_of(ticket))
+                            .chain(["malformed".to_string()])
+                            .collect(),
+                        Vec::new(),
+                    )
+                    .await;
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="overflow"} 1"#),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="invalid"} 1"#),
+                "{rendered}"
+            );
             assert_eq!(
                 fixture
                     .redis_count(
