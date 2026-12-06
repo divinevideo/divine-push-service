@@ -27,7 +27,12 @@ trait DirectMessageDelivery: Send + Sync {
         clippy::double_must_use,
         reason = "async_trait adds must_use to the generated future-returning method"
     )]
-    async fn deliver(&self, event_id: EventId, recipient: PublicKey) -> Result<()>;
+    async fn deliver(
+        &self,
+        event_id: EventId,
+        recipient: PublicKey,
+        kind: event_handler::DirectMessageKind,
+    ) -> Result<()>;
 }
 
 struct AppDirectMessageDelivery {
@@ -37,11 +42,17 @@ struct AppDirectMessageDelivery {
 
 #[async_trait]
 impl DirectMessageDelivery for AppDirectMessageDelivery {
-    async fn deliver(&self, event_id: EventId, recipient: PublicKey) -> Result<()> {
+    async fn deliver(
+        &self,
+        event_id: EventId,
+        recipient: PublicKey,
+        kind: event_handler::DirectMessageKind,
+    ) -> Result<()> {
         event_handler::send_direct_message_notification(
             &self.app_state,
             event_id,
             &recipient,
+            kind,
             self.token.clone(),
         )
         .await
@@ -84,13 +95,59 @@ struct DirectMessageRequest {
     event_id: String,
     recipient_pubkey: String,
     message_type: DirectMessageType,
+    /// Required for `direct_message`, rejected for every other type.
+    #[serde(default)]
+    ticket: Option<RedactedTicket>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DirectMessageType {
     ModerationNotice,
     ReportOutcome,
+    DirectMessage,
+}
+
+impl DirectMessageType {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ModerationNotice => "moderation_notice",
+            Self::ReportOutcome => "report_outcome",
+            Self::DirectMessage => "direct_message",
+        }
+    }
+}
+
+/// The raw ticket string, kept out of `Debug` output.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct RedactedTicket(String);
+
+impl std::fmt::Debug for RedactedTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Pairs the message type with its ticket. Error messages never echo a value.
+fn direct_message_kind(
+    message_type: DirectMessageType,
+    ticket: Option<RedactedTicket>,
+) -> std::result::Result<event_handler::DirectMessageKind, &'static str> {
+    use event_handler::DirectMessageKind;
+    match (message_type, ticket) {
+        (DirectMessageType::ModerationNotice, None) => Ok(DirectMessageKind::ModerationNotice),
+        (DirectMessageType::ReportOutcome, None) => Ok(DirectMessageKind::ReportOutcome),
+        (DirectMessageType::DirectMessage, Some(ticket)) => {
+            crate::dm_ticket::PushTicket::parse(&ticket.0)
+                .map(DirectMessageKind::Contact)
+                .ok_or("Invalid ticket")
+        }
+        (DirectMessageType::DirectMessage, None) => Err("direct_message requires a ticket"),
+        (DirectMessageType::ModerationNotice | DirectMessageType::ReportOutcome, Some(_)) => {
+            Err("Only direct_message accepts a ticket")
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,29 +270,38 @@ async fn direct_message(
     State(state): State<ServerState>,
     Json(request): Json<DirectMessageRequest>,
 ) -> Response {
+    let message_type = request.message_type.label();
+    let invalid = |message| {
+        crate::metrics::internal_dm_request("invalid", message_type);
+        error_response(StatusCode::BAD_REQUEST, message)
+    };
     let event_id = match EventId::from_hex(&request.event_id) {
         Ok(event_id) => event_id,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, "Invalid eventId"),
+        Err(_) => return invalid("Invalid eventId"),
     };
     let recipient = match PublicKey::from_hex(&request.recipient_pubkey) {
         Ok(recipient) => recipient,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, "Invalid recipientPubkey"),
+        Err(_) => return invalid("Invalid recipientPubkey"),
+    };
+    let kind = match direct_message_kind(request.message_type, request.ticket) {
+        Ok(kind) => kind,
+        Err(message) => return invalid(message),
     };
 
     tracing::info!(
         event_id = %event_id,
         recipient = %recipient,
-        message_type = ?request.message_type,
+        message_type,
         "Processing trusted direct-message push request"
     );
 
     match state
         .direct_message_delivery
-        .deliver(event_id, recipient)
+        .deliver(event_id, recipient, kind)
         .await
     {
         Ok(()) => {
-            crate::metrics::internal_dm_request("processed");
+            crate::metrics::internal_dm_request("processed", message_type);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => {
@@ -246,7 +312,7 @@ async fn direct_message(
                 }
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_failure"),
             };
-            crate::metrics::internal_dm_request(outcome);
+            crate::metrics::internal_dm_request(outcome, message_type);
             error_response(status, "Direct-message push request failed")
         }
     }
@@ -258,7 +324,7 @@ async fn require_internal_api_token(
     next: Next,
 ) -> Response {
     let Some(expected_token) = state.internal_api_token.as_deref() else {
-        crate::metrics::internal_dm_request("disabled");
+        crate::metrics::internal_dm_request("disabled", "unknown");
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "Internal push endpoint is not configured",
@@ -266,7 +332,7 @@ async fn require_internal_api_token(
     };
 
     if !has_bearer_token(request.headers(), expected_token) {
-        crate::metrics::internal_dm_request("unauthorized");
+        crate::metrics::internal_dm_request("unauthorized", "unknown");
         return error_response(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
 
@@ -383,12 +449,19 @@ mod tests {
     #[derive(Default)]
     struct MockDelivery {
         calls: AtomicUsize,
+        kinds: std::sync::Mutex<Vec<&'static str>>,
     }
 
     #[async_trait]
     impl DirectMessageDelivery for MockDelivery {
-        async fn deliver(&self, _event_id: EventId, _recipient: PublicKey) -> Result<()> {
+        async fn deliver(
+            &self,
+            _event_id: EventId,
+            _recipient: PublicKey,
+            kind: event_handler::DirectMessageKind,
+        ) -> Result<()> {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            self.kinds.lock().unwrap().push(kind.metric_label());
             Ok(())
         }
     }
@@ -397,7 +470,12 @@ mod tests {
 
     #[async_trait]
     impl DirectMessageDelivery for FailingDelivery {
-        async fn deliver(&self, _event_id: EventId, _recipient: PublicKey) -> Result<()> {
+        async fn deliver(
+            &self,
+            _event_id: EventId,
+            _recipient: PublicKey,
+            _kind: event_handler::DirectMessageKind,
+        ) -> Result<()> {
             Err(match &self.0 {
                 ServiceError::Cancelled => ServiceError::Cancelled,
                 ServiceError::Internal(message) => ServiceError::Internal(message.clone()),
@@ -808,6 +886,105 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
         }
         assert_eq!(delivery.calls.load(Ordering::Relaxed), 2);
+    }
+
+    fn contact_state(delivery: Arc<MockDelivery>) -> ServerState {
+        ServerState {
+            service_pubkey: Some("pubkey-hex".to_string()),
+            health: Arc::new(TaskHealth::new()),
+            metrics: PrometheusBuilder::new().build_recorder().handle(),
+            internal_api_token: Some("test-token".to_string()),
+            activity_pool: None,
+            direct_message_delivery: delivery,
+        }
+    }
+
+    async fn post_classified(
+        state: ServerState,
+        message_type: &str,
+        ticket: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut request = serde_json::json!({
+            "eventId": "1".repeat(64),
+            "recipientPubkey": nostr_sdk::Keys::generate().public_key().to_hex(),
+            "messageType": message_type,
+        });
+        if let Some(ticket) = ticket {
+            request["ticket"] = ticket.into();
+        }
+        let response = router(state)
+            .oneshot(direct_message_request(
+                Some("test-token"),
+                &request.to_string(),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn direct_message_with_a_ticket_is_processed_as_a_contact_message() {
+        let delivery = Arc::new(MockDelivery::default());
+        let (status, _) = post_classified(
+            contact_state(delivery.clone()),
+            "direct_message",
+            Some(&"ab".repeat(32)),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(*delivery.kinds.lock().unwrap(), ["direct_message"]);
+    }
+
+    #[tokio::test]
+    async fn missing_ticket_on_direct_message_is_rejected() {
+        let delivery = Arc::new(MockDelivery::default());
+        let (status, _) =
+            post_classified(contact_state(delivery.clone()), "direct_message", None).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn ticket_on_moderation_notice_is_rejected() {
+        let delivery = Arc::new(MockDelivery::default());
+        for message_type in ["moderation_notice", "report_outcome"] {
+            let (status, body) = post_classified(
+                contact_state(delivery.clone()),
+                message_type,
+                Some(&"ab".repeat(32)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message_type}");
+            assert!(!body.contains("abab"), "{body}");
+        }
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_ticket_is_rejected_without_echoing_it() {
+        let delivery = Arc::new(MockDelivery::default());
+        for ticket in [
+            "AB".repeat(32),
+            "ab".repeat(31),
+            "zz".repeat(32),
+            String::new(),
+        ] {
+            let (status, body) = post_classified(
+                contact_state(delivery.clone()),
+                "direct_message",
+                Some(&ticket),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(ticket.is_empty() || !body.to_lowercase().contains(&ticket.to_lowercase()));
+        }
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

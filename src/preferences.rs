@@ -118,6 +118,7 @@ impl NotificationType {
 /// Redis key prefix for user preferences
 const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
+const DM_TICKET_HASHES_KEY_PREFIX: &str = "dm_ticket_hashes:";
 
 /// Build the Redis key for a user's preferences
 pub fn build_preferences_key(pubkey: &str) -> String {
@@ -126,6 +127,14 @@ pub fn build_preferences_key(pubkey: &str) -> String {
 
 fn build_campaign_consent_key(pubkey: &str) -> String {
     format!("{}{}", CAMPAIGN_CONSENT_KEY_PREFIX, pubkey)
+}
+
+/// Redis set of the account's registered DM ticket hashes.
+///
+/// Written only by [`apply_preference_event`], in the same script and behind
+/// the same version guard as the kind list that carries DM consent.
+pub(crate) fn build_dm_ticket_hashes_key(pubkey: &str) -> String {
+    format!("{DM_TICKET_HASHES_KEY_PREFIX}{pubkey}")
 }
 
 /// Only an account's stored kind list can grant consent for a DM alert.
@@ -150,13 +159,16 @@ pub async fn campaign_consent_enabled(pool: &RedisPool, pubkey: &str) -> Result<
     Ok(value.unwrap_or(false))
 }
 
-/// Apply one signed preference snapshot. The event order and both kinds of
-/// consent advance in one write, across both live and bootstrap consumers.
+/// Apply one signed preference snapshot. The event order, both kinds of
+/// consent and the registered DM ticket hashes advance in one write, across
+/// both live and bootstrap consumers. The snapshot replaces the hash set, so a
+/// snapshot without hashes clears it.
 pub(crate) async fn apply_preference_event(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
     prefs: &UserPreferences,
     campaigns_enabled: bool,
+    dm_ticket_hashes: &[String],
 ) -> Result<bool> {
     // The first 20 characters sort as an unsigned timestamp without Lua's
     // f64 rounding. Among events at the same second the lower event id wins.
@@ -171,6 +183,10 @@ pub(crate) async fn apply_preference_event(
                 end
             end
             redis.call('MSET', KEYS[1], ARGV[1] .. ARGV[2], KEYS[2], ARGV[3], KEYS[3], ARGV[4])
+            redis.call('DEL', KEYS[4])
+            if #ARGV > 4 then
+                redis.call('SADD', KEYS[4], unpack(ARGV, 5))
+            end
             return 1
         "#,
         )
@@ -182,14 +198,20 @@ pub(crate) async fn apply_preference_event(
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
-    REPLACE
+    let mut invocation = REPLACE.prepare_invoke();
+    invocation
         .key(format!("user_preference_version:{owner}"))
         .key(build_preferences_key(&owner))
         .key(build_campaign_consent_key(&owner))
+        .key(build_dm_ticket_hashes_key(&owner))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
-        .arg(campaigns_enabled)
+        .arg(campaigns_enabled);
+    for hash in dm_ticket_hashes {
+        invocation.arg(hash);
+    }
+    invocation
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)

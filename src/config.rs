@@ -36,6 +36,79 @@ pub struct Settings {
     pub campaign_delivery: CampaignDeliverySettings,
     #[serde(default)]
     pub live_activity: LiveActivitySettings,
+    #[serde(default)]
+    pub dm: DmSettings,
+}
+
+/// Contact direct-message pushes gated by the recipient's push tickets.
+///
+/// Env override: `NOSTR_PUSH__DM__<FIELD>`, e.g.
+/// `NOSTR_PUSH__DM__CONTACT_ENABLED=true`.
+#[derive(Deserialize, Clone)]
+pub struct DmSettings {
+    /// Rollout switch for `direct_message` requests. Off by default: every
+    /// contact request is acknowledged and delivers nothing.
+    #[serde(default)]
+    pub contact_enabled: bool,
+    /// HMAC key for the per-ticket collapse pseudonym. Contact pushes are
+    /// refused while it is unset; the raw ticket hash is never used instead.
+    #[serde(default)]
+    pub collapse_secret: Option<String>,
+    /// Contact pushes one recipient may receive per rolling hour.
+    #[serde(default = "default_contact_hourly_cap")]
+    pub contact_hourly_cap: u64,
+    /// One decision per recipient and ticket within this many seconds.
+    #[serde(default = "default_contact_window_secs")]
+    pub contact_window_secs: u64,
+}
+
+fn default_contact_hourly_cap() -> u64 {
+    60
+}
+
+fn default_contact_window_secs() -> u64 {
+    30
+}
+
+impl Default for DmSettings {
+    fn default() -> Self {
+        Self {
+            contact_enabled: false,
+            collapse_secret: None,
+            contact_hourly_cap: default_contact_hourly_cap(),
+            contact_window_secs: default_contact_window_secs(),
+        }
+    }
+}
+
+impl std::fmt::Debug for DmSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmSettings")
+            .field("contact_enabled", &self.contact_enabled)
+            .field(
+                "collapse_secret",
+                &self.collapse_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("contact_hourly_cap", &self.contact_hourly_cap)
+            .field("contact_window_secs", &self.contact_window_secs)
+            .finish()
+    }
+}
+
+impl DmSettings {
+    /// Rejects values that would silently disable or unbound contact pushes.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.collapse_secret.as_deref().is_some_and(str::is_empty) {
+            return Err("dm.collapse_secret must not be empty when configured".to_string());
+        }
+        if self.contact_hourly_cap == 0 {
+            return Err("dm.contact_hourly_cap must be greater than 0".to_string());
+        }
+        if self.contact_window_secs == 0 {
+            return Err("dm.contact_window_secs must be greater than 0".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// iOS Live Activity updates for a just-published post.
@@ -908,6 +981,13 @@ impl Settings {
             .validate()
             .map_err(ConfigError::Message)?;
 
+        self.dm.validate().map_err(ConfigError::Message)?;
+        if self.dm.contact_enabled && self.dm.collapse_secret.is_none() {
+            tracing::warn!(
+                "dm.contact_enabled is set without dm.collapse_secret; contact DM pushes will be refused"
+            );
+        }
+
         Ok(())
     }
 
@@ -1148,6 +1228,41 @@ mod tests {
             .validate()
             .expect_err("empty token must be rejected");
         assert!(error.to_string().contains("server.internal_api_token"));
+    }
+
+    #[test]
+    fn contact_dm_switch_defaults_off_and_accepts_the_documented_override() {
+        for filename in ["settings.yaml", "settings.development.yaml"] {
+            let settings = load_runtime_settings(filename);
+            assert!(!settings.dm.contact_enabled, "{filename}");
+            assert!(settings.dm.collapse_secret.is_none(), "{filename}");
+            assert_eq!(settings.dm.contact_hourly_cap, 60);
+            assert_eq!(settings.dm.contact_window_secs, 30);
+        }
+        const NAME: &str = "NOSTR_PUSH__DM__CONTACT_ENABLED";
+        let _guard = EnvVarGuard(NAME);
+        std::env::set_var(NAME, "true");
+        assert!(Settings::new().unwrap().dm.contact_enabled);
+    }
+
+    #[test]
+    fn contact_dm_settings_reject_an_empty_secret_and_zero_bounds() {
+        let mut settings = load_runtime_settings("settings.yaml");
+        settings.dm.collapse_secret = Some(String::new());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("dm.collapse_secret"));
+        settings.dm.collapse_secret = Some("synthetic-secret".into());
+        settings.dm.contact_hourly_cap = 0;
+        assert!(settings.validate().is_err());
+        settings.dm.contact_hourly_cap = 60;
+        settings.dm.contact_window_secs = 0;
+        assert!(settings.validate().is_err());
+        settings.dm.contact_window_secs = 30;
+        assert!(settings.validate().is_ok());
+        assert!(!format!("{:?}", settings.dm).contains("synthetic-secret"));
     }
 
     #[test]

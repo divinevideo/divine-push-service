@@ -174,6 +174,7 @@ pub(crate) async fn direct_message_tokens(
     pool: &RedisPool,
     recipient: &PublicKey,
     awake: Vec<String>,
+    ticket_hash: Option<&str>,
 ) -> Result<Vec<String>> {
     if awake.is_empty() {
         return Ok(awake);
@@ -183,16 +184,38 @@ pub(crate) async fn direct_message_tokens(
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
-    let (prefs, routing_owners): (Option<String>, Vec<Option<String>>) = redis::pipe()
-        .atomic()
+    // Consent, device capability and ticket membership are read in one atomic
+    // snapshot, so a preference update cannot split them.
+    let mut pipe = redis::pipe();
+    pipe.atomic()
         .get(crate::preferences::build_preferences_key(&owner))
         .cmd("HMGET")
         .arg(TOKEN_DM_ROUTING_OWNERS_HASH)
-        .arg(&awake)
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
+        .arg(&awake);
+    let ((prefs, routing_owners), registered): ((Option<String>, Vec<Option<String>>), bool) =
+        match ticket_hash {
+            Some(hash) => {
+                pipe.cmd("SISMEMBER")
+                    .arg(crate::preferences::build_dm_ticket_hashes_key(&owner))
+                    .arg(hash);
+                let (prefs, routing_owners, registered) = pipe
+                    .query_async(&mut *conn)
+                    .await
+                    .map_err(ServiceError::Redis)?;
+                ((prefs, routing_owners), registered)
+            }
+            None => (
+                pipe.query_async(&mut *conn)
+                    .await
+                    .map_err(ServiceError::Redis)?,
+                true,
+            ),
+        };
     if !crate::preferences::explicit_dm_consent(prefs.as_deref()) {
+        return Ok(Vec::new());
+    }
+    if !registered {
+        crate::notification_delivery::outcome("dm_ticket_rejected");
         return Ok(Vec::new());
     }
     Ok(awake
