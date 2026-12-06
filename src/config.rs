@@ -1010,6 +1010,14 @@ impl Settings {
                     "server.relay_notify_token must not be empty when configured".to_string(),
                 ));
             }
+            // A bearer header never carries surrounding whitespace, so such a
+            // token could never authenticate; a secret written from a file
+            // with a trailing newline is the usual cause.
+            if relay.trim() != relay {
+                return Err(ConfigError::Message(
+                    "server.relay_notify_token must not have surrounding whitespace".to_string(),
+                ));
+            }
             // A shared value would authenticate as the internal token and
             // silently lift the relay's direct_message-only scope.
             if self.server.internal_api_token.as_deref() == Some(relay) {
@@ -1299,6 +1307,17 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("server.relay_notify_token"));
+        for padded in ["synthetic-relay\n", " synthetic-relay"] {
+            settings.server.relay_notify_token = Some(padded.into());
+            assert!(
+                settings
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("surrounding whitespace"),
+                "{padded:?}"
+            );
+        }
         settings.server.internal_api_token = Some("synthetic-internal".into());
         settings.server.relay_notify_token = Some("synthetic-internal".into());
         assert!(settings
