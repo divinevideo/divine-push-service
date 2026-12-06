@@ -187,7 +187,7 @@ results influence work.
 - `user_preferences:{pubkey}` - User's notification preferences (JSON)
 - `campaign_consent:{pubkey}` - Explicit campaign opt-in from kind 3083; missing means false
 - `dm_ticket_hashes:{pubkey}` / `dm_ticket_revoked_hashes:{pubkey}` - Registered and revoked DM push-ticket hashes from kind 3083. A contact DM alerts only for a registered hash that is not revoked
-- `dm_ticket_hashes_version:{pubkey}` / `dm_ticket_revoked_hashes_version:{pubkey}` - `created_at:event_id` of the snapshot that last replaced each ticket set; a snapshot that omits a list neither compares nor advances its version
+- `dm_ticket_hashes_version:{pubkey}` / `dm_ticket_revoked_hashes_version:{pubkey}` - Version of the snapshot that last replaced each ticket set: its `created_at` zero-padded to 20 digits, followed directly by its event id. A snapshot that omits a list neither compares nor advances its version
 - `dedup:{event_id}` - Per-event processing claim for control events
 - `dedup:{event_id}:{recipient}` - Per-recipient content-delivery claim. Retryable failures release it; successful or ambiguous sends retain it
 - `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` - Per-recipient video delivery, so a NIP-33 edit does not re-notify. Scoped by notification type so a bell does not suppress a later mention on the same video. The scoping is one-directional: a delivered mention also writes the `newPost` record, because naming the video already tells the recipient it exists
