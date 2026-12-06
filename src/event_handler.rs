@@ -2773,6 +2773,8 @@ fn create_fcm_payload(
     }
 }
 
+/// The generic direct-message push: fixed copy, the wrap's event id and the
+/// recipient, with no sender, content, ticket or hash.
 pub(crate) fn create_direct_message_payload(
     event_id: EventId,
     target_pubkey: &PublicKey,
