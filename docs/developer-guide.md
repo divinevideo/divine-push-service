@@ -149,16 +149,16 @@ token is unset.
 }
 ```
 
-`messageType` accepts `moderation_notice` and `report_outcome`. This explicit
+`messageType` accepts `moderation_notice`, `report_outcome`, and `creator_recap`. This explicit
 classification is the reason the hook can trigger a message push while the raw
 kind-1059 relay stream cannot. The event id supplies replay deduplication; none
 of the request fields add sender or content metadata to the FCM payload.
 
-This initial contract covers automated moderation notices and report outcomes.
-Manual moderator replies and automated community warnings remain outside the
-classified hook until their message classes are added to both services.
+For `creator_recap`, use the recipient’s gift-wrap ID after an inbox relay
+acknowledges the encrypted video file message. The notification uses the same
+generic copy and opens that message in the app.
 
-Both message types require explicit account opt-in and a capable device.
+All message types require explicit account opt-in and a capable device.
 The recipient's stored kind-3083 preference list must include kind `1059`. Each receiving
 device must advertise the boolean `"directMessageRouting": true` in its
 encrypted kind-3079 registration alongside `token`. The service checks both
