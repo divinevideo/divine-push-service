@@ -27,8 +27,8 @@ pub const TICKET_HASH_LEN: usize = 22;
 /// under NIP-44's 65,535-byte limit.
 pub const MAX_TICKET_HASHES: usize = 2000;
 
-/// Most revoked hashes stored per account. Mobile caps its newest-first
-/// tombstone list at 2400 entries, so a well-formed list always fits.
+/// Most distinct revoked hashes retained per account. Reaching this limit
+/// permanently stops contact DM alerts; retained revocations never expire.
 pub const MAX_REVOKED_TICKET_HASHES: usize = 2400;
 
 /// A contact's push ticket: 32 bytes presented as 64 lowercase hex characters.

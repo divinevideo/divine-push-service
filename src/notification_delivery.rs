@@ -176,6 +176,8 @@ pub enum ContactDecision {
     Active,
     StaleVisit,
     Capped,
+    /// The account's retained-revocation limit stops contact DM alerts.
+    Disabled,
 }
 
 /// Reserve one contact push for `identity` under the ticket pseudonym
@@ -200,6 +202,11 @@ pub async fn reserve_contact_message(
     static RESERVE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
+            if redis.call('EXISTS', KEYS[6]) == 1 then return 5 end
+            if redis.call('SCARD', KEYS[7]) >= tonumber(ARGV[5]) then
+                redis.call('SET', KEYS[6], 1)
+                return 5
+            end
             local now = tonumber(redis.call('TIME')[1])
             local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
             for _, id in ipairs(expired) do redis.call('HDEL', KEYS[4], id) end
@@ -253,10 +260,17 @@ pub async fn reserve_contact_message(
         .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
         .key(format!("{CONTACT_GENERATIONS_PREFIX}:{owner}"))
         .key(format!("{CONTACT_WINDOW_PREFIX}:{owner}:{window}"))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
         .arg(identity)
         .arg(limits.hourly_cap)
         .arg(generation.map(|g| g.to_string()).unwrap_or_default())
         .arg(limits.window_secs)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
@@ -265,7 +279,8 @@ pub async fn reserve_contact_message(
         1 => ContactDecision::Active,
         2 => ContactDecision::StaleVisit,
         3 => ContactDecision::Coalesced,
-        _ => ContactDecision::Capped,
+        4 => ContactDecision::Capped,
+        _ => ContactDecision::Disabled,
     };
     match decision {
         ContactDecision::Allowed => {}
@@ -273,6 +288,7 @@ pub async fn reserve_contact_message(
         ContactDecision::Active => outcome("active"),
         ContactDecision::StaleVisit => outcome("stale_visit"),
         ContactDecision::Capped => outcome("dm_contact_capped"),
+        ContactDecision::Disabled => outcome("dm_ticket_rejected"),
     }
     Ok(decision)
 }
@@ -288,25 +304,79 @@ pub async fn validate_contact_reservation(
     generation: Option<u64>,
     ticket_hash: &str,
 ) -> Result<bool> {
+    validate_contact_check(
+        pool,
+        recipient,
+        identity,
+        window,
+        generation,
+        ticket_hash,
+        None,
+    )
+    .await
+}
+
+/// Validate current per-device consent and ownership at the provider boundary.
+pub async fn validate_contact_dispatch(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    ticket_hash: &str,
+    device: &str,
+) -> Result<bool> {
+    validate_contact_check(
+        pool,
+        recipient,
+        identity,
+        window,
+        generation,
+        ticket_hash,
+        Some(device),
+    )
+    .await
+}
+
+async fn validate_contact_check(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    ticket_hash: &str,
+    device: Option<&str>,
+) -> Result<bool> {
     static VALIDATE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
+            local prefs = false
+            if redis.call('EXISTS', KEYS[8]) == 1 then return {0, false} end
+            if redis.call('SCARD', KEYS[7]) >= tonumber(ARGV[4]) then
+                redis.call('SET', KEYS[8], 1)
+                return {0, false}
+            end
             local now = tonumber(redis.call('TIME')[1])
             -- A revocation applied since the preflight ticket check stops
             -- the push.
-            if redis.call('SISMEMBER', KEYS[6], ARGV[3]) == 0 then return 0 end
-            if redis.call('SISMEMBER', KEYS[7], ARGV[3]) == 1 then return 0 end
+            if redis.call('SISMEMBER', KEYS[6], ARGV[3]) == 0 then return {0, false} end
+            if redis.call('SISMEMBER', KEYS[7], ARGV[3]) == 1 then return {0, false} end
+            if ARGV[7] == '1' then
+                if redis.call('HGET', KEYS[10], ARGV[5]) ~= ARGV[6] then return {0, false} end
+                if redis.call('HGET', KEYS[11], ARGV[5]) ~= ARGV[6] then return {0, false} end
+                prefs = redis.call('GET', KEYS[9]) or false
+            end
             redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
-            if redis.call('ZCARD', KEYS[3]) > 0 then return 0 end
+            if redis.call('ZCARD', KEYS[3]) > 0 then return {0, false} end
             local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
-            if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= generation then return 0 end
+            if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= generation then return {0, false} end
             local owner = redis.call('GET', KEYS[5])
-            if owner and owner ~= ARGV[1] then return 0 end
+            if owner and owner ~= ARGV[1] then return {0, false} end
             local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
-            if not score or tonumber(score) <= now - 86400 then return 0 end
+            if not score or tonumber(score) <= now - 86400 then return {0, false} end
             local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
-            if reserved ~= generation then return 0 end
-            return 1
+            if reserved ~= generation then return {0, false} end
+            return {1, prefs}
         "#,
         )
     });
@@ -315,7 +385,7 @@ pub async fn validate_contact_reservation(
         .get()
         .await
         .map_err(|error| ServiceError::Internal(error.to_string()))?;
-    VALIDATE
+    let (allowed, prefs): (bool, Option<String>) = VALIDATE
         .key(format!("{CONTACT_BUDGET_PREFIX}:{owner}"))
         .key(format!("{}{owner}", crate::activity::STATE_PREFIX))
         .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
@@ -325,12 +395,23 @@ pub async fn validate_contact_reservation(
         .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
             &owner,
         ))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_preferences_key(&owner))
+        .key(crate::redis_store::TOKEN_DM_ROUTING_OWNERS_HASH)
+        .key(crate::redis_store::TOKEN_TO_PUBKEY_HASH)
         .arg(identity)
         .arg(generation.map(|g| g.to_string()).unwrap_or_default())
         .arg(ticket_hash)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
+        .arg(device.unwrap_or_default())
+        .arg(&owner)
+        .arg(u8::from(device.is_some()))
         .invoke_async(&mut *conn)
         .await
-        .map_err(ServiceError::Redis)
+        .map_err(ServiceError::Redis)?;
+    Ok(allowed && (device.is_none() || crate::preferences::explicit_dm_consent(prefs.as_deref())))
 }
 
 /// Atomically authorize one account interruption. Generation-aware queued work

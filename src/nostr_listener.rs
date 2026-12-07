@@ -9,8 +9,10 @@ use crate::{
     state::AppState,
 };
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use nostr_sdk::prelude::*;
 use std::collections::{HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -146,6 +148,7 @@ impl NostrListener {
         event_tx: Sender<(Box<Event>, EventContext)>,
         token: CancellationToken,
     ) -> Result<()> {
+        self.state.fcm_client.contact_readiness().invalidate();
         info!("Starting diVine Nostr listener...");
 
         let service_keys = self.state.service_keys.clone().ok_or_else(|| {
@@ -238,7 +241,8 @@ impl NostrListener {
         );
         let since_timestamp = Timestamp::now() - process_window_duration;
 
-        // Build filter for control kinds only (registration/deregistration/preferences)
+        // Ordinary preference ingestion stays independent of contact readiness.
+        // The additional acknowledged all-time replay closes long control gaps.
         let control_kinds = vec![
             Kind::from(KIND_REGISTRATION),
             Kind::from(KIND_DEREGISTRATION),
@@ -498,7 +502,35 @@ impl NostrListener {
 
         info!("Processing live events...");
 
-        run_live_loop(
+        let replay_cancel = token.child_token();
+        let replay_token = replay_cancel.clone();
+        let state = self.state.clone();
+        let replay_tx = event_tx.clone();
+        let replay = tokio::spawn(async move {
+            loop {
+                let outcome = AssertUnwindSafe(crate::preference_replay::run(
+                    state.clone(),
+                    replay_tx.clone(),
+                    replay_token.clone(),
+                ))
+                .catch_unwind()
+                .await;
+                state.fcm_client.contact_readiness().invalidate();
+                if replay_token.is_cancelled() {
+                    return;
+                }
+                error!(
+                    panicked = outcome.is_err(),
+                    "Contact preference replay worker ended; retrying"
+                );
+                tokio::select! {
+                    biased;
+                    _ = replay_token.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+            }
+        });
+        let result = run_live_loop(
             notifications,
             event_tx,
             service_pubkey,
@@ -506,7 +538,10 @@ impl NostrListener {
             Duration::from_secs(self.state.settings.nostr.event_silence_timeout_secs),
             self,
         )
-        .await
+        .await;
+        replay_cancel.cancel();
+        let _ = replay.await;
+        result
     }
 }
 
@@ -522,6 +557,7 @@ trait SubscriptionRecovery: Send + Sync {
 #[async_trait]
 impl SubscriptionRecovery for NostrListener {
     async fn resubscribe(&self, since: Timestamp, token: &CancellationToken) -> Result<bool> {
+        self.state.fcm_client.contact_readiness().invalidate();
         self.subscribe_to_live_events(token, since).await
     }
 }
@@ -537,6 +573,37 @@ struct ClosedRecovery {
 impl ClosedRecovery {
     fn healthy_grace_elapsed(&self) -> bool {
         self.flow_resumed && self.started_at.elapsed() >= CLOSED_RECOVERY_GRACE
+    }
+}
+
+/// Preferences must survive SDK seen-ID suppression when an event first arrives
+/// on a replay subscription. Use only verified raw copies from ordinary owned
+/// subscriptions, and consume their Pool Event duplicates exactly once.
+fn ordinary_notification(notification: RelayPoolNotification) -> Option<RelayPoolNotification> {
+    match notification {
+        RelayPoolNotification::Event { ref event, .. }
+            if event.kind.as_u16() == KIND_PREFERENCES_UPDATE =>
+        {
+            None
+        }
+        RelayPoolNotification::Message {
+            relay_url,
+            message:
+                RelayMessage::Event {
+                    subscription_id,
+                    event,
+                },
+        } if event.kind.as_u16() == KIND_PREFERENCES_UPDATE => {
+            if !is_owned_subscription(subscription_id.as_ref()) || event.verify().is_err() {
+                return None;
+            }
+            Some(RelayPoolNotification::Event {
+                relay_url,
+                subscription_id: subscription_id.into_owned(),
+                event: Box::new(event.into_owned()),
+            })
+        }
+        notification => Some(notification),
     }
 }
 
@@ -590,8 +657,12 @@ async fn run_live_loop(
             res = notifications.recv() => {
                 match res {
                     Ok(notification) => {
+                        let Some(notification) = ordinary_notification(notification) else { continue; };
                         match notification {
-                            RelayPoolNotification::Event { event, .. } => {
+                            RelayPoolNotification::Event { subscription_id, event, .. } => {
+                                // History and durable-contact subscriptions share
+                                // this pool but cannot prove ordinary live health.
+                                if !is_owned_subscription(&subscription_id) { continue; }
                                 crate::metrics::event_received();
 
                                 if event.pubkey == service_pubkey {
@@ -774,7 +845,7 @@ mod tests {
     fn live_event(keys: &Keys, content: &str) -> RelayPoolNotification {
         RelayPoolNotification::Event {
             relay_url: RelayUrl::parse("wss://relay.example").expect("valid relay url"),
-            subscription_id: SubscriptionId::new("test"),
+            subscription_id: SubscriptionId::new(NOTIFICATION_SUBSCRIPTION_ID),
             event: Box::new(
                 EventBuilder::new(Kind::TextNote, content)
                     .sign_with_keys(keys)
@@ -950,6 +1021,239 @@ mod tests {
     /// to clear, so the *next* silent window resubscribes as well instead of
     /// taking the failure branch. The test above only covers the opposite
     /// direction, where flow never resumes and the listener is meant to die.
+    #[tokio::test]
+    async fn cached_preference_raw_copy_applies_during_history_and_failed_generation() {
+        let (owner, service) = (Keys::generate(), Keys::generate());
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+        let pool = crate::redis_store::create_pool(&url, 5).await.unwrap();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.dm.contact_enabled = false;
+        let state = Arc::new(AppState {
+            settings,
+            redis_pool: pool.clone(),
+            fcm_client: Arc::new(crate::fcm_sender::FcmClient::new_with_impl(Box::new(
+                crate::fcm_sender::MockFcmSender::new(),
+            ))),
+            service_keys: Some(service.clone()),
+            crypto_service: Some(crate::crypto::CryptoService::new(service.clone())),
+            nostr_client: Arc::new(Client::default()),
+            profile_client: Arc::new(Client::default()),
+            mention_parser_service: None,
+        });
+        let (notify_tx, notify_rx) = broadcast::channel(16);
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let handler = tokio::spawn(crate::event_handler::run(
+            state.clone(),
+            event_rx,
+            cancel.clone(),
+        ));
+        let loop_cancel = cancel.clone();
+        let listener = tokio::spawn(async move {
+            run_live_loop(
+                notify_rx,
+                event_tx,
+                service.public_key(),
+                loop_cancel,
+                Duration::from_secs(60),
+                &MockRecovery::default(),
+            )
+            .await
+        });
+        let readiness = state.fcm_client.contact_readiness();
+        let now = Timestamp::now().as_secs();
+        for (offset, held_history) in [(0, true), (1, false)] {
+            let epoch = readiness.invalidate();
+            if held_history {
+                assert!(readiness.begin_batch(epoch, 1));
+            }
+            // A failed generation enters retry/backoff with readiness closed;
+            // neither state can make ordinary consent depend on its replay.
+            crate::preferences::set_user_preferences(
+                &pool,
+                &owner.public_key().to_hex(),
+                &crate::preferences::UserPreferences { kinds: vec![1059] },
+            )
+            .await
+            .unwrap();
+            let content = nostr_sdk::nips::nip44::encrypt(
+                owner.secret_key(),
+                &state.service_keys.as_ref().unwrap().public_key(),
+                r#"{"kinds":[]}"#,
+                nostr_sdk::nips::nip44::Version::V2,
+            )
+            .unwrap();
+            let event = EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), content)
+                .tag(Tag::public_key(
+                    state.service_keys.as_ref().unwrap().public_key(),
+                ))
+                .custom_created_at(Timestamp::from(now + offset))
+                .sign_with_keys(&owner)
+                .unwrap();
+            // The SDK emits its single first-seen Pool Event on the durable ID,
+            // then only a raw Message for the same ID on the ordinary stream.
+            notify_tx
+                .send(RelayPoolNotification::Event {
+                    relay_url: RelayUrl::parse("wss://relay.example").unwrap(),
+                    subscription_id: SubscriptionId::new("divine-durable-preferences"),
+                    event: Box::new(event.clone()),
+                })
+                .unwrap();
+            notify_tx
+                .send(relay_message(RelayMessage::Event {
+                    subscription_id: std::borrow::Cow::Owned(SubscriptionId::new(
+                        NOTIFICATION_SUBSCRIPTION_ID,
+                    )),
+                    event: std::borrow::Cow::Owned(event),
+                }))
+                .unwrap();
+            timeout(PATIENCE, async {
+                loop {
+                    let preferences = crate::preferences::get_user_preferences(
+                        &pool,
+                        &owner.public_key().to_hex(),
+                        &state.settings.notification.default_preferences,
+                    )
+                    .await
+                    .unwrap();
+                    if preferences.kinds.is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cached ordinary raw preference never reached the real handler");
+            assert!(!readiness.is_ready());
+            if held_history {
+                assert!(
+                    !readiness.complete(epoch),
+                    "ordinary ingest must not acknowledge the held replay batch"
+                );
+            }
+        }
+        cancel.cancel();
+        listener.await.unwrap().unwrap();
+        handler.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_preferences_verify_id_and_signature_without_pool_duplicates() {
+        let (notify_tx, notify_rx) = broadcast::channel(16);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let worker = tokio::spawn(async move {
+            run_live_loop(
+                notify_rx,
+                event_tx,
+                Keys::generate().public_key(),
+                CancellationToken::new(),
+                Duration::from_secs(60),
+                &MockRecovery::default(),
+            )
+            .await
+        });
+        let signed = EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), "synthetic")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let mut bad_id = signed.clone();
+        bad_id.content.push('x');
+        let mut bad_signature = signed.clone();
+        bad_signature.sig =
+            EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), "other synthetic")
+                .sign_with_keys(&Keys::generate())
+                .unwrap()
+                .sig;
+        for event in [bad_id, bad_signature] {
+            notify_tx
+                .send(relay_message(RelayMessage::Event {
+                    subscription_id: std::borrow::Cow::Owned(SubscriptionId::new(
+                        NOTIFICATION_SUBSCRIPTION_ID,
+                    )),
+                    event: std::borrow::Cow::Owned(event),
+                }))
+                .unwrap();
+        }
+        notify_tx
+            .send(RelayPoolNotification::Event {
+                relay_url: RelayUrl::parse("wss://relay.example").unwrap(),
+                subscription_id: SubscriptionId::new(NOTIFICATION_SUBSCRIPTION_ID),
+                event: Box::new(signed.clone()),
+            })
+            .unwrap();
+        notify_tx
+            .send(relay_message(RelayMessage::Event {
+                subscription_id: std::borrow::Cow::Owned(SubscriptionId::new(
+                    NOTIFICATION_SUBSCRIPTION_ID,
+                )),
+                event: std::borrow::Cow::Owned(signed),
+            }))
+            .unwrap();
+        let barrier = live_event(&Keys::generate(), "ordinary barrier after invalid frames");
+        notify_tx.send(barrier).unwrap();
+        assert_eq!(event_rx.recv().await.unwrap().0.content, "synthetic");
+        assert_eq!(
+            event_rx.recv().await.unwrap().0.content,
+            "ordinary barrier after invalid frames"
+        );
+        drop(notify_tx);
+        worker.await.unwrap().unwrap();
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_subscription_events_never_rearm_ordinary_watchdog_or_route() {
+        let (notify_tx, notify_rx) = broadcast::channel(8);
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let recovery = Arc::new(MockRecovery::default());
+        let run_recovery = recovery.clone();
+        let window = Duration::from_secs(30);
+        let worker = tokio::spawn(async move {
+            run_live_loop(
+                notify_rx,
+                event_tx,
+                Keys::generate().public_key(),
+                CancellationToken::new(),
+                window,
+                run_recovery.as_ref(),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        advance(window).await;
+        tokio::task::yield_now().await;
+        assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
+        for id in ["divine-durable-preferences", "synthetic-history-page"] {
+            let mut notice =
+                live_event(&Keys::generate(), "replay must not count as ordinary flow");
+            if let RelayPoolNotification::Event {
+                subscription_id, ..
+            } = &mut notice
+            {
+                *subscription_id = SubscriptionId::new(id);
+            }
+            notify_tx.send(notice).unwrap();
+            let event = EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), "synthetic replay")
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            notify_tx
+                .send(relay_message(RelayMessage::Event {
+                    subscription_id: std::borrow::Cow::Owned(SubscriptionId::new(id)),
+                    event: std::borrow::Cow::Owned(event),
+                }))
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        advance(window).await;
+        tokio::task::yield_now().await;
+        let result = timeout(PATIENCE, worker)
+            .await
+            .expect("ordinary watchdog was kept healthy by replay")
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
+        assert!(event_rx.try_recv().is_err());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn resumed_flow_rearms_the_watchdog_after_a_silence_recovery() {
         let (notify_tx, notify_rx) = broadcast::channel(8);

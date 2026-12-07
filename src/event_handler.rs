@@ -33,6 +33,8 @@ use tracing::{debug, error, info, instrument, trace, warn};
 pub enum EventContext {
     /// Historical event being replayed (e.g., during startup or reconnection)
     Historical,
+    /// Durable preference replay, acknowledged after its Redis application.
+    PreferenceReplay(u64),
     /// Live event received in real-time
     Live,
 }
@@ -76,7 +78,9 @@ pub fn is_notify_list(event: &Event) -> bool {
 /// composition wrong is silent: bells set more than `REPLAY_HORIZON_DAYS` ago
 /// simply never rebuild, and nothing logs an error.
 pub fn is_beyond_replay_horizon(event: &Event) -> bool {
-    is_event_too_old(event) && !is_notify_list(event)
+    is_event_too_old(event)
+        && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
 }
 
 /// Whether the handler loop should claim this event before routing it.
@@ -184,6 +188,10 @@ pub async fn run(
                 // Route the event based on its type
                 let handler_result = route_event(&state, &event, context, token.clone()).await;
 
+                if let EventContext::PreferenceReplay(generation) = context {
+                    state.fcm_client.contact_readiness().applied(generation, handler_result.is_ok());
+                }
+
                 match handler_result {
                     Ok(_) => {
                         trace!(event_id = %event_id, kind = %event_kind, "Handler finished successfully");
@@ -259,7 +267,10 @@ async fn route_event(
     }
 
     // Skip notification processing for historical events
-    if matches!(context, EventContext::Historical) {
+    if matches!(
+        context,
+        EventContext::Historical | EventContext::PreferenceReplay(_)
+    ) {
         debug!(event_id = %event_id, "Skipping notification processing for historical event");
         return Ok(());
     }
@@ -499,8 +510,8 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         kinds: Option<Vec<u16>>,
         #[serde(default)]
         campaigns_enabled: bool,
-        // Read leniently: serde would quote a malformed entry in the parse
-        // error logged below, and these values must never reach a log.
+        // Read leniently so malformed ticket entries cannot discard valid
+        // entries or ordinary preference changes in the same snapshot.
         // `None` (omitted, null or not a list) leaves the stored set unchanged.
         #[serde(
             default,
@@ -518,15 +529,17 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         Ok(p) => p,
         Err(e) => {
             error!(
-                event_id = %event.id, pubkey = %event.pubkey, error = %e,
+                event_id = %event.id, pubkey = %event.pubkey,
+                error_kind = ?e.classify(), line = e.line(), column = e.column(),
                 "Failed to parse preferences JSON"
             );
             return Ok(());
         }
     };
     let prefs = payload.kinds.map(|kinds| UserPreferences { kinds });
-    // Revocations in this snapshot are subtracted before the cap. Stored
-    // tombstones are not, but delivery checks them, so they still veto.
+    // Keep enough candidates to fill the active cap after subtracting all
+    // retained revocations atomically in Redis. Incoming lists are validated
+    // and deduplicated here; the final active cap is applied in that script.
     let registered = payload.dm_ticket_hashes.as_deref().map(|hashes| {
         crate::dm_ticket::registered_hashes(
             hashes,
@@ -534,7 +547,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
                 .dm_ticket_revoked_hashes
                 .as_deref()
                 .unwrap_or_default(),
-            crate::dm_ticket::MAX_TICKET_HASHES,
+            crate::dm_ticket::MAX_TICKET_HASHES + crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
         )
     });
     let revoked = payload.dm_ticket_revoked_hashes.as_deref().map(|hashes| {
@@ -565,8 +578,9 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     )
     .await?;
     if let Some(registered) = registered.as_ref().filter(|_| written.dm_ticket_hashes) {
-        if registered.overflow > 0 {
-            crate::metrics::dm_ticket_hashes_dropped("overflow", registered.overflow as u64);
+        let overflow = registered.overflow as u64 + written.dm_ticket_hashes_overflow;
+        if overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("overflow", overflow);
         }
         if registered.invalid > 0 {
             crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
@@ -591,11 +605,11 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
             dm_ticket_count = ?registered
                 .as_ref()
                 .filter(|_| written.dm_ticket_hashes)
-                .map(|set| set.hashes.len()),
+                .map(|_| written.dm_ticket_hashes_count),
             dm_ticket_revoked_count = ?revoked
                 .as_ref()
                 .filter(|_| written.dm_ticket_revoked_hashes)
-                .map(|set| set.hashes.len()),
+                .map(|_| written.dm_ticket_revoked_hashes_count),
             "Updated user preferences"
         );
     }
@@ -1897,13 +1911,48 @@ enum SendOutcome {
     /// failures.
     FailedAndPrune,
     Failed,
+    Suppressed,
 }
 
 fn classify_send_outcome(result: &std::result::Result<(), fcm_sender::FcmError>) -> SendOutcome {
     match result {
         Ok(()) => SendOutcome::Delivered,
         Err(fcm_sender::FcmError::TokenNotRegistered) => SendOutcome::FailedAndPrune,
+        Err(fcm_sender::FcmError::Suppressed) => SendOutcome::Suppressed,
         Err(_) => SendOutcome::Failed,
+    }
+}
+
+struct ContactDispatchGuard {
+    pool: redis_store::RedisPool,
+    recipient: PublicKey,
+    identity: String,
+    window: String,
+    generation: u64,
+    hash: String,
+    readiness: Arc<crate::contact_readiness::ContactReadiness>,
+}
+
+#[async_trait::async_trait]
+impl fcm_sender::FcmDispatchGuard for ContactDispatchGuard {
+    async fn eligible(&self, device: &str) -> std::result::Result<bool, fcm_sender::FcmError> {
+        self.readiness
+            .check_dispatch(async {
+                crate::notification_delivery::validate_contact_dispatch(
+                    &self.pool,
+                    &self.recipient,
+                    &self.identity,
+                    &self.window,
+                    Some(self.generation),
+                    &self.hash,
+                    device,
+                )
+                .await
+                .map_err(|_| {
+                    fcm_sender::FcmError::RetryableInternal(std::time::Duration::from_secs(1))
+                })
+            })
+            .await
     }
 }
 
@@ -1955,6 +2004,10 @@ pub async fn send_direct_message_notification(
         DirectMessageKind::Contact(ticket) => {
             if !state.settings.dm.contact_enabled {
                 crate::notification_delivery::outcome("dm_contact_disabled");
+                return Ok(());
+            }
+            if !state.fcm_client.contact_readiness().is_ready() {
+                crate::notification_delivery::outcome("dm_contact_not_ready");
                 return Ok(());
             }
             let Some(secret) = state.settings.dm.collapse_secret.as_deref() else {
@@ -2449,15 +2502,29 @@ async fn send_notification_trigger_to_user(
         "Sending FCM notification"
     );
 
+    let dispatch_guard = trigger.contact().map(|contact| {
+        Arc::new(ContactDispatchGuard {
+            pool: state.redis_pool.clone(),
+            recipient: *target_pubkey,
+            identity: work_identity.clone(),
+            window: contact.pseudonym.clone(),
+            generation: visit_generation,
+            hash: contact.ticket_hash.clone(),
+            readiness: state.fcm_client.contact_readiness(),
+        }) as Arc<dyn fcm_sender::FcmDispatchGuard>
+    });
     let results = tokio::select! {
         biased;
         _ = token.cancelled() => {
             info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled during FCM send.");
             return Err(crate::error::ServiceError::Cancelled);
         }
-        send_result = state.fcm_client.send_batch(&tokens, payload) => {
-            send_result
-        }
+        send_result = async {
+            match dispatch_guard {
+                Some(guard) => state.fcm_client.send_batch_guarded(&tokens, payload, guard).await,
+                None => state.fcm_client.send_batch(&tokens, payload).await,
+            }
+        } => { send_result }
     };
 
     // Process results
@@ -2483,6 +2550,7 @@ async fn send_notification_trigger_to_user(
         let truncated_token = fcm_sender::token_prefix(&fcm_token);
 
         match classify_send_outcome(&result) {
+            SendOutcome::Suppressed => {}
             SendOutcome::Delivered => {
                 trace!(target_pubkey = %target_pubkey, token_prefix = %truncated_token, "Successfully sent notification");
                 delivered_tokens.push(fcm_token);
@@ -3029,6 +3097,7 @@ mod tests {
         if settings.service.coalesce_immediate_limit == 0 {
             settings.service.coalesce_immediate_limit = 1;
         }
+        fcm_client.contact_readiness().complete(0);
         AppState {
             settings,
             redis_pool,
@@ -10262,6 +10331,508 @@ mod tests {
             .unwrap());
         }
 
+        fn revocations(range: std::ops::Range<u64>) -> Vec<String> {
+            range.map(|seed| hash_of(&ticket(seed))).collect()
+        }
+
+        #[tokio::test]
+        async fn late_revocations_are_merged_without_replacing_newer_active_or_preference_state() {
+            for newest_first in [false, true] {
+                let fixture = Fixture::new().await;
+                let (kept, revoked) = (ticket(1), ticket(2));
+                fixture.register(&[&kept, &revoked]).await;
+                let older = fixture.preference_event(serde_json::json!({
+                    "kinds": [], "dmTicketHashes": [],
+                    "dmTicketRevokedHashes": [hash_of(&revoked)],
+                }));
+                let newer = fixture.preference_event(serde_json::json!({
+                    "kinds": [7, 1059],
+                    "dmTicketHashes": [hash_of(&kept), hash_of(&revoked)],
+                    "dmTicketRevokedHashes": [],
+                }));
+                let events = if newest_first {
+                    [&newer, &older]
+                } else {
+                    [&older, &newer]
+                };
+                for event in events {
+                    fixture.apply_event(event).await;
+                }
+                assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+                assert_eq!(
+                    fixture
+                        .redis_count(
+                            "SCARD",
+                            format!("dm_ticket_hashes:{}", fixture.owner().to_hex())
+                        )
+                        .await,
+                    1
+                );
+                fixture.send(30_001, contact(&revoked)).await.unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty());
+                fixture.send(30_002, contact(&kept)).await.unwrap();
+                assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn concurrent_revocations_keep_every_hash_and_remove_stored_active_members() {
+            let fixture = Fixture::new().await;
+            let tickets: Vec<String> = (0..32).map(ticket).collect();
+            fixture
+                .register(&tickets.iter().map(String::as_str).collect::<Vec<_>>())
+                .await;
+            let events: Vec<Event> = tickets
+                .iter()
+                .map(|value| {
+                    fixture.preference_event(serde_json::json!({
+                        "dmTicketRevokedHashes": [hash_of(value)],
+                    }))
+                })
+                .collect();
+            futures::future::join_all(events.iter().map(|event| fixture.apply_event(event))).await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                32
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_hashes:{owner}"))
+                    .await,
+                0
+            );
+            fixture.send(30_003, contact(&tickets[0])).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn malformed_or_empty_lists_keep_prior_revocations_and_merge_valid_entries() {
+            let fixture = Fixture::new().await;
+            let (kept, first, second) = (ticket(1), ticket(2), ticket(3));
+            fixture.register(&[&kept, &first, &second]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&first)] }))
+                .await;
+            fixture.apply(serde_json::json!({ "dmTicketRevokedHashes": ["invalid", 42, hash_of(&second)] })).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [] }))
+                .await;
+            fixture.send(30_004, contact(&first)).await.unwrap();
+            fixture.send(30_005, contact(&second)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(30_006, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn retained_revocations_are_filtered_before_the_active_registration_cap() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            let revoked = revocations(1_000..3_399);
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revoked }))
+                .await;
+            let mut active = revocations(1_000..3_399);
+            active.push(hash_of(&kept));
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": active }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        format!("dm_ticket_hashes:{}", fixture.owner().to_hex())
+                    )
+                    .await,
+                1
+            );
+            fixture.send(30_007, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn mobile_wire_projection_preserves_revocations_and_exact_saturation() {
+            // Compact canonical mobile contract: 2000 issued tickets, then
+            // revocation-first projection into a combined 2400-entry publish cap.
+            let mut generated = serde_json::Map::new();
+            for count in [401u64, 2399, 2400, 2401] {
+                let revoked = count.min(2400);
+                let active = if revoked >= 2400 {
+                    0
+                } else {
+                    2000.min(2400 - revoked)
+                };
+                generated.insert(count.to_string(), serde_json::json!({
+                    "dmTicketHashes": (0..active).map(|seed| hash_of(&ticket(seed))).collect::<Vec<_>>(),
+                    "dmTicketRevokedHashes": (2000..2000 + revoked).map(|seed| hash_of(&ticket(seed))).collect::<Vec<_>>(),
+                }));
+            }
+            let generated = serde_json::Value::Object(generated);
+            // Local cross-language verification can consume the actual Dart
+            // projection without committing a large redundant fixture to CI.
+            let wire = match std::env::var("DM_TICKET_MOBILE_WIRE_FIXTURE") {
+                Ok(path) => {
+                    let wire: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    assert_eq!(wire, generated);
+                    wire
+                }
+                Err(_) => generated,
+            };
+            for count in [401u64, 2399, 2400, 2401] {
+                let fixture = Fixture::new().await;
+                let (kept, revoked) = (ticket(0), ticket(2400));
+                fixture.register(&[&kept, &revoked]).await;
+                fixture.apply(wire[count.to_string()].clone()).await;
+                // Newer stale device snapshots cannot restore the formerly
+                // omitted 401st revocation or reset a saturated account.
+                fixture
+                    .apply(serde_json::json!({
+                        "dmTicketHashes": [hash_of(&revoked), hash_of(&kept)],
+                        "dmTicketRevokedHashes": [],
+                    }))
+                    .await;
+                fixture
+                    .send(40_000 + count, contact(&revoked))
+                    .await
+                    .unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty(), "{count}");
+                fixture.send(50_000 + count, contact(&kept)).await.unwrap();
+                assert_eq!(
+                    fixture.mock.get_sent_messages().len(),
+                    usize::from(count < 2400),
+                    "{count}"
+                );
+                let owner = fixture.owner().to_hex();
+                assert_eq!(
+                    fixture
+                        .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                        .await,
+                    count.min(2400)
+                );
+                assert_eq!(
+                    fixture
+                        .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                        .await,
+                    u64::from(count >= 2400)
+                );
+                assert_eq!(fixture.stored_kinds().await, vec![1059]);
+            }
+        }
+
+        #[tokio::test]
+        async fn exactly_2400_unique_revocations_stop_only_contact_alerts_without_expiry_or_reset()
+        {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(1_000..3_399) }))
+                .await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2399
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                0
+            );
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            fixture.apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&ticket(1_000)), "invalid", null] })).await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2399
+            );
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&ticket(3_399))] }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let ttls: (i64, i64) = redis::pipe()
+                .cmd("TTL")
+                .arg(format!("dm_ticket_revoked_hashes:{owner}"))
+                .cmd("TTL")
+                .arg(format!("dm_ticket_limit_reached:{owner}"))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(ttls, (-1, -1));
+            drop(conn);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [7, 1059], "campaignsEnabled": true,
+                    "dmTicketHashes": [hash_of(&kept)], "dmTicketRevokedHashes": [],
+                }))
+                .await;
+            assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+            assert!(
+                preferences::campaign_consent_enabled(&fixture.state.redis_pool, &owner)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            fixture.send(30_008, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(fixture.contact_budget().await, 0);
+            fixture
+                .send(30_009, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn concurrent_threshold_updates_never_store_more_than_2400_revocations() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let events: Vec<Event> = (0..9)
+                .map(|batch| {
+                    fixture.preference_event(serde_json::json!({
+                        "dmTicketRevokedHashes": revocations(batch * 300..(batch + 1) * 300),
+                    }))
+                })
+                .collect();
+            futures::future::join_all(events.iter().map(|event| fixture.apply_event(event))).await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(10_000..12_400) }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            fixture.send(30_010, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn legacy_full_revocation_sets_are_denied_before_a_new_preference_write() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let owner = fixture.owner().to_hex();
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            redis::cmd("SADD")
+                .arg(format!("dm_ticket_revoked_hashes:{owner}"))
+                .arg(revocations(0..2_400))
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(!redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1,
+            );
+            fixture.send(30_011, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn persistent_contact_limit_is_checked_at_every_contact_decision_boundary() {
+            use crate::notification_delivery::{
+                reserve_contact_message, validate_contact_reservation, ContactDecision,
+                ContactLimits,
+            };
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let owner = fixture.owner();
+            let pool = &fixture.state.redis_pool;
+            let limits = ContactLimits {
+                hourly_cap: 60,
+                window_secs: 30,
+            };
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &owner,
+                &crate::dm_ticket::PushTicket::parse(&kept).unwrap().hash(),
+            );
+            let identity = format!("event:{}", test_event_id(30_012));
+            assert_eq!(
+                reserve_contact_message(pool, &owner, &identity, &pseudonym, None, limits)
+                    .await
+                    .unwrap(),
+                ContactDecision::Allowed
+            );
+            assert!(validate_contact_reservation(
+                pool,
+                &owner,
+                &identity,
+                &pseudonym,
+                None,
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(format!("dm_ticket_limit_reached:{}", owner.to_hex()))
+                .arg(1)
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(
+                !redis_store::contact_ticket_allowed(pool, &owner, &hash_of(&kept))
+                    .await
+                    .unwrap()
+            );
+            assert!(redis_store::direct_message_tokens(
+                pool,
+                &owner,
+                vec![fixture.device.clone()],
+                Some(&hash_of(&kept))
+            )
+            .await
+            .unwrap()
+            .is_empty());
+            assert_eq!(
+                redis_store::direct_message_tokens(
+                    pool,
+                    &owner,
+                    vec![fixture.device.clone()],
+                    None
+                )
+                .await
+                .unwrap(),
+                vec![fixture.device.clone()]
+            );
+            assert!(!validate_contact_reservation(
+                pool,
+                &owner,
+                &identity,
+                &pseudonym,
+                None,
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            assert_ne!(
+                reserve_contact_message(
+                    pool,
+                    &owner,
+                    "event:another",
+                    "another-window",
+                    None,
+                    limits
+                )
+                .await
+                .unwrap(),
+                ContactDecision::Allowed
+            );
+            assert_eq!(fixture.contact_budget().await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_new_service_instance_keeps_the_contact_limit() {
+            let mut fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(0..2_400) }))
+                .await;
+            let mock = MockFcmSender::new();
+            let mut state = test_app_state(
+                fixture.state.settings.clone(),
+                test_redis_pool().await.expect("Redis required"),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            state.service_keys = Some(fixture.service.clone());
+            state.crypto_service = Some(CryptoService::new(fixture.service.clone()));
+            fixture.state = Arc::new(state);
+            fixture.mock = mock;
+            fixture.apply(serde_json::json!({ "dmTicketHashes": [hash_of(&kept)], "dmTicketRevokedHashes": [] })).await;
+            fixture.send(30_013, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture
+                .send(30_014, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn old_preference_revocations_are_applied_through_real_ingress() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .apply(serde_json::json!({ "kinds": [7, 1059] }))
+                .await;
+            let old = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [], "dmTicketRevokedHashes": [hash_of(&revoked)] }),
+                Timestamp::from(Timestamp::now().as_secs() - 30 * 86400),
+            );
+            fixture.ingest(vec![(old, EventContext::Historical)]).await;
+            assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+            fixture.send(30_015, contact(&revoked)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(30_016, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
         #[tokio::test]
         async fn a_likes_toggle_without_ticket_keys_keeps_a_registered_ticket_deliverable() {
             let fixture = Fixture::new().await;
@@ -10300,6 +10871,35 @@ mod tests {
                 "{rendered}"
             );
             assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_newer_device_snapshot_preserves_registered_revocations() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .publish(vec![1059], vec![hash_of(&kept)], vec![hash_of(&revoked)])
+                .await;
+
+            fixture
+                .publish(
+                    vec![1059, 7],
+                    vec![hash_of(&kept), hash_of(&revoked)],
+                    Vec::new(),
+                )
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_150, contact(&revoked)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "a newer device snapshot must preserve registered revocations"
+            );
+            assert!(!fixture.claimed(20_150).await);
+            assert_eq!(fixture.contact_budget().await, 0);
+            fixture.send(20_151, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
         }
 
         #[tokio::test]
@@ -11001,6 +11601,13 @@ mod tests {
             )
             .await
             .unwrap();
+
+            for payload in [
+                serde_json::json!({ "kinds": registered }),
+                serde_json::json!({ "kinds": [1059], "campaignsEnabled": hash_of(&unknown) }),
+            ] {
+                fixture.apply(payload).await;
+            }
 
             let router = crate::server::router(crate::server::ServerState::new(
                 fixture.state.clone(),

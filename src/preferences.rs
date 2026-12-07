@@ -120,6 +120,7 @@ const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
 const DM_TICKET_HASHES_KEY_PREFIX: &str = "dm_ticket_hashes:";
 const DM_TICKET_REVOKED_HASHES_KEY_PREFIX: &str = "dm_ticket_revoked_hashes:";
+const DM_TICKET_LIMIT_REACHED_KEY_PREFIX: &str = "dm_ticket_limit_reached:";
 const DM_TICKET_HASHES_VERSION_KEY_PREFIX: &str = "dm_ticket_hashes_version:";
 const DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX: &str = "dm_ticket_revoked_hashes_version:";
 
@@ -146,6 +147,11 @@ pub(crate) fn build_dm_ticket_hashes_key(pubkey: &str) -> String {
 /// Written only by [`apply_preference_event`], like the registered set.
 pub(crate) fn build_dm_ticket_revoked_hashes_key(pubkey: &str) -> String {
     format!("{DM_TICKET_REVOKED_HASHES_KEY_PREFIX}{pubkey}")
+}
+
+/// Persistent account stop for contact DM alerts once the retained limit is reached.
+pub(crate) fn build_dm_ticket_limit_reached_key(pubkey: &str) -> String {
+    format!("{DM_TICKET_LIMIT_REACHED_KEY_PREFIX}{pubkey}")
 }
 
 /// Only an account's stored kind list can grant consent for a DM alert.
@@ -179,6 +185,12 @@ pub(crate) struct PreferenceWrite {
     pub dm_ticket_hashes: bool,
     /// The revoked DM ticket hashes.
     pub dm_ticket_revoked_hashes: bool,
+    /// Registered hashes retained after applying this event.
+    pub dm_ticket_hashes_count: u64,
+    /// Monotonic revocations retained after applying this event.
+    pub dm_ticket_revoked_hashes_count: u64,
+    /// Eligible active hashes omitted by the registered-set cap.
+    pub dm_ticket_hashes_overflow: u64,
 }
 
 impl PreferenceWrite {
@@ -191,17 +203,18 @@ impl PreferenceWrite {
 /// Apply one signed preference snapshot in one atomic write, across both live
 /// and bootstrap consumers.
 ///
-/// The kind list (with both kinds of consent), the registered ticket hashes
-/// and the revoked ticket hashes each carry their own version (the 20-digit
-/// `created_at` followed by the event id) and apply only from a newer
-/// snapshot. A list's version is compared and advanced only when the snapshot
-/// carries that list, so a keyless snapshot (an ordinary preference change)
-/// cannot make an older snapshot's tombstones unappliable. Last writer wins
-/// per list; nothing is merged.
+/// Ordinary preferences and active registrations have independent ordering
+/// stamps: a 20-digit `created_at` followed by the event id, with the lower id
+/// winning a timestamp tie. Omitted groups do not advance their stamps.
+///
+/// Canonical revoked hashes accumulate regardless of event ordering. Their
+/// newest observed stamp is metadata only. At the retained limit the account
+/// permanently stops contact DM alerts; neither revocations nor that stop expire.
+/// Active registrations are filtered against the retained union before their cap.
 ///
 /// Omitted `kinds` preserves ordinary preferences, campaign consent and their
-/// version. Campaign consent belongs to that group and cannot change without
-/// `kinds`. Each omitted ticket list keeps its stored set; an empty list clears it.
+/// version. Campaign consent belongs to that group. An explicit empty active
+/// list clears registrations; an empty revoked list never removes evidence.
 pub(crate) async fn apply_preference_event(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
@@ -213,17 +226,16 @@ pub(crate) async fn apply_preference_event(
     // A version's first 20 characters sort as an unsigned timestamp without
     // Lua's f64 rounding. Among events at the same second the lower event id
     // wins. ARGV[5] and ARGV[6] are the list lengths, -1 for an omitted list;
-    // the registered hashes follow, then the revoked ones. The result is a
-    // bitmask: 1 preferences, 2 registered hashes, 4 revoked hashes.
-    static REPLACE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+    // ARGV[7:8] hold the caps; active hashes follow, then revoked hashes.
+    // The result carries an applied-group bitmask (1 preferences, 2 active,
+    // 4 revoked), both retained counts and active overflow.
+    static APPLY: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
             local stamp = ARGV[1] .. ARGV[2]
             local function newer(version)
                 local old = redis.call('GET', version)
-                if not old then
-                    return true
-                end
+                if not old then return true end
                 local old_at = old:sub(1, 20)
                 return not (old_at > ARGV[1] or (old_at == ARGV[1] and old:sub(21) <= ARGV[2]))
             end
@@ -232,24 +244,68 @@ pub(crate) async fn apply_preference_event(
                 redis.call('MSET', KEYS[1], stamp, KEYS[2], ARGV[3], KEYS[3], ARGV[4])
                 applied = 1
             end
-            local cursor = 7
-            local function replace(key, version, count, bit)
-                if count < 0 then
-                    return
-                end
-                if newer(version) then
-                    redis.call('SET', version, stamp)
-                    redis.call('DEL', key)
-                    if count > 0 then
-                        redis.call('SADD', key, unpack(ARGV, cursor, cursor + count - 1))
-                    end
-                    applied = applied + bit
-                end
-                cursor = cursor + count
+            local active_count = tonumber(ARGV[5])
+            local revoked_count = tonumber(ARGV[6])
+            local active_cap = tonumber(ARGV[7])
+            local revoked_cap = tonumber(ARGV[8])
+            local active_start = 9
+            local revoked_start = active_start + math.max(active_count, 0)
+            local retained = redis.call('SCARD', KEYS[5])
+            local limited = redis.call('EXISTS', KEYS[8]) == 1
+            if retained >= revoked_cap then
+                redis.call('SET', KEYS[8], 1)
+                limited = true
             end
-            replace(KEYS[4], KEYS[6], tonumber(ARGV[5]), 2)
-            replace(KEYS[5], KEYS[7], tonumber(ARGV[6]), 4)
-            return applied
+            if revoked_count >= 0 then
+                local changed = false
+                -- The newest stamp is metadata only; every valid revocation
+                -- contributes regardless of this event's ordering.
+                if newer(KEYS[7]) then
+                    redis.call('SET', KEYS[7], stamp)
+                    changed = true
+                end
+                if not limited then
+                    for i = revoked_start, revoked_start + revoked_count - 1 do
+                        local added = redis.call('SADD', KEYS[5], ARGV[i])
+                        retained = retained + added
+                        if added == 1 then changed = true end
+                        if retained >= revoked_cap then
+                            redis.call('SET', KEYS[8], 1)
+                            limited = true
+                            break
+                        end
+                    end
+                end
+                if changed then applied = applied + 4 end
+            end
+            redis.call('PERSIST', KEYS[5])
+            if limited then redis.call('PERSIST', KEYS[8]) end
+            local active_overflow = 0
+            if active_count >= 0 and newer(KEYS[6]) then
+                redis.call('SET', KEYS[6], stamp)
+                redis.call('DEL', KEYS[4])
+                local kept = 0
+                if not limited then
+                    for i = active_start, active_start + active_count - 1 do
+                        if redis.call('SISMEMBER', KEYS[5], ARGV[i]) == 0 then
+                            if kept < active_cap then
+                                kept = kept + redis.call('SADD', KEYS[4], ARGV[i])
+                            else
+                                active_overflow = active_overflow + 1
+                            end
+                        end
+                    end
+                end
+                applied = applied + 2
+            end
+            if limited then
+                redis.call('DEL', KEYS[4])
+            else
+                -- Revocations also remove previously stored registrations
+                -- when this event omits its active list or arrives late.
+                redis.call('SDIFFSTORE', KEYS[4], KEYS[4], KEYS[5])
+            end
+            return {applied, redis.call('SCARD', KEYS[4]), retained, active_overflow}
         "#,
         )
     });
@@ -266,7 +322,7 @@ pub(crate) async fn apply_preference_event(
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
     let count = |list: Option<&[String]>| list.map_or(-1, |list| list.len() as i64);
-    let mut invocation = REPLACE.prepare_invoke();
+    let mut invocation = APPLY.prepare_invoke();
     invocation
         .key(format!("user_preference_version:{owner}"))
         .key(build_preferences_key(&owner))
@@ -277,12 +333,15 @@ pub(crate) async fn apply_preference_event(
         .key(format!(
             "{DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX}{owner}"
         ))
+        .key(build_dm_ticket_limit_reached_key(&owner))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
         .arg(campaigns_enabled)
         .arg(count(dm_ticket_hashes))
-        .arg(count(dm_ticket_revoked_hashes));
+        .arg(count(dm_ticket_revoked_hashes))
+        .arg(crate::dm_ticket::MAX_TICKET_HASHES)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES);
     for hash in dm_ticket_hashes
         .into_iter()
         .chain(dm_ticket_revoked_hashes)
@@ -290,14 +349,18 @@ pub(crate) async fn apply_preference_event(
     {
         invocation.arg(hash);
     }
-    let applied: u8 = invocation
-        .invoke_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
+    let (applied, registered_count, revoked_count, active_overflow): (u8, u64, u64, u64) =
+        invocation
+            .invoke_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
     Ok(PreferenceWrite {
         preferences: applied & 1 != 0,
         dm_ticket_hashes: applied & 2 != 0,
         dm_ticket_revoked_hashes: applied & 4 != 0,
+        dm_ticket_hashes_count: registered_count,
+        dm_ticket_revoked_hashes_count: revoked_count,
+        dm_ticket_hashes_overflow: active_overflow,
     })
 }
 

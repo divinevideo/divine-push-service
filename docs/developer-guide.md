@@ -200,11 +200,14 @@ encrypted kind-3083 preferences (see [User Preferences](#user-preferences)). A
 - the rollout switch `NOSTR_PUSH__DM__CONTACT_ENABLED` is on (default `false`);
 - `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set, at least 32 bytes (the raw ticket
   hash is never used in its place; a shorter secret fails startup);
+- durable preference replay is ready (see below);
 - the explicit 1059 consent and `directMessageRouting` device gates below pass;
+- the account has not reached its permanent 2400-revocation contact-alert stop;
 - the ticket's hash is in the recipient's registered set and not in their
-  revoked set. This is checked before any delivery state is written, so a
-  made-up ticket leaves nothing behind, and again in the same Redis snapshot as
-  consent.
+  revoked set. This is checked before any per-ticket delivery state is written
+  and again in the same Redis snapshot as consent. An unregistered ticket never
+  creates per-ticket state; an already full revoked set may persist the account
+  stop when checked.
 
 The ticket hash is the unpadded base64url encoding of the first 16 bytes of
 SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
@@ -221,7 +224,13 @@ pass this hook's status or latency back to the sender. The refusal is counted on
 revoked ticket). The ticket is checked in the same Redis snapshot as consent and
 device capability, both before the delivery claim and again before the budget
 is reserved, and once more with the reservation immediately before the provider
-request, so a revocation applied before that last check stops the push.
+request. The final check runs for each device after OAuth and after its turn in
+the device queue. It validates ordinary consent, ticket eligibility, reservation,
+visit fencing, routing capability, and current token ownership together. A
+revocation applied before that check stops the push. A provider request that has
+already started cannot be recalled. Every readiness close increments a dispatch
+revision: a positive Redis result that spans a pause and reopening is rejected,
+even when readiness is true again.
 
 The delivery claim on event id and recipient is taken after the registration
 check but before the per-ticket window and cap decision, and a coalesced or
@@ -550,36 +559,88 @@ updates. Older service versions ignore payloads without `kinds`.
 
 `dmTicketHashes` lists the hashes of the push tickets the account has issued
 (see [Contact messages and push tickets](#contact-messages-and-push-tickets)).
-`dmTicketRevokedHashes` is the tombstone list, which mobile only grows,
-newest first. Each is stored as its own Redis set
-(`dm_ticket_hashes:{pubkey}` and `dm_ticket_revoked_hashes:{pubkey}`), and a
-hash in the revoked set never delivers, even while a stale device still lists
-it as active.
+An omitted active list leaves its stored set unchanged; an explicit `[]`
+clears it. A present list replaces the active registrations only when its
+`created_at` is newer, with the lower event id winning a same-second tie.
 
-Each list replaces its stored set only when the snapshot carries it:
+`dmTicketRevokedHashes` contributes revocation evidence. Every valid hash in a
+semantically valid, signed and service-targeted preference update is added to
+the retained set, including evidence in older or concurrently received events. Omitting that list, sending `[]`, or sending malformed entries
+never removes retained revocations. A revoked hash is removed from the active
+set even when the event omits its active list. Active candidates are filtered
+against all retained revocations before the 2000-registration cap is applied,
+in the client's order. Overflow is counted as
+`push_dm_ticket_hashes_dropped_total{reason="overflow"}`.
 
-- **Key omitted** (or `null`, or anything other than a JSON array): the stored
-  set is unchanged. Mobile publishes ordinary preference changes, such as
-  toggling likes, without the ticket keys, and those must not drop a
-  registration or a tombstone.
-- **Explicit `[]`**: the stored set is cleared.
-- **A list**: the stored set is replaced by it.
+The server retains at most **2400 distinct revoked hashes**. At exactly that
+limit it permanently stops **contact DM alerts for that account** and stores
+`dm_ticket_limit_reached:{pubkey}`. Preference writes clear active registrations
+once that stop is set. Further
+ticket updates and ordinary preference changes cannot undo that stop. The
+revocations and stop marker have no TTL; they must be preserved by Redis
+persistence and backups. There is no automatic or preference-based recovery:
+a future explicit ticket-rotation protocol is required. Classified DM notices,
+ordinary message delivery and other push classes are unaffected.
 
-The kind list and each ticket list carry their own version, made of the
-snapshot's `created_at` and event id, with the same ordering rule (newer
-`created_at` wins; within one second the lower event id wins). A list's
-version is compared and advanced only when the snapshot carries that list. So
-a keyless snapshot with a newer
-timestamp cannot cause an older snapshot's tombstones to be discarded, and a
-replayed older snapshot still cannot restore a ticket or remove a tombstone.
-Last writer wins per list; the service does not merge lists.
+Contact-alert readiness starts closed on every service process restart. A
+separate service-targeted kind-3083 subscription has no age cutoff and requests
+zero stored events; newly arriving old-timestamp controls still apply. Before
+opening contact delivery, the service replays all available targeted preference
+history, including controls older than the ordinary event replay horizon. Both
+history pages and live controls observed during replay require successful event
+handler acknowledgments. Ordinary preference and active-list version fences
+still apply; old revocations contribute independently of those fences.
 
-At most 2000 registered hashes are kept, in the client's order, after
-removing any revoked in the same snapshot. The overflow is dropped and counted
-on `push_dm_ticket_hashes_dropped_total{reason="overflow"}`. At most 2400
-revoked hashes are kept, newest first (`reason="revoked_overflow"`). Malformed
-entries are dropped as `reason="invalid"` or `reason="revoked_invalid"`
-without failing the rest of the snapshot.
+Replay uses explicit matching relay EOSE messages, rather than the SDK's
+potentially partial event-fetch result. Pages begin at 128 events and grow to at
+most 512, never above the configured trusted relay's advertised NIP-11
+`limitation.max_limit`. A byte-limited partial page shrinks the next request at the same inclusive
+cursor, down to one event if needed; it cannot establish completeness. Each
+stored page and pending live batch is limited to 8 MiB;
+relay metadata is limited to 64 KiB. This relies on the configured relay honoring
+its advertised query cap, complete EOSE, and durable retention of these
+nonreplaceable controls. Relays that omit or misstate those guarantees cannot
+establish readiness. The cursor retains the inclusive timestamp boundary and
+never skips an unresolved same-second bucket. A full tied bucket at the page
+bound, missing EOSE, disconnect, lost notifications, or failed application keeps
+contact alerts closed and retries after 30 seconds. A known disconnect or
+subscription recovery closes readiness; an obsolete replay generation cannot
+reopen it. These are recoverable service readiness failures, separate from the
+permanent account stop at 2400 revocations.
+
+Operators can inspect the payload-free `push_contact_replay_ready` gauge and
+static replay-reason diagnostics. A history or relay outage can pause contact DM
+alerts until a complete replay succeeds. It does not pause ordinary message
+delivery, classified notices, or other push classes. Preserve relay history and
+Redis persistence together; this protocol has no expiry or revocation reset.
+Ordinary kind-3083 history and live ingestion remain independent of replay
+readiness and relay metadata availability, including while contact delivery is
+disabled. Only the two ordinary subscription IDs can mark the ordinary live
+watchdog healthy; replay and unrelated queries cannot do so. Kind-3083 ordinary
+copies use raw relay messages with canonical event-ID and Schnorr-signature
+verification, so SDK seen-ID suppression on another subscription cannot discard
+an ordinary preference update. Their first-seen Pool Event duplicates are ignored;
+other event kinds retain their existing ingestion path.
+
+Malformed preference diagnostics report only parser category and position,
+without including payload values. Wrong JSON types for ordinary `kinds` or
+`campaignsEnabled` reject the entire update, including its ticket fields; a valid
+signature alone does not make a malformed preferences object valid.
+
+The ordinary preference group and active list keep independent ordering stamps,
+advanced only when their fields are present. The revoked-list stamp records the
+newest contributing snapshot for metadata only; it never gates older revocation
+evidence. The union, active filtering, cap and permanent stop are applied in one
+atomic Redis operation. Existing full revoked sets also persist the stop marker
+when checked for contact delivery.
+
+Only canonical 22-character hashes contribute to the limits. Duplicates do not
+consume capacity. Malformed entries are counted as `reason="invalid"` or
+`reason="revoked_invalid"` without failing ordinary preference changes or valid
+revocations in the same event. Input beyond the revoked-list bound is counted as
+`reason="revoked_overflow"`; reaching the bound already stops all contact alerts.
+A missing key, `null`, or any value other than an array leaves that ticket group
+unchanged.
 
 These values are notification preference categories, not necessarily trigger event kinds. Category `1` controls comments and mentions triggered by supported kinds such as 1111, 30023, and 34236; it does not enable kind-1 text-note pushes. If no preferences are set, the service uses `[1, 7, 16, 30023, 34236]`. Kind 3 contact lists are not notification triggers in this service.
 
@@ -850,8 +911,9 @@ The canonical registration and removal rules live in the push specification's
 | `user_preference_version:{pubkey}` | String | Version of the kind-3083 snapshot whose kind list and campaign consent are stored: its `created_at` zero-padded to 20 digits, followed directly by its event id (no separator) |
 | `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences) |
 | `dm_ticket_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
-| `dm_ticket_revoked_hashes:{pubkey}` | Set | Revoked DM ticket hashes (tombstones), replaced by a newer snapshot that carries `dmTicketRevokedHashes`. A hash here never delivers |
-| `dm_ticket_revoked_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_revoked_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
+| `dm_ticket_revoked_hashes:{pubkey}` | Set | Monotonic union of canonical revoked hashes from every signed snapshot, capped at 2400 with no TTL. Reaching the limit stops contact DM alerts |
+| `dm_ticket_revoked_hashes_version:{pubkey}` | String | Newest observed revoked-list snapshot stamp, in the same 20-digit `created_at` plus event id form. Metadata only; older revocations still contribute |
+| `dm_ticket_limit_reached:{pubkey}` | String | Permanent stop for account contact DM alerts at 2400 retained revocations. No TTL or preference reset; other delivery classes are unaffected |
 | `delivery_contact_budget:{pubkey}`, `delivery_contact_generations:{pubkey}` | Sorted Set, Hash | Contact-message reservations (one member per wrap) for the 60-per-hour guardrail, and the visit generation each was reserved under |
 | `delivery_contact_window:{pubkey}:{pseudonym}` | String | The wrap that owns a ticket's 30-second decision window. Keyed by the HMAC pseudonym, never the ticket hash |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |

@@ -24,13 +24,13 @@ pub type RedisPool = Pool<PrimaryConnectionManager>;
 
 // Redis key constants
 const STALE_TOKENS_ZSET: &str = "stale_tokens";
-const TOKEN_TO_PUBKEY_HASH: &str = "token_to_pubkey";
+pub(crate) const TOKEN_TO_PUBKEY_HASH: &str = "token_to_pubkey";
 const TOKEN_TIMEZONE_NAMES_HASH: &str = "token_timezone_names";
 const TOKEN_TIMEZONE_OFFSETS_HASH: &str = "token_timezone_offsets";
 const TOKEN_CAMPAIGN_TARGET_TYPES_HASH: &str = "token_campaign_target_types";
 // Store the capable registration's owner as the capability value so a
 // device moving accounts during preflight cannot be selected for its old owner.
-const TOKEN_DM_ROUTING_OWNERS_HASH: &str = "token_dm_routing_owners";
+pub(crate) const TOKEN_DM_ROUTING_OWNERS_HASH: &str = "token_dm_routing_owners";
 const TOKEN_RELEASE_METADATA_HASH: &str = "token_release_metadata";
 const NEW_POST_FANOUT_JOBS_ZSET: &str = "new_post_fanout_jobs";
 const USER_TOKENS_PREFIX: &str = "user_tokens:";
@@ -169,35 +169,51 @@ pub async fn all_registered_pubkeys(pool: &RedisPool) -> Result<Vec<String>> {
     Ok(pubkeys.into_iter().collect())
 }
 
-/// True when `recipient` has registered `ticket_hash` and not revoked it.
+// KEYS are active hashes, retained revocations and the permanent stop marker.
+// Only a full retained set can create state here; unknown tickets cannot.
+const CONTACT_TICKET_ALLOWED_SCRIPT: &str = r#"
+    if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
+    if redis.call('SCARD', KEYS[2]) >= tonumber(ARGV[2]) then
+        redis.call('SET', KEYS[3], 1)
+        return 0
+    end
+    if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then return 0 end
+    if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return 0 end
+    return 1
+"#;
+
+/// True when `recipient` has registered `ticket_hash`, has not revoked it,
+/// and has not reached the retained-revocation limit.
 ///
-/// Read-only, so a made-up ticket leaves no state behind. Delivery checks
-/// again in [`direct_message_tokens`], in the same snapshot as consent, and
-/// immediately before the provider request in
+/// A preexisting full set persists the permanent stop when checked. Unknown
+/// tickets otherwise leave no state behind. Delivery checks again in
+/// [`direct_message_tokens`] and before the provider request in
 /// [`crate::notification_delivery::validate_contact_reservation`].
 pub(crate) async fn contact_ticket_allowed(
     pool: &RedisPool,
     recipient: &PublicKey,
     ticket_hash: &str,
 ) -> Result<bool> {
+    static ALLOWED: std::sync::LazyLock<redis::Script> =
+        std::sync::LazyLock::new(|| redis::Script::new(CONTACT_TICKET_ALLOWED_SCRIPT));
     let owner = recipient.to_hex();
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
-    let (registered, revoked): (bool, bool) = redis::pipe()
-        .cmd("SISMEMBER")
-        .arg(crate::preferences::build_dm_ticket_hashes_key(&owner))
-        .arg(ticket_hash)
-        .cmd("SISMEMBER")
-        .arg(crate::preferences::build_dm_ticket_revoked_hashes_key(
+    ALLOWED
+        .key(crate::preferences::build_dm_ticket_hashes_key(&owner))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(
             &owner,
         ))
         .arg(ticket_hash)
-        .query_async(&mut *conn)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
+        .invoke_async(&mut *conn)
         .await
-        .map_err(ServiceError::Redis)?;
-    Ok(registered && !revoked)
+        .map_err(ServiceError::Redis)
 }
 
 /// Filter awake devices against the current account choice and the owner
@@ -227,20 +243,24 @@ pub(crate) async fn direct_message_tokens(
     let ((prefs, routing_owners), registered): ((Option<String>, Vec<Option<String>>), bool) =
         match ticket_hash {
             Some(hash) => {
-                // A tombstone vetoes the hash even while it is still registered.
-                pipe.cmd("SISMEMBER")
+                // Execute the same admission guard inside this atomic snapshot.
+                pipe.cmd("EVAL")
+                    .arg(CONTACT_TICKET_ALLOWED_SCRIPT)
+                    .arg(3)
                     .arg(crate::preferences::build_dm_ticket_hashes_key(&owner))
-                    .arg(hash)
-                    .cmd("SISMEMBER")
                     .arg(crate::preferences::build_dm_ticket_revoked_hashes_key(
                         &owner,
                     ))
-                    .arg(hash);
-                let (prefs, routing_owners, registered, revoked): (_, _, bool, bool) = pipe
+                    .arg(crate::preferences::build_dm_ticket_limit_reached_key(
+                        &owner,
+                    ))
+                    .arg(hash)
+                    .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES);
+                let (prefs, routing_owners, allowed): (_, _, bool) = pipe
                     .query_async(&mut *conn)
                     .await
                     .map_err(ServiceError::Redis)?;
-                ((prefs, routing_owners), registered && !revoked)
+                ((prefs, routing_owners), allowed)
             }
             None => (
                 pipe.query_async(&mut *conn)

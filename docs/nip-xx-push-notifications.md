@@ -252,11 +252,29 @@ support first; older versions ignore ticket-only payloads.
 - `dmTicketRevokedHashes` lists revoked tickets. A revoked hash never alerts,
   even while it is still listed in `dmTicketHashes`.
 
-Each list replaces the stored one only when the snapshot carries it: an omitted
-key (or `null`) leaves it unchanged, and an explicit `[]` clears it. Each list
-is ordered on its own by `created_at`, with the lower event id winning a tie.
-Malformed entries are dropped from either list without failing the rest of the
-snapshot. See the service's developer guide for limits and delivery rules.
+An omitted list (or `null`) leaves that group unchanged. A present active list
+replaces its stored registrations by `created_at`, with the lower event id
+winning a tie; `dmTicketHashes: []` clears registrations. Revoked hashes are
+retained monotonically: every semantically valid, signed and targeted preference update contributes, regardless of
+ordering, and `dmTicketRevokedHashes: []` does not clear them. Revocations are
+removed from active registrations before applying their cap.
+
+At 2400 retained distinct revoked hashes, the service permanently stops contact
+DM alerts for the account. Revocations and the stop marker have no TTL, and
+ordinary preference or ticket updates cannot reset the stop. There is no
+automatic recovery; it requires a future explicit ticket-rotation protocol.
+Ordinary messages, classified notices and other push classes are unaffected.
+The service applies old revocation evidence through all-time targeted control
+history and a live subscription without an age cutoff. Contact alerts remain
+closed until bounded replay receives explicit complete EOSE and the handler
+acknowledges application. Incomplete history or relay recovery pauses contact
+alerts and retries; it never resets permanent account saturation. This relies on
+the configured trusted relay retaining controls and honoring its advertised
+query limit and EOSE completeness. Ordinary delivery is unaffected.
+
+Malformed entries are dropped without failing valid revocations or ordinary
+preference changes. See the service's developer guide for limits and delivery
+rules.
 
 ### Author subscriptions (kind 30000)
 
