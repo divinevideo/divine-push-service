@@ -239,6 +239,14 @@ ticket:
 }
 ```
 
+A ticket-only update omits `kinds` and `campaignsEnabled`, carrying only the
+ticket lists it changes. In that case the service preserves the ordinary
+notification preferences, campaign consent and their ordering stamp.
+`campaignsEnabled` cannot change consent without `kinds`. Full preference
+payloads keep their existing semantics: `kinds: []` is an opt-out, and omitted
+`campaignsEnabled` defaults to false when `kinds` is present. Deploy service
+support first; older versions ignore ticket-only payloads.
+
 - `dmTicketHashes` lists the tickets the account has issued; a DM alert is sent
   only for a ticket in it.
 - `dmTicketRevokedHashes` lists revoked tickets. A revoked hash never alerts,

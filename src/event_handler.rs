@@ -495,7 +495,8 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PreferencesPayload {
-        kinds: Vec<u16>,
+        #[serde(default)]
+        kinds: Option<Vec<u16>>,
         #[serde(default)]
         campaigns_enabled: bool,
         // Read leniently: serde would quote a malformed entry in the parse
@@ -523,9 +524,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
             return Ok(());
         }
     };
-    let prefs = UserPreferences {
-        kinds: payload.kinds,
-    };
+    let prefs = payload.kinds.map(|kinds| UserPreferences { kinds });
     // Revocations in this snapshot are subtracted before the cap. Stored
     // tombstones are not, but delivery checks them, so they still veto.
     let registered = payload.dm_ticket_hashes.as_deref().map(|hashes| {
@@ -559,7 +558,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     let written = preferences::apply_preference_event(
         &state.redis_pool,
         event,
-        &prefs,
+        prefs.as_ref(),
         payload.campaigns_enabled,
         registered.as_ref().map(|set| set.hashes.as_slice()),
         revoked.as_ref().map(|set| set.hashes.as_slice()),
@@ -9849,6 +9848,15 @@ mod tests {
                     .kinds
             }
 
+            async fn preference_version(&self) -> Option<String> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                redis::cmd("GET")
+                    .arg(format!("user_preference_version:{}", self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap()
+            }
+
             async fn register(&self, tickets: &[&str]) {
                 self.publish(
                     vec![1059],
@@ -10051,6 +10059,207 @@ mod tests {
             fixture.send(20_031, contact(&first)).await.unwrap();
 
             assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_preserves_choices_and_their_version() {
+            for campaigns_enabled in [false, true] {
+                let fixture = Fixture::new().await;
+                let first = ticket(1);
+                fixture
+                    .apply(serde_json::json!({
+                        "kinds": [7],
+                        "campaignsEnabled": campaigns_enabled,
+                    }))
+                    .await;
+                let before = fixture.preference_version().await.unwrap();
+
+                fixture
+                    .apply(serde_json::json!({
+                        "dmTicketHashes": [hash_of(&first)],
+                        "dmTicketRevokedHashes": [],
+                        "campaignsEnabled": !campaigns_enabled,
+                    }))
+                    .await;
+
+                assert!(redis_store::contact_ticket_allowed(
+                    &fixture.state.redis_pool,
+                    &fixture.owner(),
+                    &hash_of(&first),
+                )
+                .await
+                .unwrap());
+                assert_eq!(fixture.stored_kinds().await, vec![7]);
+                assert_eq!(
+                    preferences::campaign_consent_enabled(
+                        &fixture.state.redis_pool,
+                        &fixture.owner().to_hex(),
+                    )
+                    .await
+                    .unwrap(),
+                    campaigns_enabled,
+                );
+                assert_eq!(
+                    fixture.preference_version().await.as_deref(),
+                    Some(before.as_str())
+                );
+                fixture.send(20_160, contact(&first)).await.unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_does_not_create_preferences_or_consent() {
+            let fixture = Fixture::new().await;
+            let owner = fixture.owner().to_hex();
+            preferences::delete_user_preferences(&fixture.state.redis_pool, &owner)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", preferences::build_preferences_key(&owner))
+                    .await,
+                0,
+            );
+            let first = ticket(1);
+            fixture
+                .apply(serde_json::json!({
+                    "dmTicketHashes": [hash_of(&first)],
+                    "campaignsEnabled": true,
+                }))
+                .await;
+
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+            assert_eq!(fixture.preference_version().await, None);
+            for key in [
+                preferences::build_preferences_key(&fixture.owner().to_hex()),
+                format!("campaign_consent:{}", fixture.owner().to_hex()),
+            ] {
+                assert_eq!(fixture.redis_count("EXISTS", key).await, 0);
+            }
+            fixture.send(20_161, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_does_not_fence_a_delayed_opt_out() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let now = Timestamp::now().as_secs();
+            let initial = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "campaignsEnabled": true }),
+                Timestamp::from(now - 2),
+            );
+            fixture.apply_event(&initial).await;
+            let opt_out = fixture
+                .preference_event_at(serde_json::json!({ "kinds": [] }), Timestamp::from(now - 1));
+            let registration = fixture.preference_event_at(
+                serde_json::json!({ "dmTicketHashes": [hash_of(&first)] }),
+                Timestamp::from(now + 100),
+            );
+            fixture.apply_event(&registration).await;
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+
+            fixture.apply_event(&opt_out).await;
+
+            assert!(fixture.stored_kinds().await.is_empty());
+            assert!(!preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+            fixture.send(20_162, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_revocation_keeps_the_other_registered_ticket() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .apply(serde_json::json!({
+                    "dmTicketRevokedHashes": [hash_of(&revoked)],
+                }))
+                .await;
+
+            fixture.send(20_163, contact(&revoked)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(20_164, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn ticket_only_clear_fences_an_older_registration_and_keeps_consent() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "campaignsEnabled": true,
+                    "dmTicketHashes": [hash_of(&first)],
+                }))
+                .await;
+            let before = fixture.preference_version().await.unwrap();
+            let older = fixture.preference_event(serde_json::json!({
+                "dmTicketHashes": [hash_of(&first)],
+            }));
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": [] }))
+                .await;
+            fixture.apply_event(&older).await;
+
+            assert!(!redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+            assert_eq!(fixture.stored_kinds().await, vec![1059]);
+            assert!(preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                fixture.preference_version().await.as_deref(),
+                Some(before.as_str())
+            );
+        }
+
+        #[tokio::test]
+        async fn full_kind_update_still_defaults_omitted_campaign_consent_to_false() {
+            let fixture = Fixture::new().await;
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "campaignsEnabled": true,
+                }))
+                .await;
+            fixture.apply(serde_json::json!({ "kinds": [] })).await;
+
+            assert!(fixture.stored_kinds().await.is_empty());
+            assert!(!preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
         }
 
         #[tokio::test]

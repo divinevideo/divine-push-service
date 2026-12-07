@@ -199,11 +199,13 @@ impl PreferenceWrite {
 /// cannot make an older snapshot's tombstones unappliable. Last writer wins
 /// per list; nothing is merged.
 ///
-/// `None` (the key was omitted) keeps the stored set. An empty list clears it.
+/// Omitted `kinds` preserves ordinary preferences, campaign consent and their
+/// version. Campaign consent belongs to that group and cannot change without
+/// `kinds`. Each omitted ticket list keeps its stored set; an empty list clears it.
 pub(crate) async fn apply_preference_event(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
-    prefs: &UserPreferences,
+    prefs: Option<&UserPreferences>,
     campaigns_enabled: bool,
     dm_ticket_hashes: Option<&[String]>,
     dm_ticket_revoked_hashes: Option<&[String]>,
@@ -226,7 +228,7 @@ pub(crate) async fn apply_preference_event(
                 return not (old_at > ARGV[1] or (old_at == ARGV[1] and old:sub(21) <= ARGV[2]))
             end
             local applied = 0
-            if newer(KEYS[1]) then
+            if ARGV[3] ~= '' and newer(KEYS[1]) then
                 redis.call('MSET', KEYS[1], stamp, KEYS[2], ARGV[3], KEYS[3], ARGV[4])
                 applied = 1
             end
@@ -252,8 +254,13 @@ pub(crate) async fn apply_preference_event(
         )
     });
     let owner = event.pubkey.to_hex();
-    let json = serde_json::to_string(prefs)
-        .map_err(|e| ServiceError::Internal(format!("Failed to serialize preferences: {e}")))?;
+    // An empty argument marks an omitted ordinary-preference group. A real
+    // serialized UserPreferences is always nonempty, including `kinds: []`.
+    let json = prefs
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| ServiceError::Internal(format!("Failed to serialize preferences: {e}")))?
+        .unwrap_or_default();
     let mut conn = pool
         .get()
         .await

@@ -529,6 +529,25 @@ Users can optionally send a Kind 3083 event to control which notification types 
 }
 ```
 
+Ticket registration updates can omit ordinary preferences:
+
+```json
+{
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
+```
+
+When `kinds` is omitted, the service changes only the ticket groups that are
+present. Stored notification kinds, campaign consent and their version stamp
+are untouched. `campaignsEnabled` has no effect without `kinds`. Registration
+maintenance must omit both ordinary preference fields. An explicit `kinds: []`
+is still an ordinary opt-out, and a payload carrying `kinds` still defaults
+omitted `campaignsEnabled` to false.
+
+Deploy this service support before clients begin publishing ticket-only
+updates. Older service versions ignore payloads without `kinds`.
+
 `dmTicketHashes` lists the hashes of the push tickets the account has issued
 (see [Contact messages and push tickets](#contact-messages-and-push-tickets)).
 `dmTicketRevokedHashes` is the tombstone list, which mobile only grows,
