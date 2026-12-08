@@ -136,10 +136,10 @@ Optional. When enabled, the service polls the campaign tool's internal delivery 
 It is off by default, and even when enabled it does not poll unless a safe HTTPS `api_base_url` and both Access credentials are set. Normal delivery requires an explicit `campaignsEnabled` kind-3083 preference and a valid device UTC offset from kind 3079, and enforces 21:00–06:59 recipient-local quiet hours. `allow_unverified_consent` is retained only as an explicit staff/internal-test bridge.
 
 Encrypted kind-3079 registration may include `campaignTargetTypes`, an array of
-`app_route`, `video_address`, `creator_profile`, `announcement`, and `featured_feed`.
-This describes device support,
-independently of marketing consent. Missing or malformed capabilities mean
-Following-only support. Registrations replace previous capabilities; token removal
+`app_route`, `video_address`, `creator_profile`, `announcement`, `featured_feed`,
+and `year_in_review`. This describes device support independently of marketing
+consent. Missing or malformed capabilities mean Following-only support.
+Registrations replace previous capabilities; token removal
 and stale-token cleanup remove them. Only compatible devices receive an advanced
 campaign destination; an account with no compatible devices reports
 `campaign_target_unsupported` without spending its notification allowance.
@@ -148,8 +148,9 @@ Campaign destinations are `/following/new` (`app_route`), a full
 `34236:<64-hex-pubkey>:<nonempty-d-tag>` coordinate (`video_address`), or a full
 hex pubkey (`creator_profile`). Announcement and featured-feed destinations use
 canonical lowercase hyphenated UUIDs (`announcement` and `featured_feed`); the
-latter identifies a Funnelcake feed configuration. Unsupported destinations are
-rejected before FCM.
+latter identifies a Funnelcake feed configuration. The `year_in_review`
+destination accepts the string `2026` and opens the recipient's private recap.
+Unsupported destinations are rejected before FCM.
 The delivery API and final send idempotency are unchanged.
 
 Release campaigns additionally carry optional nullable `releaseEligibility`:
