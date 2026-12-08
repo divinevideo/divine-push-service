@@ -91,6 +91,7 @@ struct DirectMessageRequest {
 enum DirectMessageType {
     ModerationNotice,
     ReportOutcome,
+    CreatorRecap,
 }
 
 #[derive(Debug, Deserialize)]
@@ -792,7 +793,7 @@ mod tests {
             activity_pool: None,
             direct_message_delivery: delivery.clone(),
         };
-        for message_type in ["moderation_notice", "report_outcome"] {
+        for message_type in ["moderation_notice", "report_outcome", "creator_recap"] {
             let request = serde_json::json!({
                 "eventId": "1".repeat(64),
                 "recipientPubkey": nostr_sdk::Keys::generate().public_key().to_hex(),
@@ -807,7 +808,7 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
         }
-        assert_eq!(delivery.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
