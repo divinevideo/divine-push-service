@@ -188,7 +188,7 @@ results influence work.
 - `campaign_consent:{pubkey}` - Explicit campaign opt-in from kind 3083; missing means false
 - `dm_ticket_hashes:{pubkey}` / `dm_ticket_revoked_hashes:{pubkey}` - Active registrations and monotonic revoked DM push-ticket hashes from kind 3083. Every semantically valid, signed and service-targeted preference update contributes revocations, including older events; retained revocations never expire or clear through preferences. Active registrations are filtered against them before their cap
 - `dm_ticket_hashes_version:{pubkey}` - Active-list ordering stamp: `created_at` zero-padded to 20 digits followed directly by event id. An omitted active list does not advance it
-- `dm_ticket_revoked_hashes_version:{pubkey}` - Newest observed revoked-list stamp, metadata only; it never discards older revocation evidence
+- `dm_ticket_revoked_hashes_version:{pubkey}` - Newest observed revoked-list stamp, metadata only; an event dated more than 300 s ahead does not advance it, and it never discards older revocation evidence
 - `dm_ticket_limit_reached:{pubkey}` - Persistent stop for contact DM alerts at exactly 2400 retained distinct revocations. No TTL or preference reset; further revocations need not be retained after this stop. Other push classes and ordinary messages are unaffected
 - `dedup:{event_id}` - Per-event processing claim for control events
 - `dedup:{event_id}:{recipient}` - Per-recipient content-delivery claim. Retryable failures release it; successful or ambiguous sends retain it
