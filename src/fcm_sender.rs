@@ -85,6 +85,12 @@ pub enum FcmError {
     TokenNotRegistered,
     #[error("Retryable internal error. Retry after: {0:?}")]
     RetryableInternal(Duration),
+    #[error("Delivery suppressed by current eligibility")]
+    Suppressed,
+    /// The per-device dispatch check could not read current eligibility. Not
+    /// a provider failure: retried like one, but kept out of the FCM metrics.
+    #[error("Dispatch eligibility check failed")]
+    DispatchCheckFailed,
     #[error("FCM internal error")]
     InternalError,
     #[error("Unknown FCM error: code={code}, hint={hint:?}")]
@@ -102,6 +108,8 @@ impl FcmError {
             Self::InvalidRequest(_) => "invalid_request",
             Self::TokenNotRegistered => "token_not_registered",
             Self::RetryableInternal(_) => "retryable_internal",
+            Self::Suppressed => "suppressed",
+            Self::DispatchCheckFailed => "dispatch_check_failed",
             Self::InternalError => "internal_error",
             Self::Unknown { .. } => "unknown",
         }
@@ -328,6 +336,12 @@ pub fn live_activity_body(message: &LiveActivityMessage) -> serde_json::Value {
     })
 }
 
+/// Revalidated after queued work and access-token acquisition, before dispatch.
+#[async_trait]
+pub trait FcmDispatchGuard: Send + Sync {
+    async fn eligible(&self, device: &str) -> std::result::Result<bool, FcmError>;
+}
+
 // Define the trait for sending FCM messages
 #[async_trait]
 pub trait FcmSend: Send + Sync {
@@ -340,6 +354,19 @@ pub trait FcmSend: Send + Sync {
         token: &str,
         payload: FcmPayload,
     ) -> std::result::Result<(), FcmError>;
+
+    /// Implementations must check after their final preparation awaits.
+    /// Unsupported transports fail closed instead of silently bypassing a guard.
+    async fn send_single_guarded(
+        &self,
+        _token: &str,
+        _payload: FcmPayload,
+        _guard: &dyn FcmDispatchGuard,
+    ) -> std::result::Result<(), FcmError> {
+        Err(FcmError::InternalRequest(
+            "guarded dispatch unsupported".into(),
+        ))
+    }
 
     /// Sends a Live Activity update or end push.
     ///
@@ -484,10 +511,11 @@ fn build_apns_config(payload: &FcmPayload) -> Option<serde_json::Value> {
     }))
 }
 
-/// APNs headers for one push, including the coalescing collapse id when set.
+/// APNs headers for one push, including the collapse id when set.
 ///
-/// `apns-collapse-id` is capped at 64 bytes by Apple; the caller derives a
-/// 32-character digest, so the limit holds with room to spare.
+/// `apns-collapse-id` is capped at 64 bytes by Apple. Callers derive either a
+/// 32-character like/repost group digest or a 43-character contact-message
+/// pseudonym, so the limit holds.
 fn apns_headers(payload: &FcmPayload, push_type: &str, priority: &str) -> serde_json::Value {
     let mut headers = serde_json::Map::new();
     headers.insert(
@@ -591,6 +619,24 @@ impl FcmSend for RealFcmClient {
         }
     }
 
+    async fn send_single_guarded(
+        &self,
+        token: &str,
+        payload: FcmPayload,
+        guard: &dyn FcmDispatchGuard,
+    ) -> std::result::Result<(), FcmError> {
+        tokio::time::timeout(
+            FCM_OPERATION_TIMEOUT,
+            self.send_inner_guarded(token, payload, Some(guard)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(FcmError::InternalRequest(
+                "FCM guarded send timed out".into(),
+            ))
+        })
+    }
+
     /// Posts a Live Activity push, bounded by [`LIVE_ACTIVITY_SEND_TIMEOUT`].
     async fn send_live_activity(
         &self,
@@ -659,6 +705,15 @@ impl RealFcmClient {
         token: &str,
         payload: FcmPayload,
     ) -> std::result::Result<(), FcmError> {
+        self.send_inner_guarded(token, payload, None).await
+    }
+
+    async fn send_inner_guarded(
+        &self,
+        token: &str,
+        payload: FcmPayload,
+        guard: Option<&dyn FcmDispatchGuard>,
+    ) -> std::result::Result<(), FcmError> {
         let prefix = token_prefix(token);
         let apns = build_apns_config(&payload);
         let android = build_android_config(&payload);
@@ -698,11 +753,16 @@ impl RealFcmClient {
             prefix
         );
 
-        match self.post_message(&message, &prefix).await {
+        match self
+            .post_message_guarded(&message, &prefix, guard.map(|guard| (guard, token)))
+            .await
+        {
             Ok(()) => {
                 tracing::info!("FCM send successful for token prefix {}", prefix);
                 Ok(())
             }
+            // Neither reached the provider; the guard reports its own failure.
+            Err(error @ (FcmError::Suppressed | FcmError::DispatchCheckFailed)) => Err(error),
             Err(error) => {
                 tracing::error!("FCM send failed for token prefix {}: {}", prefix, error);
                 Err(error)
@@ -720,10 +780,25 @@ impl RealFcmClient {
         message: &impl serde::Serialize,
         log_context: &str,
     ) -> std::result::Result<(), FcmError> {
+        self.post_message_guarded(message, log_context, None).await
+    }
+
+    async fn post_message_guarded(
+        &self,
+        message: &impl serde::Serialize,
+        log_context: &str,
+        guard: Option<(&dyn FcmDispatchGuard, &str)>,
+    ) -> std::result::Result<(), FcmError> {
         let access_token =
             self.token_provider.token(&[FCM_SCOPE]).await.map_err(|e| {
                 FcmError::Unauthorized(format!("Failed to obtain access token: {}", e))
             })?;
+
+        if let Some((guard, token)) = guard {
+            if !guard.eligible(token).await? {
+                return Err(FcmError::Suppressed);
+            }
+        }
 
         let response = self
             .http
@@ -757,6 +832,7 @@ impl RealFcmClient {
 pub struct FcmClient {
     // Changed client type to a Boxed trait object
     client: Box<dyn FcmSend>,
+    contact_readiness: Arc<crate::contact_readiness::ContactReadiness>,
 }
 
 impl FcmClient {
@@ -766,6 +842,7 @@ impl FcmClient {
         tracing::info!("Initialized FCM client for project: {}", project_id);
         Ok(FcmClient {
             client: Box::new(real_client),
+            contact_readiness: Arc::default(),
         })
     }
 
@@ -773,7 +850,12 @@ impl FcmClient {
     pub fn new_with_impl(client_impl: Box<dyn FcmSend>) -> Self {
         FcmClient {
             client: client_impl,
+            contact_readiness: Arc::default(),
         }
+    }
+
+    pub(crate) fn contact_readiness(&self) -> Arc<crate::contact_readiness::ContactReadiness> {
+        self.contact_readiness.clone()
     }
 
     /// Sends a notification payload to a batch of tokens.
@@ -783,9 +865,29 @@ impl FcmClient {
         tokens: &[String],
         payload: FcmPayload,
     ) -> HashMap<String, std::result::Result<(), FcmError>> {
+        self.send_batch_with_guard(tokens, payload, None).await
+    }
+
+    pub async fn send_batch_guarded(
+        &self,
+        tokens: &[String],
+        payload: FcmPayload,
+        guard: Arc<dyn FcmDispatchGuard>,
+    ) -> HashMap<String, std::result::Result<(), FcmError>> {
+        self.send_batch_with_guard(tokens, payload, Some(guard))
+            .await
+    }
+
+    async fn send_batch_with_guard(
+        &self,
+        tokens: &[String],
+        payload: FcmPayload,
+        guard: Option<Arc<dyn FcmDispatchGuard>>,
+    ) -> HashMap<String, std::result::Result<(), FcmError>> {
         let results = stream::iter(tokens.iter().cloned())
             .map(|token| {
                 let payload = payload.clone();
+                let guard = guard.clone();
                 async move {
                     crate::metrics::fcm_send_attempted();
                     // Defence in depth, retained from #42. The specific panic it
@@ -795,7 +897,17 @@ impl FcmClient {
                     // The guard stays because it protects any `FcmSend` impl, and
                     // a panic here would unwind into the event-handler task and
                     // stop all delivery for the life of the process.
-                    let result = AssertUnwindSafe(self.client.send_single(&token, payload))
+                    let send = async {
+                        match guard {
+                            Some(guard) => {
+                                self.client
+                                    .send_single_guarded(&token, payload, guard.as_ref())
+                                    .await
+                            }
+                            None => self.client.send_single(&token, payload).await,
+                        }
+                    };
+                    let result = AssertUnwindSafe(send)
                         .catch_unwind()
                         .await
                         .unwrap_or_else(|_| {
@@ -810,6 +922,7 @@ impl FcmClient {
                         });
                     match &result {
                         Ok(()) => crate::metrics::fcm_send_succeeded(),
+                        Err(FcmError::Suppressed | FcmError::DispatchCheckFailed) => {}
                         Err(error) => crate::metrics::fcm_send_failed(error.metric_reason()),
                     }
                     (token, result)
@@ -898,6 +1011,19 @@ impl MockFcmSender {
 
 #[async_trait]
 impl FcmSend for MockFcmSender {
+    async fn send_single_guarded(
+        &self,
+        token: &str,
+        payload: FcmPayload,
+        guard: &dyn FcmDispatchGuard,
+    ) -> std::result::Result<(), FcmError> {
+        if guard.eligible(token).await? {
+            self.send_single(token, payload).await
+        } else {
+            Err(FcmError::Suppressed)
+        }
+    }
+
     async fn send_single(
         &self,
         token: &str,
@@ -1527,6 +1653,304 @@ mod tests {
         (client, captured)
     }
 
+    struct GatedTokenProvider {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl TokenProvider for GatedTokenProvider {
+        async fn token(
+            &self,
+            scopes: &[&str],
+        ) -> std::result::Result<Arc<gcp_auth::Token>, gcp_auth::Error> {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+            StubTokenProvider.token(scopes).await
+        }
+
+        async fn project_id(&self) -> std::result::Result<Arc<str>, gcp_auth::Error> {
+            Ok(Arc::from("test-project"))
+        }
+    }
+
+    #[tokio::test]
+    async fn contact_dispatch_revalidates_after_oauth() {
+        use nostr_sdk::{Client, EventBuilder, Keys, Kind, Timestamp};
+        for change in ["unchanged", "limit", "consent", "owner", "redis_error"] {
+            let (mut client, captured) = stub_fcm(200, &[], "{}").await;
+            let provider = Arc::new(GatedTokenProvider {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+            });
+            client.token_provider = provider.clone();
+            let url =
+                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+            let pool = crate::redis_store::create_pool(&url, 5).await.unwrap();
+            let owner = Keys::generate();
+            let device = format!("synthetic-dispatch-{}", owner.public_key().to_hex());
+            let registration = EventBuilder::new(Kind::from(3079), "")
+                .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - 1))
+                .sign_with_keys(&owner)
+                .unwrap();
+            let hour = (chrono::Utc::now().timestamp().rem_euclid(86400) / 3600) as i32;
+            let offset = ((12 - hour + 12).rem_euclid(24) - 12) * 60;
+            let payload = serde_json::from_value(serde_json::json!({"token":device,"timezoneOffsetMinutes":offset,"directMessageRouting":true})).unwrap();
+            crate::redis_store::apply_device_registration(&pool, &registration, &payload, None)
+                .await
+                .unwrap();
+            let ticket = "ab".repeat(32);
+            let hash = crate::dm_ticket::PushTicket::parse(&ticket)
+                .unwrap()
+                .hash()
+                .encoded();
+            let preference = EventBuilder::new(Kind::from(3083), "")
+                .sign_with_keys(&owner)
+                .unwrap();
+            crate::preferences::apply_preference_event(
+                &pool,
+                &preference,
+                Some(&crate::preferences::UserPreferences { kinds: vec![1059] }),
+                false,
+                Some(&[hash]),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut settings = crate::config::Settings::new().unwrap();
+            settings.dm.contact_enabled = true;
+            settings.dm.collapse_secret =
+                Some("synthetic-contact-collapse-secret-with-32-bytes".into());
+            let state = Arc::new(crate::state::AppState {
+                settings,
+                redis_pool: pool.clone(),
+                fcm_client: Arc::new(FcmClient::new_with_impl(Box::new(client))),
+                service_keys: None,
+                crypto_service: None,
+                nostr_client: Arc::new(Client::default()),
+                profile_client: Arc::new(Client::default()),
+                mention_parser_service: None,
+            });
+            state.fcm_client.contact_readiness().complete(0);
+            // The send runs on this current-thread runtime, so a local
+            // recorder sees its policy outcomes.
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let metrics_handle = recorder.handle();
+            let local_recorder = ::metrics::set_default_local_recorder(&recorder);
+            let send_state = state.clone();
+            let recipient = owner.public_key();
+            let id = preference.id;
+            let send = tokio::spawn(async move {
+                crate::event_handler::send_direct_message_notification(
+                    &send_state,
+                    id,
+                    &recipient,
+                    crate::event_handler::DirectMessageKind::Contact(
+                        crate::dm_ticket::PushTicket::parse(&ticket).unwrap(),
+                    ),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+            });
+            provider.entered.notified().await;
+            match change {
+                "limit" => {
+                    let revoked: Vec<String> = (0u64..2400)
+                        .map(|seed| {
+                            let mut bytes = [0u8; 32];
+                            bytes[..8].copy_from_slice(&seed.to_be_bytes());
+                            crate::dm_ticket::PushTicket::parse(&hex::encode(bytes))
+                                .unwrap()
+                                .hash()
+                                .encoded()
+                        })
+                        .collect();
+                    crate::preferences::apply_preference_event(
+                        &pool,
+                        &preference,
+                        None,
+                        false,
+                        None,
+                        Some(&revoked),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "consent" => crate::preferences::set_user_preferences(
+                    &pool,
+                    &owner.public_key().to_hex(),
+                    &crate::preferences::UserPreferences { kinds: vec![] },
+                )
+                .await
+                .unwrap(),
+                "owner" => {
+                    let other = Keys::generate();
+                    let moved = EventBuilder::new(Kind::from(3079), "")
+                        .sign_with_keys(&other)
+                        .unwrap();
+                    crate::redis_store::apply_device_registration(&pool, &moved, &payload, None)
+                        .await
+                        .unwrap();
+                }
+                "redis_error" => {
+                    // A wrong-typed key makes the dispatch script itself fail.
+                    let key = crate::preferences::build_dm_ticket_hashes_key(
+                        &owner.public_key().to_hex(),
+                    );
+                    let mut connection = pool.get().await.unwrap();
+                    let _: () = redis::pipe()
+                        .del(&key)
+                        .set(&key, "wrong-type")
+                        .query_async(&mut *connection)
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            provider.release.add_permits(1);
+            let result = send.await.unwrap();
+            if change == "redis_error" {
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::error::ServiceError::RetryableDelivery(_))
+                    ),
+                    "a failed dispatch check releases the claim for a retry: {result:?}"
+                );
+            } else {
+                result.unwrap();
+            }
+            drop(local_recorder);
+            let rendered = metrics_handle.render();
+            assert_eq!(
+                rendered
+                    .contains(r#"push_delivery_policy_total{outcome="dm_dispatch_suppressed"} 1"#),
+                matches!(change, "limit" | "consent" | "owner"),
+                "a refusal at dispatch is counted: {change}"
+            );
+            assert_eq!(
+                rendered.contains(
+                    r#"push_delivery_policy_total{outcome="dm_dispatch_check_failed"} 1"#
+                ),
+                change == "redis_error",
+                "a failed dispatch check is counted as its own outcome: {change}"
+            );
+            assert!(
+                !rendered.contains("push_fcm_sends_failed_total"),
+                "nothing here is an FCM failure: {change}\n{rendered}"
+            );
+            assert_eq!(
+                captured.lock().unwrap().len(),
+                usize::from(change == "unchanged"),
+                "{change}"
+            );
+        }
+    }
+
+    struct HeldRedisReplyGuard {
+        pool: crate::redis_store::RedisPool,
+        readiness: Arc<crate::contact_readiness::ContactReadiness>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl FcmDispatchGuard for HeldRedisReplyGuard {
+        async fn eligible(&self, _device: &str) -> std::result::Result<bool, FcmError> {
+            self.readiness
+                .check_dispatch(async {
+                    let mut connection = self.pool.get().await.unwrap();
+                    let reply: bool = redis::cmd("EVAL")
+                        .arg("return 1")
+                        .arg(0)
+                        .query_async(&mut *connection)
+                        .await
+                        .unwrap();
+                    self.entered.notify_one();
+                    self.release.acquire().await.unwrap().forget();
+                    Ok(reply)
+                })
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_positive_redis_reply_cannot_cross_a_readiness_pause_and_reopen() {
+        let (client, captured) = stub_fcm(200, &[], "{}").await;
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+        let readiness = Arc::new(crate::contact_readiness::ContactReadiness::default());
+        assert!(readiness.complete(0));
+        let guard = Arc::new(HeldRedisReplyGuard {
+            pool: crate::redis_store::create_pool(&url, 2).await.unwrap(),
+            readiness: readiness.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let send_guard = guard.clone();
+        let send = tokio::spawn(async move {
+            client
+                .send_single_guarded("synthetic-device", social_payload(), send_guard.as_ref())
+                .await
+        });
+        guard.entered.notified().await;
+        assert!(readiness.pause(0));
+        assert!(readiness.begin_batch(0, 1));
+        readiness.applied(0, true);
+        assert!(readiness.complete(0));
+        guard.release.add_permits(1);
+        assert!(matches!(send.await.unwrap(), Err(FcmError::Suppressed)));
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    struct SwitchGuard(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl FcmDispatchGuard for SwitchGuard {
+        async fn eligible(&self, _device: &str) -> std::result::Result<bool, FcmError> {
+            Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_request_already_started_is_not_recalled() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let request_entered = entered.clone();
+        let request_release = release.clone();
+        let app = axum::Router::new().fallback(move || {
+            let entered = request_entered.clone();
+            let release = request_release.clone();
+            async move {
+                entered.notify_one();
+                release.acquire().await.unwrap().forget();
+                axum::Json(serde_json::json!({"name":"projects/test/messages/started"}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = RealFcmClient::with_parts(
+            reqwest::Client::new(),
+            Arc::new(StubTokenProvider),
+            &format!("http://{address}"),
+            "test-project",
+        );
+        let guard = Arc::new(SwitchGuard(std::sync::atomic::AtomicBool::new(true)));
+        let send_guard = guard.clone();
+        let send = tokio::spawn(async move {
+            client
+                .send_single_guarded("synthetic-device", social_payload(), send_guard.as_ref())
+                .await
+        });
+        entered.notified().await;
+        guard.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        release.add_permits(1);
+        assert!(send.await.unwrap().is_ok());
+        server.abort();
+    }
+
     fn social_payload() -> FcmPayload {
         let mut data = std::collections::HashMap::new();
         data.insert("eventId".to_string(), "abc123".to_string());
@@ -1540,6 +1964,84 @@ mod tests {
             apns: None,
             collapse_key: None,
         }
+    }
+
+    #[tokio::test]
+    async fn serialized_contact_message_carries_only_generic_fields_and_the_pseudonym_collapse() {
+        let (client, captured) = stub_fcm(200, &[], r#"{"name":"projects/test/messages/1"}"#).await;
+        let recipient = nostr_sdk::Keys::generate().public_key();
+        let ticket = "ab".repeat(32);
+        let hash = crate::dm_ticket::PushTicket::parse(&ticket).unwrap().hash();
+        let pseudonym = crate::dm_ticket::collapse_id(b"synthetic-secret", &recipient, &hash);
+        let mut payload = crate::event_handler::create_direct_message_payload(
+            nostr_sdk::EventId::all_zeros(),
+            &recipient,
+        );
+        payload.collapse_key = Some(pseudonym.clone());
+        crate::notification_delivery::immediate_delivery(&mut payload);
+        client
+            .send_single("synthetic-device", payload)
+            .await
+            .unwrap();
+
+        let requests = captured.lock().unwrap();
+        let serialized = requests[0].0.to_string();
+        assert!(!serialized.contains(&ticket));
+        assert!(!serialized.contains(&hash.encoded()));
+        let message = &requests[0].0["message"];
+        let keys = |value: &serde_json::Value| {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let application = [
+            "deliveryTtlSeconds",
+            "eventId",
+            "eventKind",
+            "receiverNpub",
+            "receiverPubkey",
+            "type",
+        ];
+        let mut data_fields: Vec<String> = application
+            .iter()
+            .chain(&["body", "title"])
+            .map(|key| key.to_string())
+            .collect();
+        data_fields.sort();
+        assert_eq!(keys(&message["data"]), data_fields);
+        assert_eq!(message["data"]["type"], "directMessage");
+        assert_eq!(message["data"]["title"], "New message");
+        assert_eq!(message["data"]["body"], "You have a new message");
+        assert_eq!(message["data"]["deliveryTtlSeconds"], "0");
+        assert!(message.get("notification").is_none());
+
+        let mut apns_fields: Vec<String> = application
+            .iter()
+            .chain(&["aps"])
+            .map(|key| key.to_string())
+            .collect();
+        apns_fields.sort();
+        assert_eq!(keys(&message["apns"]["payload"]), apns_fields);
+        assert_eq!(
+            message["apns"]["payload"]["aps"],
+            serde_json::json!({
+                "alert": {"title": "New message", "body": "You have a new message"},
+                "mutable-content": 1,
+            })
+        );
+        assert_eq!(
+            message["apns"]["headers"],
+            serde_json::json!({
+                "apns-push-type": "alert",
+                "apns-priority": "10",
+                "apns-expiration": "0",
+                "apns-collapse-id": pseudonym,
+            })
+        );
+        assert_eq!(
+            message["android"],
+            serde_json::json!({"priority": "high", "collapse_key": pseudonym, "ttl": "0s"})
+        );
     }
 
     #[tokio::test]

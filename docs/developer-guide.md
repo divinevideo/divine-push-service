@@ -134,12 +134,35 @@ When the triggering event is not addressable and carries no addressable referenc
 
 DM pushes bypass the nonurgent two-push allowance and six-hour gap. They retain
 preferences, presence, timezone/quiet-hour checks, replay deduplication and visit
-fencing, and share the five-per-hour/twenty-per-day guardrails with other pushes.
+fencing. Moderation notices and report outcomes share the
+five-per-hour/twenty-per-day guardrails with other pushes; contact messages
+(`direct_message`, below) have their own guardrail and neither spend nor are
+limited by the shared one.
 
 Trusted senders request a generic direct-message push with
-`POST /internal/v1/direct-message` and the bearer token configured through
-`NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN`. The endpoint is unavailable when the
-token is unset.
+`POST /internal/v1/direct-message` and a bearer token. Two tokens are accepted:
+
+| Token | Accepted for | Typical caller |
+|---|---|---|
+| `NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN` | Every `messageType`, and `/internal/v1/activity` | Moderation and support tooling |
+| `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN` (optional) | `direct_message` only | The Divine relay's contact-DM alerts |
+
+- A request bearing the relay token whose body parses with any other
+  `messageType` gets the same `401 {"error":"Unauthorized"}` as a wrong token,
+  before its fields are validated or anything is delivered. A body that does
+  not parse is rejected by the JSON extractor first, as with the internal
+  token.
+- If the relay token is unset, nothing changes: the internal token is still
+  accepted for `direct_message`, so single-token setups keep working. Giving
+  the relay its own token limits what a leaked relay credential can send.
+- The relay token must differ from the internal token (startup fails
+  otherwise), since a shared value would authenticate with full scope. It must
+  also have no surrounding whitespace: trailing whitespace never arrives in a
+  header, so such a token would get `401` on every request, and leading
+  whitespace is refused as the same kind of mistake.
+- Both tokens are compared in constant time and never logged; `Debug` output of
+  the server settings redacts them.
+- The endpoint is unavailable (`503`) only when neither token is set.
 
 ```json
 {
@@ -149,16 +172,116 @@ token is unset.
 }
 ```
 
-`messageType` accepts `moderation_notice` and `report_outcome`. This explicit
-classification is the reason the hook can trigger a message push while the raw
-kind-1059 relay stream cannot. The event id supplies replay deduplication; none
-of the request fields add sender or content metadata to the FCM payload.
+`messageType` accepts `moderation_notice`, `report_outcome` and
+`direct_message`. This explicit classification is the reason the hook can
+trigger a message push while the raw kind-1059 relay stream cannot. The event id
+supplies replay deduplication; none of the request fields add sender or content
+metadata to the FCM payload.
 
-This initial contract covers automated moderation notices and report outcomes.
-Manual moderator replies and automated community warnings remain outside the
-classified hook until their message classes are added to both services.
+`direct_message` requires a `ticket`, and the other types reject one. A missing,
+unexpected or malformed ticket is a `400` whose body never echoes the value.
 
-Both message types require explicit account opt-in and a capable device.
+```json
+{
+  "eventId": "<gift-wrap event id>",
+  "recipientPubkey": "<recipient hex pubkey>",
+  "messageType": "direct_message",
+  "ticket": "<64 lowercase hex characters>"
+}
+```
+
+#### Contact messages and push tickets
+
+A person is alerted to a DM only from a contact holding a push ticket they
+issued. The recipient's app registers hashes of its issued tickets in the
+encrypted kind-3083 preferences (see [User Preferences](#user-preferences)). A
+`direct_message` delivers only when all of these hold:
+
+- the rollout switch `NOSTR_PUSH__DM__CONTACT_ENABLED` is on (default `false`);
+- `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set, at least 32 bytes (the raw ticket
+  hash is never used in its place; a shorter secret fails startup);
+- durable preference replay is ready (see below);
+- the explicit 1059 consent and `directMessageRouting` device gates below pass;
+- the account has not reached its permanent 2400-revocation contact-alert stop;
+- the ticket's hash is in the recipient's registered set and not in their
+  revoked set. This is checked before any per-ticket delivery state is written
+  and again in the same Redis snapshot as consent. An unregistered ticket never
+  creates per-ticket state; an already full revoked set may persist the account
+  stop when checked.
+
+The ticket hash is the unpadded base64url encoding of the first 16 bytes of
+SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
+client pins the same vectors: ticket `"0"*64` hashes to
+`Zmh6rfhivXdsj8GLjp-OIA`, and `"ab"*32` to `mi2y4j8VBM0FZgZVOsBJxQ`.
+
+Any other outcome returns the hook's normal `204`, the same status as a
+delivered push, so the status alone does not reveal the recipient's tickets.
+Timing still can: only a registered ticket goes on to delivery, which takes
+longer and can return `5xx` during a provider failure. The caller must not
+pass this hook's status or latency back to the sender. The refusal is counted on
+`push_delivery_policy_total` as `dm_contact_disabled` (switch off),
+`dm_contact_not_ready` (preference replay incomplete), `dm_contact_unconfigured`
+(secret unset) or `dm_ticket_rejected` (unknown or revoked ticket, or an account
+at the 2400-revocation stop). The ticket is checked in the same Redis snapshot
+as consent and device capability, both before the delivery claim and again
+before the budget is reserved, and once more with the reservation just before
+sending starts. The final check runs for each device after OAuth and after its turn in
+the device queue. It validates ordinary consent, ticket eligibility, reservation,
+visit fencing, routing capability, and current token ownership together. A
+revocation applied before that check stops the push for that device, counted
+as `dm_dispatch_suppressed`; the wrap keeps its claim, budget charge and
+window, so it is not retried unless another device's send failed retryably. A
+provider request that has
+already started cannot be recalled. Every readiness close increments a dispatch
+revision: a positive Redis result that spans a pause and reopening is rejected,
+even when readiness is true again.
+
+The delivery claim on event id and recipient is taken after the registration
+check but before the per-ticket window and cap decision, and a coalesced or
+capped wrap keeps it. The caller must therefore forward a `direct_message` only
+after checking that the requester created that wrap.
+
+Contact messages are their own delivery class:
+
+- **Guardrail:** 60 per rolling hour per recipient
+  (`NOSTR_PUSH__DM__CONTACT_HOURLY_CAP`), outside the shared five/twenty
+  budget. The 61st is dropped and counted as `dm_contact_capped`.
+- **Decision window:** one decision per recipient and ticket every 30 seconds
+  (`NOSTR_PUSH__DM__CONTACT_WINDOW_SECS`, at most 86400; a longer window
+  fails startup). The first wrap owns the window; a
+  different wrap on the same ticket inside it is coalesced (`dm_coalesced`).
+  Separate tickets for one contact occupy separate windows.
+- **Retries:** when no device received the push and at least one failed
+  retryably, through an FCM 5xx or 429 or a Redis failure in the per-device
+  dispatch check (counted as `dm_dispatch_check_failed`), the claim is released
+  and the hook returns `5xx`. A retry of the owning wrap resumes its
+  decision without charging the budget again, and counts in the hour it is
+  sent: a retry of a reservation more than an hour old must still fit the
+  hourly guardrail. The retry re-opens its window,
+  or restarts it if it is still open, so a different wrap still cannot push
+  within 30 seconds of the retry's push.
+  Ambiguous sends keep the claim, as for every other push.
+- **Collapse:** the push carries a transport collapse identity, mapped to
+  `android.collapse_key` and `apns-collapse-id`: the unpadded base64url
+  HMAC-SHA256 of the 32 recipient bytes followed by the 16 hash bytes, keyed by
+  the collapse secret. The provider sees a stable pseudonym only while the
+  secret is unchanged. Collapse is best-effort: FCM keeps up to four pending
+  collapse keys per token, so server-side coalescing is the guarantee.
+- **Payload:** identical to the moderation payload (`type: directMessage`,
+  generic "New message" / "You have a new message"), with no sender, ticket or
+  hash.
+
+No ticket, hash or collapse pseudonym is written to logs, traces or metric
+labels. `push_internal_dm_requests_total` carries a bounded `message_type`
+label (`moderation_notice`, `report_outcome`, `direct_message`, or `unknown`
+when the request was refused before its body was read).
+
+The contract covers automated moderation notices, report outcomes, and contact
+messages authorized by a push ticket. Manual moderator replies and automated
+community warnings remain outside the classified hook until their message
+classes are added to both services.
+
+Every message type requires explicit account opt-in and a capable device.
 The recipient's stored kind-3083 preference list must include kind `1059`. Each receiving
 device must advertise the boolean `"directMessageRouting": true` in its
 encrypted kind-3079 registration alongside `token`. The service checks both
@@ -413,8 +536,132 @@ their atomic replacement script and take no claim.
 Users can optionally send a Kind 3083 event to control which notification types they receive. The decrypted content is:
 
 ```json
-{ "kinds": [1, 7, 16], "campaignsEnabled": false }
+{
+  "kinds": [1, 7, 16, 1059],
+  "campaignsEnabled": false,
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
 ```
+
+Ticket registration updates can omit ordinary preferences:
+
+```json
+{
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
+```
+
+When `kinds` is omitted, the service changes only the ticket groups that are
+present. Stored notification kinds, campaign consent and their version stamp
+are untouched. `campaignsEnabled` has no effect without `kinds`. Registration
+maintenance must omit both ordinary preference fields. An explicit `kinds: []`
+is still an ordinary opt-out, and a payload carrying `kinds` still defaults
+omitted `campaignsEnabled` to false.
+
+Deploy this service support before clients begin publishing ticket-only
+updates. Older service versions ignore payloads without `kinds`.
+
+`dmTicketHashes` lists the hashes of the push tickets the account has issued
+(see [Contact messages and push tickets](#contact-messages-and-push-tickets)).
+An omitted active list leaves its stored set unchanged; an explicit `[]`
+clears it. A present list replaces the active registrations only when its
+`created_at` is newer, with the lower event id winning a same-second tie.
+
+`dmTicketRevokedHashes` contributes revocation evidence. Every valid hash in a
+semantically valid, signed and service-targeted preference update is added to
+the retained set, including evidence in older or concurrently received events. Omitting that list, sending `[]`, or sending malformed entries
+never removes retained revocations. A revoked hash is removed from the active
+set even when the event omits its active list. An update dated more than 300
+seconds in the future, such as one from a device with a fast clock, still
+contributes its revocations without advancing any version stamp. Its kind list
+and active list are ignored while it is that far ahead. The readiness replay
+does not fetch it until its time is within 300 seconds either, so after a loss
+of Redis state its revocations are restored only from then. Active candidates are filtered
+against all retained revocations before the 2000-registration cap is applied,
+in the client's order. Overflow is counted as
+`push_dm_ticket_hashes_dropped_total{reason="overflow"}`.
+
+The server retains at most **2400 distinct revoked hashes**. At exactly that
+limit it permanently stops **contact DM alerts for that account** and stores
+`dm_ticket_limit_reached:{pubkey}`. Preference writes clear active registrations
+once that stop is set. Further
+ticket updates and ordinary preference changes cannot undo that stop. The
+revocations and stop marker have no TTL; they must be preserved by Redis
+persistence and backups. There is no automatic or preference-based recovery:
+a future explicit ticket-rotation protocol is required. Classified DM notices,
+ordinary message delivery and other push classes are unaffected.
+
+Contact-alert readiness starts closed on every service process restart. While
+`NOSTR_PUSH__DM__CONTACT_ENABLED` is off the replay below does not run and
+readiness stays closed; turning the switch on takes a restart, which replays.
+While the switch is on, a separate service-targeted kind-3083 subscription has
+no age cutoff and requests zero stored events, so newly arriving old-timestamp
+controls still apply. Before opening contact delivery, the service replays all
+available targeted preference history dated no more than 300 seconds ahead,
+including controls older than the ordinary event replay horizon. Both
+history pages and live controls observed during replay require successful event
+handler acknowledgments. Ordinary preference and active-list version fences
+still apply; old revocations contribute independently of those fences.
+
+Replay uses explicit matching relay EOSE messages, rather than the SDK's
+potentially partial event-fetch result. Pages begin at 128 events and grow to at
+most 512, never above the configured trusted relay's advertised NIP-11
+`limitation.max_limit`. A byte-limited partial page shrinks the next request at the same inclusive
+cursor, down to one event if needed; it cannot establish completeness. Each
+stored page and pending live batch is limited to 8 MiB;
+relay metadata is limited to 64 KiB. This relies on the configured relay honoring
+its advertised query cap, complete EOSE, and durable retention of these
+nonreplaceable controls. It also relies on the relay applying its filters
+before its limit: a page shorter than the requested limit is read as the end of
+history, so a relay that drops events from a page after applying the limit can
+end replay early and open readiness without them. The cursor retains the inclusive timestamp boundary and
+never skips an unresolved same-second bucket. A full tied bucket at the page
+bound, missing EOSE, disconnect, lost notifications, or failed application keeps
+contact alerts closed and retries after 30 seconds. A known disconnect or
+subscription recovery closes readiness; an obsolete replay generation cannot
+reopen it. These are recoverable service readiness failures, separate from the
+permanent account stop at 2400 revocations.
+
+Operators can inspect the payload-free `push_contact_replay_ready` gauge and
+static replay-reason diagnostics. A history or relay outage can pause contact DM
+alerts until a complete replay succeeds. After readiness opens, each live
+service-targeted kind-3083 update, from any account, also pauses contact alerts
+for every account until the handler has applied it. A contact alert that meets
+a pause is refused, as `dm_contact_not_ready` at the hook or
+`dm_dispatch_suppressed` at the final check, and is not retried unless another
+device's send failed retryably. Neither kind of pause affects ordinary message
+delivery, classified notices, or other push classes. Preserve relay history and
+Redis persistence together; this protocol has no expiry or revocation reset.
+Ordinary kind-3083 history and live ingestion remain independent of replay
+readiness and relay metadata availability, including while contact delivery is
+disabled. Only the two ordinary subscription IDs can mark the ordinary live
+watchdog healthy; replay and unrelated queries cannot do so. Kind-3083 ordinary
+copies use raw relay messages with canonical event-ID and Schnorr-signature
+verification, so SDK seen-ID suppression on another subscription cannot discard
+an ordinary preference update. Their first-seen Pool Event duplicates are ignored;
+other event kinds retain their existing ingestion path.
+
+Malformed preference diagnostics report only parser category and position,
+without including payload values. Wrong JSON types for ordinary `kinds` or
+`campaignsEnabled` reject the entire update, including its ticket fields; a valid
+signature alone does not make a malformed preferences object valid.
+
+The ordinary preference group and active list keep independent ordering stamps,
+advanced only when their fields are present. The revoked-list stamp records the
+newest contributing snapshot for metadata only; it never gates older revocation
+evidence. The union, active filtering, cap and permanent stop are applied in one
+atomic Redis operation. Existing full revoked sets also persist the stop marker
+when checked for contact delivery.
+
+Only canonical 22-character hashes contribute to the limits. Duplicates do not
+consume capacity. Malformed entries are counted as `reason="invalid"` or
+`reason="revoked_invalid"` without failing ordinary preference changes or valid
+revocations in the same event. Input beyond the revoked-list bound is counted as
+`reason="revoked_overflow"`; reaching the bound already stops all contact alerts.
+A missing key, `null`, or any value other than an array leaves that ticket group
+unchanged.
 
 These values are notification preference categories, not necessarily trigger event kinds. Category `1` controls comments and mentions triggered by supported kinds such as 1111, 30023, and 34236; it does not enable kind-1 text-note pushes. If no preferences are set, the service uses `[1, 7, 16, 30023, 34236]`. Kind 3 contact lists are not notification triggers in this service.
 
@@ -682,6 +929,14 @@ The canonical registration and removal rules live in the push specification's
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
+| `user_preference_version:{pubkey}` | String | Version of the kind-3083 snapshot whose kind list and campaign consent are stored: its `created_at` zero-padded to 20 digits, followed directly by its event id (no separator) |
+| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences). Revocations from any snapshot, older ones included, also remove hashes from it, and it is deleted once the 2400-revocation stop is set |
+| `dm_ticket_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
+| `dm_ticket_revoked_hashes:{pubkey}` | Set | Monotonic union of canonical revoked hashes from every signed snapshot, capped at 2400 with no TTL. Reaching the limit stops contact DM alerts |
+| `dm_ticket_revoked_hashes_version:{pubkey}` | String | Newest observed revoked-list snapshot stamp, in the same 20-digit `created_at` plus event id form; a snapshot dated more than 300 s ahead does not advance it. Metadata only; older revocations still contribute |
+| `dm_ticket_limit_reached:{pubkey}` | String | Permanent stop for account contact DM alerts at 2400 retained revocations. No TTL or preference reset; other delivery classes are unaffected |
+| `delivery_contact_budget:{pubkey}`, `delivery_contact_generations:{pubkey}` | Sorted Set, Hash | Contact-message reservations (one member per wrap) for the 60-per-hour guardrail, and the visit generation each was reserved under |
+| `delivery_contact_window:{pubkey}:{pseudonym}` | String | The wrap that owns a ticket's 30-second decision window. Keyed by the HMAC pseudonym, never the ticket hash |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
 | `notify_subs_ts:{subscriber}` | String | `created_at:event_id` of the last applied notify list. Guards against out-of-order relay delivery of a replaceable event, and carries the id so a `created_at` tie resolves by NIP-01's lowest-id rule. Exact-id replays apply idempotently for repair. A bare integer written by an earlier build is read as a timestamp with no known id, which only makes the guard more conservative. |
 | `notify_watchers:{creator}` | Set | Subscribers watching this creator. The hot read path walks this set with paged `SSCAN` reads. |

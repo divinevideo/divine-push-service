@@ -186,6 +186,10 @@ results influence work.
 - `stale_tokens` - Sorted set scored by the last time a token was known good, for cleanup. Written at registration and again on every delivered push, so the sweep means "inactive" rather than "registered long ago". The refresh uses `ZADD XX GT`: `XX` so a token deregistered mid-send is not resurrected as an owner-less member, `GT` so a replica's clock cannot pull a live token toward the sweep
 - `user_preferences:{pubkey}` - User's notification preferences (JSON)
 - `campaign_consent:{pubkey}` - Explicit campaign opt-in from kind 3083; missing means false
+- `dm_ticket_hashes:{pubkey}` / `dm_ticket_revoked_hashes:{pubkey}` - Active registrations and monotonic revoked DM push-ticket hashes from kind 3083. Every semantically valid, signed and service-targeted preference update contributes revocations, including older events; retained revocations never expire or clear through preferences. Active registrations are filtered against them before their cap
+- `dm_ticket_hashes_version:{pubkey}` - Active-list ordering stamp: `created_at` zero-padded to 20 digits followed directly by event id. An omitted active list does not advance it
+- `dm_ticket_revoked_hashes_version:{pubkey}` - Newest observed revoked-list stamp, metadata only; an event dated more than 300 s ahead does not advance it, and it never discards older revocation evidence
+- `dm_ticket_limit_reached:{pubkey}` - Persistent stop for contact DM alerts at exactly 2400 retained distinct revocations. No TTL or preference reset; further revocations need not be retained after this stop. Other push classes and ordinary messages are unaffected
 - `dedup:{event_id}` - Per-event processing claim for control events
 - `dedup:{event_id}:{recipient}` - Per-recipient content-delivery claim. Retryable failures release it; successful or ambiguous sends retain it
 - `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` - Per-recipient video delivery, so a NIP-33 edit does not re-notify. Scoped by notification type so a bell does not suppress a later mention on the same video. The scoping is one-directional: a delivered mention also writes the `newPost` record, because naming the video already tells the recipient it exists
@@ -207,6 +211,8 @@ results influence work.
 - `coalesce:g:activity:{owner}:{generation}:{bucket}` - Account digest group (like/repost counts, bounded hashed action identities, first event, flush lease) used when `coalesce_immediate_limit` is 0
 - `delivery_budget:{pubkey}` / `delivery_generations:{pubkey}` - Nonurgent reserved identities and visit generations; own the nonurgent cooldown and pre-report rolling allowance
 - `delivery_dm_budget:{pubkey}` / `delivery_dm_generations:{pubkey}` - DM reserved identities and visit generations; shared hourly/daily caps count both reservation sets
+- `delivery_contact_budget:{pubkey}` / `delivery_contact_generations:{pubkey}` - Contact-DM reserved identities and visit generations for the separate 60-per-hour contact cap; neither shared cap counts them
+- `delivery_contact_window:{pubkey}:{pseudonym}` - The wrap that owns one ticket's 30-second decision window, keyed by the HMAC collapse pseudonym, never the ticket hash
 - `notification_activity:{pubkey}` - Visit `generation`, `absence_used` count, and `activity_reported`; expires after 90 days without accepted activity. Delivery reservations do not renew it
 - `notification_visit_sequence` - Persistent counter without account identifiers; allocates generations that remain distinct after per-account activity expires
 - `notification_active:{pubkey}` - Foreground sessions scored by presence expiry
@@ -220,6 +226,10 @@ results influence work.
 - `live_activity_jobs` - Sorted set of active activity ids scored by due time (Unix ms); a claim leases by rescoring to now + lease. `ZCARD` is the active count and the `max_active_total` cap
 - `live_activity_token_owner:{blake3(activityToken)}` - Owner pubkey an activity token is bound to: set by the first owner to store an activity for it and refreshed with that activity's hash (expires at `windowEndsAt` + 2100 s, outliving a tombstone). Any other owner's `active` for the token is refused (`token_owned_elsewhere`), so someone who learns a token cannot attach their counts to another person's card
 
+### Contact DM readiness
+- Contact readiness is shared through `FcmClient`, starts closed on restart, and opens only after explicit-EOSE bounded all-time targeted kind-3083 replay and handler acknowledgments. Relay gaps, incomplete history and application failures close contact alerts only and retry; do not substitute the ordinary historical/live lookback. `push_contact_replay_ready` is payload-free. Permanent saturation is separate. Ordinary kind-3083 ingestion stays independent: consume verified raw copies on owned ordinary subscription IDs to survive SDK seen-ID suppression, and ignore kind-3083 Pool Event duplicates. Unowned replay/query IDs cannot establish ordinary listener health.
+- Contact FCM sends revalidate consent, ticket/latch, reservation/visit, routing capability and current token owner per device after OAuth immediately before dispatch. Keep ordinary pushes outside this gate. Preference parse errors must never log payload values.
+
 ### Notification Types
 | Type | Trigger Kind | Description |
 |------|--------------|-------------|
@@ -232,7 +242,7 @@ results influence work.
 | activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts (default) |
 | Live Activity update | 3079 (`liveActivity`) | Not a notification and not a delivery class. An iOS Live Activity for a just-published post is registered by a 3079 carrying `liveActivity` (ended by a 3079 with `state: "ended"`, never a 3080), updated through Firebase every 180 s until its window ends. Outside the caps, gap, quiet hours, app-active refusal and kind 3083 preferences; off by default (`live_activity.enabled`). See `docs/notification-delivery.md` |
 
-Preference category `1` controls Comment and Mention delivery for these supported trigger kinds. The service does not subscribe to kind-1 text notes. Like and Repost are coalesced into account digests by default (see `docs/plans/like-repost-coalescing.md`); Comment, Mention, and NewPost are not, because collapsing them can lose a notification with no durable inbox row. Nonurgent pushes share the visit-based interruption policy in `docs/notification-delivery.md`, with a rolling two-per-day allowance before activity reporting. Direct messages bypass that allowance and the six-hour gap, while retaining shared hourly/daily caps, presence, quiet hours, preferences, and visit fencing.
+Preference category `1` controls Comment and Mention delivery for these supported trigger kinds. The service does not subscribe to kind-1 text notes. Like and Repost are coalesced into account digests by default (see `docs/plans/like-repost-coalescing.md`); Comment, Mention, and NewPost are not, because collapsing them can lose a notification with no durable inbox row. Nonurgent pushes share the visit-based interruption policy in `docs/notification-delivery.md`, with a rolling two-per-day allowance before activity reporting. Direct messages bypass that allowance and the six-hour gap, while retaining presence, quiet hours, preferences, and visit fencing. Moderation notices and report outcomes also keep the shared hourly/daily caps. A contact's DM, authorized by the recipient's push ticket, has its own 60-per-hour cap and a 30-second decision window per ticket instead, and is off by default (`dm.contact_enabled`). See `docs/developer-guide.md`.
 
 ## Unblocking Workflow
 

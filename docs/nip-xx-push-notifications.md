@@ -226,6 +226,57 @@ An empty `kinds` array disables all notifications. Services SHOULD define sensib
 pushes. Missing values read as `false`; the event-kind list never implies
 campaign consent.
 
+A service MAY gate direct-message alerts on per-contact push tickets. In this
+service the content then also carries two lists of ticket hashes, each the
+unpadded base64url encoding of the first 16 bytes of SHA-256 over a 32-byte
+ticket:
+
+```json
+{
+  "kinds": [1059],
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
+```
+
+A ticket-only update omits `kinds` and `campaignsEnabled`, carrying only the
+ticket lists it changes. In that case the service preserves the ordinary
+notification preferences, campaign consent and their ordering stamp.
+`campaignsEnabled` cannot change consent without `kinds`. Full preference
+payloads keep their existing semantics: `kinds: []` is an opt-out, and omitted
+`campaignsEnabled` defaults to false when `kinds` is present. Deploy service
+support first; older versions ignore ticket-only payloads.
+
+- `dmTicketHashes` lists the tickets the account has issued; a DM alert is sent
+  only for a ticket in it.
+- `dmTicketRevokedHashes` lists revoked tickets. A revoked hash never alerts,
+  even while it is still listed in `dmTicketHashes`.
+
+An omitted list (or `null`) leaves that group unchanged. A present active list
+replaces its stored registrations by `created_at`, with the lower event id
+winning a tie; `dmTicketHashes: []` clears registrations. Revoked hashes are
+retained monotonically: every semantically valid, signed and targeted preference update contributes, regardless of
+ordering, and `dmTicketRevokedHashes: []` does not clear them. Revocations are
+removed from active registrations before applying their cap.
+
+At 2400 retained distinct revoked hashes, the service permanently stops contact
+DM alerts for the account. Revocations and the stop marker have no TTL, and
+ordinary preference or ticket updates cannot reset the stop. There is no
+automatic recovery; it requires a future explicit ticket-rotation protocol.
+Ordinary messages, classified notices and other push classes are unaffected.
+While contact alerts are enabled, the service applies old revocation evidence
+through all-time targeted control history and a live subscription without an
+age cutoff. Contact alerts remain
+closed until bounded replay receives explicit complete EOSE and the handler
+acknowledges application. Incomplete history or relay recovery pauses contact
+alerts and retries; it never resets permanent account saturation. This relies on
+the configured trusted relay retaining controls and honoring its advertised
+query limit and EOSE completeness. Ordinary delivery is unaffected.
+
+Malformed entries are dropped without failing valid revocations or ordinary
+preference changes. See the service's developer guide for limits and delivery
+rules.
+
 ### Author subscriptions (kind 30000)
 
 Every trigger described so far is *someone acted on your content*, resolved from

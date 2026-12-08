@@ -10,6 +10,7 @@ pub const FCM_SENDS_SUCCEEDED_TOTAL: &str = "push_fcm_sends_succeeded_total";
 pub const FCM_SENDS_FAILED_TOTAL: &str = "push_fcm_sends_failed_total";
 pub const NEW_POST_FANOUT_RETRIES_TOTAL: &str = "push_new_post_fanout_retries_total";
 pub const INTERNAL_DM_REQUESTS_TOTAL: &str = "push_internal_dm_requests_total";
+pub const DM_TICKET_HASHES_DROPPED_TOTAL: &str = "push_dm_ticket_hashes_dropped_total";
 pub const TOKENS_PRUNED_TOTAL: &str = "push_tokens_pruned_total";
 pub const COALESCED_SENDS_TOTAL: &str = "push_coalesced_sends_total";
 pub const COALESCE_OLDEST_DUE_AGE_SECONDS: &str = "push_coalesce_oldest_due_age_seconds";
@@ -60,7 +61,11 @@ pub fn init() -> PrometheusHandle {
     );
     metrics::describe_counter!(
         INTERNAL_DM_REQUESTS_TOTAL,
-        "Internal direct-message requests, counted by bounded outcome"
+        "Internal direct-message requests, counted by bounded outcome and message type"
+    );
+    metrics::describe_counter!(
+        DM_TICKET_HASHES_DROPPED_TOTAL,
+        "DM ticket hashes dropped from a preferences snapshot, counted by bounded reason (overflow|invalid for registered hashes, revoked_overflow|revoked_invalid for revoked hashes)"
     );
     metrics::describe_counter!(
         TOKENS_PRUNED_TOTAL,
@@ -162,8 +167,21 @@ pub fn new_post_fanout_retry(reason: &'static str, outcome: &'static str) {
     .increment(1);
 }
 
-pub fn internal_dm_request(outcome: &'static str) {
-    metrics::counter!(INTERNAL_DM_REQUESTS_TOTAL, "outcome" => outcome).increment(1);
+/// `message_type` is the request's classification, or `unknown` when the
+/// request was refused before its body was read.
+pub fn internal_dm_request(outcome: &'static str, message_type: &'static str) {
+    metrics::counter!(
+        INTERNAL_DM_REQUESTS_TOTAL,
+        "outcome" => outcome,
+        "message_type" => message_type
+    )
+    .increment(1);
+}
+
+/// Counts DM ticket hashes dropped from a kind-3083 snapshot. `reason` is
+/// `overflow`, `invalid`, `revoked_overflow` or `revoked_invalid`.
+pub fn dm_ticket_hashes_dropped(reason: &'static str, count: u64) {
+    metrics::counter!(DM_TICKET_HASHES_DROPPED_TOTAL, "reason" => reason).increment(count);
 }
 
 pub fn tokens_pruned(reason: &'static str, count: u64) {
@@ -246,7 +264,8 @@ mod tests {
             fcm_send_succeeded();
             fcm_send_failed("unauthorized");
             new_post_fanout_retry("delivery", "scheduled");
-            internal_dm_request("unauthorized");
+            internal_dm_request("unauthorized", "unknown");
+            dm_ticket_hashes_dropped("overflow", 1);
             tokens_pruned("invalid", 1);
             coalesced_send("like");
             coalesce_oldest_due_age(12.0);
@@ -289,7 +308,13 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains(r#"push_internal_dm_requests_total{outcome="unauthorized"} 1"#),
+            rendered.contains(
+                r#"push_internal_dm_requests_total{outcome="unauthorized",message_type="unknown"} 1"#
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="overflow"} 1"#),
             "{rendered}"
         );
         assert!(
