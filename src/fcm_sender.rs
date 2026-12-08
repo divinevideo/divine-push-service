@@ -1821,13 +1821,23 @@ mod tests {
                 result.unwrap();
             }
             drop(local_recorder);
-            let suppressed = metrics_handle
-                .render()
-                .contains(r#"push_delivery_policy_total{outcome="dm_dispatch_suppressed"} 1"#);
+            let rendered = metrics_handle.render();
             assert_eq!(
-                suppressed,
+                rendered
+                    .contains(r#"push_delivery_policy_total{outcome="dm_dispatch_suppressed"} 1"#),
                 matches!(change, "limit" | "consent" | "owner"),
                 "a refusal at dispatch is counted: {change}"
+            );
+            assert_eq!(
+                rendered.contains(
+                    r#"push_delivery_policy_total{outcome="dm_dispatch_check_failed"} 1"#
+                ),
+                change == "redis_error",
+                "a failed dispatch check is counted as its own outcome: {change}"
+            );
+            assert!(
+                !rendered.contains("push_fcm_sends_failed_total"),
+                "nothing here is an FCM failure: {change}\n{rendered}"
             );
             assert_eq!(
                 captured.lock().unwrap().len(),

@@ -1918,6 +1918,9 @@ enum SendOutcome {
     FailedAndPrune,
     Failed,
     Suppressed,
+    /// The per-device contact check could not read Redis. Nothing reached the
+    /// provider, so it is neither an FCM failure nor a refusal; it is retried.
+    CheckFailed,
 }
 
 fn classify_send_outcome(result: &std::result::Result<(), fcm_sender::FcmError>) -> SendOutcome {
@@ -1925,6 +1928,7 @@ fn classify_send_outcome(result: &std::result::Result<(), fcm_sender::FcmError>)
         Ok(()) => SendOutcome::Delivered,
         Err(fcm_sender::FcmError::TokenNotRegistered) => SendOutcome::FailedAndPrune,
         Err(fcm_sender::FcmError::Suppressed) => SendOutcome::Suppressed,
+        Err(fcm_sender::FcmError::DispatchCheckFailed) => SendOutcome::CheckFailed,
         Err(_) => SendOutcome::Failed,
     }
 }
@@ -1960,7 +1964,7 @@ impl fcm_sender::FcmDispatchGuard for ContactDispatchGuard {
                     error!(
                         target_pubkey = %self.recipient,
                         error = %error,
-                        "Contact dispatch check failed; the send will be retried"
+                        "Contact dispatch check could not read Redis; nothing was sent to this device"
                     );
                     fcm_sender::FcmError::DispatchCheckFailed
                 })
@@ -2568,6 +2572,13 @@ async fn send_notification_trigger_to_user(
             SendOutcome::Suppressed => {
                 crate::notification_delivery::outcome("dm_dispatch_suppressed");
             }
+            // The guard already logged the Redis error. Not an FCM failure,
+            // so it is neither logged nor summarized as one; it is retried
+            // like a retryable provider failure.
+            SendOutcome::CheckFailed => {
+                crate::notification_delivery::outcome("dm_dispatch_check_failed");
+                retryable_failure = Some(std::time::Duration::from_secs(1));
+            }
             SendOutcome::Delivered => {
                 trace!(target_pubkey = %target_pubkey, token_prefix = %truncated_token, "Successfully sent notification");
                 delivered_tokens.push(fcm_token);
@@ -2592,14 +2603,8 @@ async fn send_notification_trigger_to_user(
                     error = %reason,
                     "FCM send failed for token"
                 );
-                match &result {
-                    Err(fcm_sender::FcmError::RetryableInternal(delay)) => {
-                        retryable_failure = Some(*delay);
-                    }
-                    Err(fcm_sender::FcmError::DispatchCheckFailed) => {
-                        retryable_failure = Some(std::time::Duration::from_secs(1));
-                    }
-                    _ => {}
+                if let Err(fcm_sender::FcmError::RetryableInternal(delay)) = &result {
+                    retryable_failure = Some(*delay);
                 }
             }
         }

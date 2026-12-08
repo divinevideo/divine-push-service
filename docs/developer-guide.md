@@ -250,9 +250,10 @@ Contact messages are their own delivery class:
   fails startup). The first wrap owns the window; a
   different wrap on the same ticket inside it is coalesced (`dm_coalesced`).
   Separate tickets for one contact occupy separate windows.
-- **Retries:** after a confirmed all-token retryable FCM failure, or a Redis
-  failure in the per-device dispatch check on every device, the claim is
-  released and the hook returns `5xx`. A retry of the owning wrap resumes its
+- **Retries:** when no device received the push and at least one failed
+  retryably, through an FCM 5xx or 429 or a Redis failure in the per-device
+  dispatch check (counted as `dm_dispatch_check_failed`), the claim is released
+  and the hook returns `5xx`. A retry of the owning wrap resumes its
   decision without charging the budget again, and counts in the hour it is
   sent: a retry of a reservation more than an hour old must still fit the
   hourly guardrail. The retry re-opens its window,
