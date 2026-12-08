@@ -227,7 +227,9 @@ is reserved, and once more with the reservation immediately before the provider
 request. The final check runs for each device after OAuth and after its turn in
 the device queue. It validates ordinary consent, ticket eligibility, reservation,
 visit fencing, routing capability, and current token ownership together. A
-revocation applied before that check stops the push. A provider request that has
+revocation applied before that check stops the push for that device, counted
+as `dm_dispatch_suppressed`; the wrap keeps its claim, budget charge and
+window, so it is not retried. A provider request that has
 already started cannot be recalled. Every readiness close increments a dispatch
 revision: a positive Redis result that spans a pause and reopening is rejected,
 even when readiness is true again.

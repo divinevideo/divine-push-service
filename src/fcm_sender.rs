@@ -1732,6 +1732,11 @@ mod tests {
                 mention_parser_service: None,
             });
             state.fcm_client.contact_readiness().complete(0);
+            // The send runs on this current-thread runtime, so a local
+            // recorder sees its policy outcomes.
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let metrics_handle = recorder.handle();
+            let local_recorder = ::metrics::set_default_local_recorder(&recorder);
             let send_state = state.clone();
             let recipient = owner.public_key();
             let id = preference.id;
@@ -1815,6 +1820,15 @@ mod tests {
             } else {
                 result.unwrap();
             }
+            drop(local_recorder);
+            let suppressed = metrics_handle
+                .render()
+                .contains(r#"push_delivery_policy_total{outcome="dm_dispatch_suppressed"} 1"#);
+            assert_eq!(
+                suppressed,
+                matches!(change, "limit" | "consent" | "owner"),
+                "a refusal at dispatch is counted: {change}"
+            );
             assert_eq!(
                 captured.lock().unwrap().len(),
                 usize::from(change == "unchanged"),

@@ -2563,7 +2563,11 @@ async fn send_notification_trigger_to_user(
         let truncated_token = fcm_sender::token_prefix(&fcm_token);
 
         match classify_send_outcome(&result) {
-            SendOutcome::Suppressed => {}
+            // Refused by the per-device check after OAuth: nothing reached
+            // the provider, so count it here or it leaves no trace at all.
+            SendOutcome::Suppressed => {
+                crate::notification_delivery::outcome("dm_dispatch_suppressed");
+            }
             SendOutcome::Delivered => {
                 trace!(target_pubkey = %target_pubkey, token_prefix = %truncated_token, "Successfully sent notification");
                 delivered_tokens.push(fcm_token);
