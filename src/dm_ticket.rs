@@ -111,7 +111,9 @@ pub fn collapse_id(secret: &[u8], recipient: &PublicKey, hash: &TicketHash) -> S
 /// `Debug` shows only counts: the hashes must never reach a log.
 #[derive(Default, PartialEq, Eq)]
 pub struct RegisteredHashes {
-    /// Canonical hashes to store, in the client's order, at most the cap.
+    /// Canonical, deduplicated hashes in the client's order, at most `max`.
+    /// For an active list these are candidates: the preference script applies
+    /// the stored cap after subtracting retained revocations.
     pub hashes: Vec<String>,
     /// Valid, unrevoked hashes dropped because the cap was reached.
     pub overflow: usize,

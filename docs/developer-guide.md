@@ -220,11 +220,12 @@ Timing still can: only a registered ticket goes on to delivery, which takes
 longer and can return `5xx` during a provider failure. The caller must not
 pass this hook's status or latency back to the sender. The refusal is counted on
 `push_delivery_policy_total` as `dm_contact_disabled` (switch off),
-`dm_contact_unconfigured` (secret unset) or `dm_ticket_rejected` (unknown or
-revoked ticket). The ticket is checked in the same Redis snapshot as consent and
-device capability, both before the delivery claim and again before the budget
-is reserved, and once more with the reservation immediately before the provider
-request. The final check runs for each device after OAuth and after its turn in
+`dm_contact_not_ready` (preference replay incomplete), `dm_contact_unconfigured`
+(secret unset) or `dm_ticket_rejected` (unknown or revoked ticket, or an account
+at the 2400-revocation stop). The ticket is checked in the same Redis snapshot
+as consent and device capability, both before the delivery claim and again
+before the budget is reserved, and once more with the reservation just before
+sending starts. The final check runs for each device after OAuth and after its turn in
 the device queue. It validates ordinary consent, ticket eligibility, reservation,
 visit fencing, routing capability, and current token ownership together. A
 revocation applied before that check stops the push for that device, counted
@@ -249,7 +250,8 @@ Contact messages are their own delivery class:
   fails startup). The first wrap owns the window; a
   different wrap on the same ticket inside it is coalesced (`dm_coalesced`).
   Separate tickets for one contact occupy separate windows.
-- **Retries:** after a confirmed all-token retryable FCM failure the claim is
+- **Retries:** after a confirmed all-token retryable FCM failure, or a Redis
+  failure in the per-device dispatch check on every device, the claim is
   released and the hook returns `5xx`. A retry of the owning wrap resumes its
   decision without charging the budget again, and counts in the hour it is
   sent: a retry of a reservation more than an hour old must still fit the
@@ -606,8 +608,10 @@ cursor, down to one event if needed; it cannot establish completeness. Each
 stored page and pending live batch is limited to 8 MiB;
 relay metadata is limited to 64 KiB. This relies on the configured relay honoring
 its advertised query cap, complete EOSE, and durable retention of these
-nonreplaceable controls. Relays that omit or misstate those guarantees cannot
-establish readiness. The cursor retains the inclusive timestamp boundary and
+nonreplaceable controls. It also relies on the relay applying its filters
+before its limit: a page shorter than the requested limit is read as the end of
+history, so a relay that drops events from a page after applying the limit can
+end replay early and open readiness without them. The cursor retains the inclusive timestamp boundary and
 never skips an unresolved same-second bucket. A full tied bucket at the page
 bound, missing EOSE, disconnect, lost notifications, or failed application keeps
 contact alerts closed and retries after 30 seconds. A known disconnect or
@@ -617,7 +621,11 @@ permanent account stop at 2400 revocations.
 
 Operators can inspect the payload-free `push_contact_replay_ready` gauge and
 static replay-reason diagnostics. A history or relay outage can pause contact DM
-alerts until a complete replay succeeds. It does not pause ordinary message
+alerts until a complete replay succeeds. After readiness opens, each live
+service-targeted kind-3083 update, from any account, also pauses contact alerts
+for every account until the handler has applied it. A contact alert that meets
+a pause is refused, as `dm_contact_not_ready` at the hook or
+`dm_dispatch_suppressed` at the final check, and is not retried. It does not pause ordinary message
 delivery, classified notices, or other push classes. Preserve relay history and
 Redis persistence together; this protocol has no expiry or revocation reset.
 Ordinary kind-3083 history and live ingestion remain independent of replay
@@ -916,7 +924,7 @@ The canonical registration and removal rules live in the push specification's
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
 | `user_preference_version:{pubkey}` | String | Version of the kind-3083 snapshot whose kind list and campaign consent are stored: its `created_at` zero-padded to 20 digits, followed directly by its event id (no separator) |
-| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences) |
+| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences). Revocations from any snapshot, older ones included, also remove hashes from it, and it is deleted once the 2400-revocation stop is set |
 | `dm_ticket_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
 | `dm_ticket_revoked_hashes:{pubkey}` | Set | Monotonic union of canonical revoked hashes from every signed snapshot, capped at 2400 with no TTL. Reaching the limit stops contact DM alerts |
 | `dm_ticket_revoked_hashes_version:{pubkey}` | String | Newest observed revoked-list snapshot stamp, in the same 20-digit `created_at` plus event id form. Metadata only; older revocations still contribute |
