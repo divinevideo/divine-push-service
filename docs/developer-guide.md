@@ -585,7 +585,9 @@ persistence and backups. There is no automatic or preference-based recovery:
 a future explicit ticket-rotation protocol is required. Classified DM notices,
 ordinary message delivery and other push classes are unaffected.
 
-Contact-alert readiness starts closed on every service process restart. A
+Contact-alert readiness starts closed on every service process restart. While
+`NOSTR_PUSH__DM__CONTACT_ENABLED` is off the replay below does not run and
+readiness stays closed; turning the switch on takes a restart, which replays. A
 separate service-targeted kind-3083 subscription has no age cutoff and requests
 zero stored events; newly arriving old-timestamp controls still apply. Before
 opening contact delivery, the service replays all available targeted preference

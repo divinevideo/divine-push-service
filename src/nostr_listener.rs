@@ -506,29 +506,35 @@ impl NostrListener {
         let replay_token = replay_cancel.clone();
         let state = self.state.clone();
         let replay_tx = event_tx.clone();
-        let replay = tokio::spawn(async move {
-            loop {
-                let outcome = AssertUnwindSafe(crate::preference_replay::run(
-                    state.clone(),
-                    replay_tx.clone(),
-                    replay_token.clone(),
-                ))
-                .catch_unwind()
-                .await;
-                state.fcm_client.contact_readiness().invalidate();
-                if replay_token.is_cancelled() {
-                    return;
+        // The replay only opens contact delivery, and the switch is fixed for
+        // the life of the process, so it would be load without purpose while
+        // contact alerts are off. Readiness then simply stays closed.
+        let replay_enabled = self.state.settings.dm.contact_enabled;
+        let replay = replay_enabled.then(|| {
+            tokio::spawn(async move {
+                loop {
+                    let outcome = AssertUnwindSafe(crate::preference_replay::run(
+                        state.clone(),
+                        replay_tx.clone(),
+                        replay_token.clone(),
+                    ))
+                    .catch_unwind()
+                    .await;
+                    state.fcm_client.contact_readiness().invalidate();
+                    if replay_token.is_cancelled() {
+                        return;
+                    }
+                    error!(
+                        panicked = outcome.is_err(),
+                        "Contact preference replay worker ended; retrying"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = replay_token.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
                 }
-                error!(
-                    panicked = outcome.is_err(),
-                    "Contact preference replay worker ended; retrying"
-                );
-                tokio::select! {
-                    biased;
-                    _ = replay_token.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                }
-            }
+            })
         });
         let result = run_live_loop(
             notifications,
@@ -540,7 +546,9 @@ impl NostrListener {
         )
         .await;
         replay_cancel.cancel();
-        let _ = replay.await;
+        if let Some(replay) = replay {
+            let _ = replay.await;
+        }
         result
     }
 }
