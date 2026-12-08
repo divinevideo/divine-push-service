@@ -156,9 +156,7 @@ of the request fields add sender or content metadata to the FCM payload.
 Manual moderator replies and automated community warnings remain outside the
 classified hook until their message classes are added to both services.
 
-For `creator_recap`, use the recipient’s gift-wrap ID after an inbox relay
-acknowledges the encrypted video file message. The notification uses the same
-generic copy and opens that message in the app.
+For `creator_recap`, wait for an inbox relay to acknowledge the recipient’s gift wrap, then pass that wrap’s ID as `eventId`. A tap opens Messages, where the app uses the ID to find the recap after it verifies and imports the wrap.
 
 All message types require explicit account opt-in and a capable device.
 The recipient's stored kind-3083 preference list must include kind `1059`. Each receiving
