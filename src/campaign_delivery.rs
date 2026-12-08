@@ -1283,7 +1283,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
-        let (mut pending, legacy_token) = registered_delivery(&pool, target_type).await;
+        let (mut pending, _) = registered_delivery(&pool, target_type).await;
         let recipient = PublicKey::from_str(&pending.recipient_pubkey).unwrap();
         let capable_token = format!("capable-{}", pending.recipient_pubkey);
         redis_store::add_or_update_token(&pool, &recipient, &capable_token)
@@ -1318,8 +1318,11 @@ mod tests {
         );
         let sent = sender.get_sent_messages();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, capable_token);
-        assert_ne!(sent[0].0, legacy_token);
+        let (token, payload) = &sent[0];
+        assert_eq!(token, &capable_token);
+        let data = payload.data.as_ref().expect("campaign data");
+        assert_eq!(data["tapTargetType"], target_type);
+        assert_eq!(data["tapTargetValue"], pending.tap_target.value);
     }
 
     #[test]
