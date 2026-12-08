@@ -10224,6 +10224,22 @@ mod tests {
             let fixture = Fixture::new().await;
             let (first, second) = (ticket(1), ticket(2));
             fixture.register(&[&first]).await;
+            let revoked_stamp = || async {
+                let mut conn = fixture.state.redis_pool.get().await.unwrap();
+                redis::cmd("GET")
+                    .arg(format!(
+                        "dm_ticket_revoked_hashes_version:{}",
+                        fixture.owner().to_hex()
+                    ))
+                    .query_async::<Option<String>>(&mut *conn)
+                    .await
+                    .unwrap()
+            };
+            let stamp_before = revoked_stamp().await;
+            assert!(
+                stamp_before.is_some(),
+                "registration carries a revoked list"
+            );
             // A device clock running an hour fast.
             let ahead = Timestamp::from(Timestamp::now().as_secs() + 3_600);
             let event = fixture.preference_event_at(
@@ -10235,6 +10251,11 @@ mod tests {
                 ahead,
             );
             fixture.apply_event(&event).await;
+            assert_eq!(
+                revoked_stamp().await,
+                stamp_before,
+                "the far-future stamp does not advance the revoked-list metadata"
+            );
 
             let allowed = |ticket: &str| {
                 let hash = hash_of(ticket);

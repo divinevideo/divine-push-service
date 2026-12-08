@@ -208,7 +208,8 @@ impl PreferenceWrite {
 /// winning a timestamp tie. Omitted groups do not advance their stamps.
 ///
 /// Canonical revoked hashes accumulate regardless of event ordering. Their
-/// newest observed stamp is metadata only. At the retained limit the account
+/// newest observed stamp is metadata only, and an event dated beyond the
+/// future-skew bound does not advance it. At the retained limit the account
 /// permanently stops contact DM alerts; neither revocations nor that stop expire.
 /// Active registrations are filtered against the retained union before their cap.
 ///
@@ -226,7 +227,9 @@ pub(crate) async fn apply_preference_event(
     // A version's first 20 characters sort as an unsigned timestamp without
     // Lua's f64 rounding. Among events at the same second the lower event id
     // wins. ARGV[5] and ARGV[6] are the list lengths, -1 for an omitted list;
-    // ARGV[7:8] hold the caps; active hashes follow, then revoked hashes.
+    // ARGV[7:8] hold the caps; ARGV[9] is 1 for an event dated beyond the
+    // future-skew bound, whose stamp must not advance the revoked-list
+    // metadata; active hashes follow, then revoked hashes.
     // The result carries an applied-group bitmask (1 preferences, 2 active,
     // 4 revoked), both retained counts and active overflow.
     static APPLY: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
@@ -248,7 +251,7 @@ pub(crate) async fn apply_preference_event(
             local revoked_count = tonumber(ARGV[6])
             local active_cap = tonumber(ARGV[7])
             local revoked_cap = tonumber(ARGV[8])
-            local active_start = 9
+            local active_start = 10
             local revoked_start = active_start + math.max(active_count, 0)
             local retained = redis.call('SCARD', KEYS[5])
             local limited = redis.call('EXISTS', KEYS[8]) == 1
@@ -260,7 +263,7 @@ pub(crate) async fn apply_preference_event(
                 local changed = false
                 -- The newest stamp is metadata only; every valid revocation
                 -- contributes regardless of this event's ordering.
-                if newer(KEYS[7]) then
+                if ARGV[9] ~= '1' and newer(KEYS[7]) then
                     redis.call('SET', KEYS[7], stamp)
                     changed = true
                 end
@@ -322,6 +325,12 @@ pub(crate) async fn apply_preference_event(
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
     let count = |list: Option<&[String]>| list.map_or(-1, |list| list.len() as i64);
+    // A far-future event still contributes revocations, but its stamp would
+    // otherwise sit above every correctly dated snapshot's.
+    let far_future = event.created_at.as_secs()
+        > nostr_sdk::Timestamp::now()
+            .as_secs()
+            .saturating_add(crate::event_handler::CONTROL_EVENT_FUTURE_SKEW_SECS);
     let mut invocation = APPLY.prepare_invoke();
     invocation
         .key(format!("user_preference_version:{owner}"))
@@ -341,7 +350,8 @@ pub(crate) async fn apply_preference_event(
         .arg(count(dm_ticket_hashes))
         .arg(count(dm_ticket_revoked_hashes))
         .arg(crate::dm_ticket::MAX_TICKET_HASHES)
-        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES);
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
+        .arg(u8::from(far_future));
     for hash in dm_ticket_hashes
         .into_iter()
         .chain(dm_ticket_revoked_hashes)
