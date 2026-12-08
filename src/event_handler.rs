@@ -1954,8 +1954,15 @@ impl fcm_sender::FcmDispatchGuard for ContactDispatchGuard {
                     device,
                 )
                 .await
-                .map_err(|_| {
-                    fcm_sender::FcmError::RetryableInternal(std::time::Duration::from_secs(1))
+                .map_err(|error| {
+                    // The token stays out of the log; the Redis error carries
+                    // no ticket, hash or token.
+                    error!(
+                        target_pubkey = %self.recipient,
+                        error = %error,
+                        "Contact dispatch check failed; the send will be retried"
+                    );
+                    fcm_sender::FcmError::DispatchCheckFailed
                 })
             })
             .await
@@ -2581,8 +2588,14 @@ async fn send_notification_trigger_to_user(
                     error = %reason,
                     "FCM send failed for token"
                 );
-                if let Err(fcm_sender::FcmError::RetryableInternal(delay)) = &result {
-                    retryable_failure = Some(*delay);
+                match &result {
+                    Err(fcm_sender::FcmError::RetryableInternal(delay)) => {
+                        retryable_failure = Some(*delay);
+                    }
+                    Err(fcm_sender::FcmError::DispatchCheckFailed) => {
+                        retryable_failure = Some(std::time::Duration::from_secs(1));
+                    }
+                    _ => {}
                 }
             }
         }

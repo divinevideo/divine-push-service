@@ -87,6 +87,10 @@ pub enum FcmError {
     RetryableInternal(Duration),
     #[error("Delivery suppressed by current eligibility")]
     Suppressed,
+    /// The per-device dispatch check could not read current eligibility. Not
+    /// a provider failure: retried like one, but kept out of the FCM metrics.
+    #[error("Dispatch eligibility check failed")]
+    DispatchCheckFailed,
     #[error("FCM internal error")]
     InternalError,
     #[error("Unknown FCM error: code={code}, hint={hint:?}")]
@@ -105,6 +109,7 @@ impl FcmError {
             Self::TokenNotRegistered => "token_not_registered",
             Self::RetryableInternal(_) => "retryable_internal",
             Self::Suppressed => "suppressed",
+            Self::DispatchCheckFailed => "dispatch_check_failed",
             Self::InternalError => "internal_error",
             Self::Unknown { .. } => "unknown",
         }
@@ -756,7 +761,8 @@ impl RealFcmClient {
                 tracing::info!("FCM send successful for token prefix {}", prefix);
                 Ok(())
             }
-            Err(FcmError::Suppressed) => Err(FcmError::Suppressed),
+            // Neither reached the provider; the guard reports its own failure.
+            Err(error @ (FcmError::Suppressed | FcmError::DispatchCheckFailed)) => Err(error),
             Err(error) => {
                 tracing::error!("FCM send failed for token prefix {}: {}", prefix, error);
                 Err(error)
@@ -916,7 +922,7 @@ impl FcmClient {
                         });
                     match &result {
                         Ok(()) => crate::metrics::fcm_send_succeeded(),
-                        Err(FcmError::Suppressed) => {}
+                        Err(FcmError::Suppressed | FcmError::DispatchCheckFailed) => {}
                         Err(error) => crate::metrics::fcm_send_failed(error.metric_reason()),
                     }
                     (token, result)
@@ -1671,7 +1677,7 @@ mod tests {
     #[tokio::test]
     async fn contact_dispatch_revalidates_after_oauth() {
         use nostr_sdk::{Client, EventBuilder, Keys, Kind, Timestamp};
-        for change in ["unchanged", "limit", "consent", "owner"] {
+        for change in ["unchanged", "limit", "consent", "owner", "redis_error"] {
             let (mut client, captured) = stub_fcm(200, &[], "{}").await;
             let provider = Arc::new(GatedTokenProvider {
                 entered: tokio::sync::Notify::new(),
@@ -1781,10 +1787,34 @@ mod tests {
                         .await
                         .unwrap();
                 }
+                "redis_error" => {
+                    // A wrong-typed key makes the dispatch script itself fail.
+                    let key = crate::preferences::build_dm_ticket_hashes_key(
+                        &owner.public_key().to_hex(),
+                    );
+                    let mut connection = pool.get().await.unwrap();
+                    let _: () = redis::pipe()
+                        .del(&key)
+                        .set(&key, "wrong-type")
+                        .query_async(&mut *connection)
+                        .await
+                        .unwrap();
+                }
                 _ => {}
             }
             provider.release.add_permits(1);
-            send.await.unwrap().unwrap();
+            let result = send.await.unwrap();
+            if change == "redis_error" {
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::error::ServiceError::RetryableDelivery(_))
+                    ),
+                    "a failed dispatch check releases the claim for a retry: {result:?}"
+                );
+            } else {
+                result.unwrap();
+            }
             assert_eq!(
                 captured.lock().unwrap().len(),
                 usize::from(change == "unchanged"),
