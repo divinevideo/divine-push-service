@@ -230,7 +230,8 @@ the device queue. It validates ordinary consent, ticket eligibility, reservation
 visit fencing, routing capability, and current token ownership together. A
 revocation applied before that check stops the push for that device, counted
 as `dm_dispatch_suppressed`; the wrap keeps its claim, budget charge and
-window, so it is not retried. A provider request that has
+window, so it is not retried unless another device's send failed retryably. A
+provider request that has
 already started cannot be recalled. Every readiness close increments a dispatch
 revision: a positive Redis result that spans a pause and reopening is rejected,
 even when readiness is true again.
@@ -574,8 +575,10 @@ the retained set, including evidence in older or concurrently received events. O
 never removes retained revocations. A revoked hash is removed from the active
 set even when the event omits its active list. An update dated more than 300
 seconds in the future, such as one from a device with a fast clock, still
-contributes its revocations; its kind list and active list are ignored, so it
-cannot pin their versions. Active candidates are filtered
+contributes its revocations without advancing any version stamp. Its kind list
+and active list are ignored while it is that far ahead. The readiness replay
+does not fetch it until its time is within 300 seconds either, so after a loss
+of Redis state its revocations are restored only from then. Active candidates are filtered
 against all retained revocations before the 2000-registration cap is applied,
 in the client's order. Overflow is counted as
 `push_dm_ticket_hashes_dropped_total{reason="overflow"}`.
@@ -592,11 +595,12 @@ ordinary message delivery and other push classes are unaffected.
 
 Contact-alert readiness starts closed on every service process restart. While
 `NOSTR_PUSH__DM__CONTACT_ENABLED` is off the replay below does not run and
-readiness stays closed; turning the switch on takes a restart, which replays. A
-separate service-targeted kind-3083 subscription has no age cutoff and requests
-zero stored events; newly arriving old-timestamp controls still apply. Before
-opening contact delivery, the service replays all available targeted preference
-history, including controls older than the ordinary event replay horizon. Both
+readiness stays closed; turning the switch on takes a restart, which replays.
+While the switch is on, a separate service-targeted kind-3083 subscription has
+no age cutoff and requests zero stored events, so newly arriving old-timestamp
+controls still apply. Before opening contact delivery, the service replays all
+available targeted preference history dated no more than 300 seconds ahead,
+including controls older than the ordinary event replay horizon. Both
 history pages and live controls observed during replay require successful event
 handler acknowledgments. Ordinary preference and active-list version fences
 still apply; old revocations contribute independently of those fences.
@@ -626,7 +630,8 @@ alerts until a complete replay succeeds. After readiness opens, each live
 service-targeted kind-3083 update, from any account, also pauses contact alerts
 for every account until the handler has applied it. A contact alert that meets
 a pause is refused, as `dm_contact_not_ready` at the hook or
-`dm_dispatch_suppressed` at the final check, and is not retried. It does not pause ordinary message
+`dm_dispatch_suppressed` at the final check, and is not retried unless another
+device's send failed retryably. Neither kind of pause affects ordinary message
 delivery, classified notices, or other push classes. Preserve relay history and
 Redis persistence together; this protocol has no expiry or revocation reset.
 Ordinary kind-3083 history and live ingestion remain independent of replay

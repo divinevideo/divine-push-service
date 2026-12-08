@@ -187,8 +187,10 @@ const CONTACT_TICKET_ALLOWED_SCRIPT: &str = r#"
 ///
 /// A preexisting full set persists the permanent stop when checked. Unknown
 /// tickets otherwise leave no state behind. Delivery checks again in
-/// [`direct_message_tokens`] and before the provider request in
-/// [`crate::notification_delivery::validate_contact_reservation`].
+/// [`direct_message_tokens`], with the reservation in
+/// [`crate::notification_delivery::validate_contact_reservation`] just before
+/// sending starts, and per device after OAuth in
+/// [`crate::notification_delivery::validate_contact_dispatch`].
 pub(crate) async fn contact_ticket_allowed(
     pool: &RedisPool,
     recipient: &PublicKey,

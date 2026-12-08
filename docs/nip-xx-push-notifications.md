@@ -264,8 +264,9 @@ DM alerts for the account. Revocations and the stop marker have no TTL, and
 ordinary preference or ticket updates cannot reset the stop. There is no
 automatic recovery; it requires a future explicit ticket-rotation protocol.
 Ordinary messages, classified notices and other push classes are unaffected.
-The service applies old revocation evidence through all-time targeted control
-history and a live subscription without an age cutoff. Contact alerts remain
+While contact alerts are enabled, the service applies old revocation evidence
+through all-time targeted control history and a live subscription without an
+age cutoff. Contact alerts remain
 closed until bounded replay receives explicit complete EOSE and the handler
 acknowledges application. Incomplete history or relay recovery pauses contact
 alerts and retries; it never resets permanent account saturation. This relies on

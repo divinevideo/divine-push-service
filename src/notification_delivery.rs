@@ -294,8 +294,9 @@ pub async fn reserve_contact_message(
 }
 
 /// Recheck a contact reservation, and that `ticket_hash` is still registered
-/// and not revoked, immediately before the provider request. Never charges the
-/// budget or opens a window.
+/// and not revoked, just before sending starts. The per-device
+/// [`validate_contact_dispatch`] after OAuth is the final check. Never charges
+/// the budget or opens a window.
 pub async fn validate_contact_reservation(
     pool: &RedisPool,
     recipient: &PublicKey,
