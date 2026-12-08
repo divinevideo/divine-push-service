@@ -5513,6 +5513,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_preference_write_during_replay_keeps_contact_alerts_closed() {
+        let fixture = PreferenceIngress::new().await;
+        let readiness = fixture.state.fcm_client.contact_readiness();
+        let owner = fixture.owner.public_key().to_hex();
+        let preference = fixture.preference(Timestamp::now().as_secs(), true);
+        let version = format!("user_preference_version:{owner}");
+        let mut conn = fixture.state.redis_pool.get().await.unwrap();
+        // Wrong-type version state makes the atomic Redis write fail.
+        let _: () = redis::cmd("LPUSH")
+            .arg(&version)
+            .arg("invalid")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let wait = |generation| {
+            let readiness = readiness.clone();
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    readiness.wait_batch(generation, &cancel),
+                )
+                .await
+                .expect("the replayed event is acknowledged")
+            }
+        };
+
+        let generation = readiness.invalidate();
+        assert!(readiness.begin_batch(generation, 1));
+        fixture
+            .ingest(vec![(
+                preference.clone(),
+                EventContext::PreferenceReplay(generation),
+            )])
+            .await;
+        assert!(
+            !wait(generation).await,
+            "the failed write is acknowledged as failed"
+        );
+        assert!(!readiness.complete(generation));
+        assert!(!readiness.is_ready());
+
+        // Once storage recovers, the same event applies and readiness opens.
+        let _: () = redis::cmd("DEL")
+            .arg(&version)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(readiness.begin_batch(generation, 1));
+        fixture
+            .ingest(vec![(
+                preference,
+                EventContext::PreferenceReplay(generation),
+            )])
+            .await;
+        assert!(wait(generation).await);
+        assert!(readiness.complete(generation));
+    }
+
+    #[tokio::test]
     async fn direct_message_requires_current_account_consent_and_capable_registration() {
         let pool = test_redis_pool().await.expect("Redis required");
         let user = Keys::generate();
