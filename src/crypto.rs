@@ -118,13 +118,13 @@ mod campaign_capability_tests {
     use super::TokenPayload;
 
     #[test]
-    fn registration_preserves_announcement_and_featured_feed_capabilities() {
+    fn registration_preserves_supported_campaign_capabilities() {
         let payload: TokenPayload = serde_json::from_value(serde_json::json!({
-            "token": "synthetic-device", "campaignTargetTypes": ["announcement", "featured_feed", "unknown"]
+            "token": "synthetic-device", "campaignTargetTypes": ["announcement", "featured_feed", "year_in_review", "unknown"]
         })).unwrap();
         assert_eq!(
             payload.campaign_target_types.unwrap(),
-            vec!["announcement", "featured_feed"]
+            vec!["announcement", "featured_feed", "year_in_review"]
         );
     }
 

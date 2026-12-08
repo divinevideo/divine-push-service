@@ -26,12 +26,13 @@ use tracing::{debug, error, info, warn};
 ///
 /// The kind-3079 parser keeps only these, and `TapTarget::is_supported`
 /// accepts only these, each through its own validator arm.
-pub(crate) const CAMPAIGN_TARGET_TYPES: [&str; 5] = [
+pub(crate) const CAMPAIGN_TARGET_TYPES: [&str; 6] = [
     "app_route",
     "video_address",
     "creator_profile",
     "announcement",
     "featured_feed",
+    "year_in_review",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +58,7 @@ impl TapTarget {
         }
         match self.target_type.as_str() {
             "app_route" => self.value == "/following/new",
+            "year_in_review" => self.value == "2026",
             "creator_profile" => full_pubkey(&self.value),
             "announcement" | "featured_feed" => uuid::Uuid::parse_str(&self.value)
                 .is_ok_and(|id| id.hyphenated().to_string() == self.value),
@@ -1265,10 +1267,23 @@ mod tests {
 
     #[tokio::test]
     async fn campaign_profile_reaches_only_capable_devices_and_dedupes_reoffers() {
+        assert_campaign_reaches_only_capable_devices(
+            "creator_profile",
+            Keys::generate().public_key().to_hex(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn recap_campaign_reaches_only_capable_devices_and_dedupes_reoffers() {
+        assert_campaign_reaches_only_capable_devices("year_in_review", "2026".into()).await;
+    }
+
+    async fn assert_campaign_reaches_only_capable_devices(target_type: &str, value: String) {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
-        let (mut pending, legacy_token) = registered_delivery(&pool, "mixed-profile").await;
+        let (mut pending, legacy_token) = registered_delivery(&pool, target_type).await;
         let recipient = PublicKey::from_str(&pending.recipient_pubkey).unwrap();
         let capable_token = format!("capable-{}", pending.recipient_pubkey);
         redis_store::add_or_update_token(&pool, &recipient, &capable_token)
@@ -1278,14 +1293,14 @@ mod tests {
         let _: () = redis::cmd("HSET")
             .arg("token_campaign_target_types")
             .arg(&capable_token)
-            .arg(r#"["app_route","video_address","creator_profile"]"#)
+            .arg(serde_json::json!(["app_route", "video_address", target_type]).to_string())
             .query_async(&mut *conn)
             .await
             .unwrap();
         drop(conn);
         pending.tap_target = TapTarget {
-            target_type: "creator_profile".into(),
-            value: Keys::generate().public_key().to_hex(),
+            target_type: target_type.into(),
+            value,
         };
         let sender = MockFcmSender::new();
         let state = sending_state(pool, sender.clone());
@@ -1330,11 +1345,26 @@ mod tests {
     }
 
     #[test]
+    fn year_in_review_target_accepts_only_2026() {
+        for (value, valid) in [("2026", true), ("2025", false), ("/year-in-review", false)] {
+            assert_eq!(
+                TapTarget {
+                    target_type: "year_in_review".into(),
+                    value: value.into(),
+                }
+                .is_supported(),
+                valid
+            );
+        }
+    }
+
+    #[test]
     fn every_registrable_campaign_target_type_has_a_destination_validator() {
         let pubkey = Keys::generate().public_key().to_hex();
         for target_type in CAMPAIGN_TARGET_TYPES {
             let value = match target_type {
                 "app_route" => "/following/new".to_string(),
+                "year_in_review" => "2026".to_string(),
                 "video_address" => format!("34236:{pubkey}:clip"),
                 "creator_profile" => pubkey.clone(),
                 "announcement" | "featured_feed" => {
