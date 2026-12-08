@@ -567,7 +567,10 @@ clears it. A present list replaces the active registrations only when its
 semantically valid, signed and service-targeted preference update is added to
 the retained set, including evidence in older or concurrently received events. Omitting that list, sending `[]`, or sending malformed entries
 never removes retained revocations. A revoked hash is removed from the active
-set even when the event omits its active list. Active candidates are filtered
+set even when the event omits its active list. An update dated more than 300
+seconds in the future, such as one from a device with a fast clock, still
+contributes its revocations; its kind list and active list are ignored, so it
+cannot pin their versions. Active candidates are filtered
 against all retained revocations before the 2000-registration cap is applied,
 in the client's order. Overflow is counted as
 `push_dm_ticket_hashes_dropped_total{reason="overflow"}`.

@@ -559,21 +559,27 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     });
 
     // As with other device controls, a far-future timestamp cannot pin the
-    // version forever and prevent the owner from withdrawing consent.
-    if event.created_at.as_secs()
+    // version forever and prevent the owner from withdrawing consent, so such
+    // an event's ordered groups (the kind list and the active list) are
+    // ignored. Revocations are an order-independent union that can only stop
+    // delivery, so they still apply.
+    let far_future = event.created_at.as_secs()
         > Timestamp::now()
             .as_secs()
-            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS)
-    {
+            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS);
+    if far_future && revoked.is_none() {
         return Ok(());
     }
 
     let written = preferences::apply_preference_event(
         &state.redis_pool,
         event,
-        prefs.as_ref(),
+        prefs.as_ref().filter(|_| !far_future),
         payload.campaigns_enabled,
-        registered.as_ref().map(|set| set.hashes.as_slice()),
+        registered
+            .as_ref()
+            .filter(|_| !far_future)
+            .map(|set| set.hashes.as_slice()),
         revoked.as_ref().map(|set| set.hashes.as_slice()),
     )
     .await?;
@@ -10128,6 +10134,42 @@ mod tests {
             fixture.send(20_031, contact(&first)).await.unwrap();
 
             assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_far_future_snapshot_still_revokes_but_changes_nothing_else() {
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first]).await;
+            // A device clock running an hour fast.
+            let ahead = Timestamp::from(Timestamp::now().as_secs() + 3_600);
+            let event = fixture.preference_event_at(
+                serde_json::json!({
+                    "kinds": [7],
+                    "dmTicketHashes": [hash_of(&second)],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }),
+                ahead,
+            );
+            fixture.apply_event(&event).await;
+
+            let allowed = |ticket: &str| {
+                let hash = hash_of(ticket);
+                let pool = fixture.state.redis_pool.clone();
+                let owner = fixture.owner();
+                async move {
+                    redis_store::contact_ticket_allowed(&pool, &owner, &hash)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(!allowed(&first).await, "the revocation applies");
+            assert!(!allowed(&second).await, "the active list is ignored");
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059],
+                "the kind list is ignored"
+            );
         }
 
         #[tokio::test]
