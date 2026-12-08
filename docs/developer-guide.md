@@ -153,6 +153,8 @@ token is unset.
 classification is the reason the hook can trigger a message push while the raw
 kind-1059 relay stream cannot. The event id supplies replay deduplication; none
 of the request fields add sender or content metadata to the FCM payload.
+Manual moderator replies and automated community warnings remain outside the
+classified hook until their message classes are added to both services.
 
 For `creator_recap`, use the recipient’s gift-wrap ID after an inbox relay
 acknowledges the encrypted video file message. The notification uses the same
