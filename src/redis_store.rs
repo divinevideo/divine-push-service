@@ -706,7 +706,12 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
 /// orphan walk uses — rather than one script for the whole account: no
 /// registration path caps an account's device count, the script blocks
 /// single-threaded Redis for its whole run, and the global hourly purge
-/// budget bounds how many purges run, not how long one runs. A token's
+/// budget bounds how many purges run, not how long one runs. The read is
+/// bounded the same way, one `SSCAN` page of [`TOKEN_REMOVAL_BATCH`]
+/// members at a time: a whole-set `SMEMBERS` would hand one blocking
+/// reply as many tokens as a heavy or malicious account ever registered,
+/// so the read's cost would be uncapped memory and server time even with
+/// the removal batched behind it. A token's
 /// keep-or-remove decision and its removal stay inside the same atomic
 /// script call, which is the atomicity the re-registration races above need;
 /// the batch boundary is safe because the purge is idempotent and the
@@ -714,11 +719,16 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
 /// A registration landing between batches re-adds its own state after its
 /// batch has passed (a post-vanish fence keeps it) or is dropped by the
 /// device script's deletion-record check (a pre-vanish one), so no batch can
-/// delete a token that should survive.
-/// Tokens removed per purge script call, batching the account purge the same
-/// way [`remove_orphan_device_state`] batches its walks: no registration path
-/// caps an account's device count, and one unbatched script would block
-/// single-threaded Redis for as long as the account has tokens.
+/// delete a token that should survive. Those two outcomes also cover what
+/// `SSCAN`'s weak iteration guarantees can skip: a member that vanished
+/// mid-walk was removed by a concurrent deregistration, and one the cursor
+/// never reaches was added after the purge's record stood, so it is either
+/// dropped by the record check or is a post-vanish restore the sweep is
+/// meant to keep.
+///
+/// Tokens per `SSCAN` page of the device-token set and per removal script
+/// call, batching the account purge the same way
+/// [`remove_orphan_device_state`] batches its walks.
 const TOKEN_REMOVAL_BATCH: usize = 64;
 
 pub async fn remove_account_tokens(
@@ -778,53 +788,50 @@ pub async fn remove_account_tokens(
     // older than the replay horizon never reaches this purge, so a
     // post-vanish registration always still has one; a missing fence means
     // the registration predates the horizon and is safe to remove.
-    let tokens: Vec<String> = {
-        let mut conn = pool.get().await.map_err(|e| {
-            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
-        })?;
-        redis::cmd("SMEMBERS")
-            .arg(build_user_tokens_key(pubkey))
-            .query_async(&mut *conn)
-            .await
-            .map_err(ServiceError::Redis)?
-    };
-    if tokens.is_empty() {
-        return Ok(0);
-    }
-
+    let user_tokens_key = build_user_tokens_key(pubkey);
     let mut removed_total: usize = 0;
     let mut kept_total: usize = 0;
-    for batch in tokens.chunks(TOKEN_REMOVAL_BATCH) {
-        let mut conn = pool.get().await.map_err(|e| {
-            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
-        })?;
+    let mut cursor: u64 = 0;
+    loop {
+        let (next_cursor, page) =
+            scan_members_page(pool, &user_tokens_key, cursor, TOKEN_REMOVAL_BATCH).await?;
+        for batch in page.chunks(TOKEN_REMOVAL_BATCH) {
+            let mut conn = pool.get().await.map_err(|e| {
+                ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+            })?;
 
-        let mut invocation = REMOVE_ACCOUNT_TOKENS_SCRIPT.prepare_invoke();
-        invocation
-            .key(build_user_tokens_key(pubkey))
-            .key(TOKEN_TO_PUBKEY_HASH)
-            .key(STALE_TOKENS_ZSET)
-            .key(TOKEN_TIMEZONE_OFFSETS_HASH)
-            .key(TOKEN_TIMEZONE_NAMES_HASH)
-            .key(TOKEN_CAMPAIGN_TARGET_TYPES_HASH)
-            .key(TOKEN_RELEASE_METADATA_HASH)
-            .key(TOKEN_DM_ROUTING_OWNERS_HASH)
-            .arg(pubkey.to_hex())
-            .arg(vanish_created_at);
-        for token in batch {
-            invocation.arg(token).arg(format!(
-                "device_registration_order:{}",
-                blake3::hash(token.as_bytes()).to_hex()
-            ));
+            let mut invocation = REMOVE_ACCOUNT_TOKENS_SCRIPT.prepare_invoke();
+            invocation
+                .key(&user_tokens_key)
+                .key(TOKEN_TO_PUBKEY_HASH)
+                .key(STALE_TOKENS_ZSET)
+                .key(TOKEN_TIMEZONE_OFFSETS_HASH)
+                .key(TOKEN_TIMEZONE_NAMES_HASH)
+                .key(TOKEN_CAMPAIGN_TARGET_TYPES_HASH)
+                .key(TOKEN_RELEASE_METADATA_HASH)
+                .key(TOKEN_DM_ROUTING_OWNERS_HASH)
+                .arg(pubkey.to_hex())
+                .arg(vanish_created_at);
+            for token in batch {
+                invocation.arg(token).arg(format!(
+                    "device_registration_order:{}",
+                    blake3::hash(token.as_bytes()).to_hex()
+                ));
+            }
+
+            let (removed, kept): (i64, i64) = invocation
+                .invoke_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            drop(conn);
+            removed_total += removed.max(0) as usize;
+            kept_total += kept.max(0) as usize;
         }
 
-        let (removed, kept): (i64, i64) = invocation
-            .invoke_async(&mut *conn)
-            .await
-            .map_err(ServiceError::Redis)?;
-        drop(conn);
-        removed_total += removed.max(0) as usize;
-        kept_total += kept.max(0) as usize;
+        if next_cursor == 0 {
+            break;
+        }
+        cursor = next_cursor;
     }
 
     if kept_total > 0 {
@@ -1377,6 +1384,72 @@ pub async fn deletion_record_for(pool: &RedisPool, pubkey_hex: &str) -> Result<O
         .map_err(ServiceError::Redis)?;
 
     Ok(recorded.and_then(|value| value.parse().ok()))
+}
+
+/// Write the mention-parser's profile cache for `pubkey_hex` unless the
+/// account's deletion record covers the profile's publication instant.
+///
+/// The record check and the cache write are one atomic script, not a
+/// check followed by a `SETEX`: the purge that removes
+/// `profile_cache:{pubkey}` can run on one replica while a parse runs on
+/// another, and between a plain read of the record and the write the
+/// purge's `DEL` can land — after which the write recreates the deleted
+/// account's cache with nothing left to remove it. The record is written
+/// before the purge's walk starts and never cleared, so inside one script
+/// either ordering is safe: a `DEL` that preceded the script means the
+/// script reads the record and skips, and a `DEL` that follows it removes
+/// what the script wrote. The same atomicity the device-control,
+/// preference, and Live Activity write scripts give their writes.
+///
+/// `published_at` is the kind-0's publication instant. A profile published
+/// at or before the record predates the deletion — it is the deleted
+/// account's replayed history — and is not cached, while one published
+/// after it can only come from a live signer and is cached like anyone
+/// else's. An unparseable record reads as absent, matching
+/// [`deletion_record_for`]. Returns whether the cache was written.
+pub async fn cache_profile_unless_deleted(
+    pool: &RedisPool,
+    pubkey_hex: &str,
+    ttl_secs: u64,
+    published_at: u64,
+    json: &str,
+) -> Result<bool> {
+    static CACHE_PROFILE_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r#"
+            -- The deletion record is written before a purge removes the
+            -- profile cache and never cleared, so reading it here, inside
+            -- the same atomic script as the write, closes the cross-replica
+            -- race a plain check-then-write leaves between the two.
+            local recorded = redis.call('GET', KEYS[2])
+            if recorded then
+              recorded = tonumber(recorded)
+              if recorded and tonumber(ARGV[2]) <= recorded then
+                return 0
+              end
+            end
+            redis.call('SETEX', KEYS[1], tonumber(ARGV[1]), ARGV[3])
+            return 1
+            "#,
+        )
+    });
+
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let cached: i64 = CACHE_PROFILE_SCRIPT
+        .prepare_invoke()
+        .key(format!("profile_cache:{pubkey_hex}"))
+        .key(account_purge_tombstone_key_hex(pubkey_hex))
+        .arg(ttl_secs)
+        .arg(published_at)
+        .arg(json)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(cached == 1)
 }
 
 /// What [`gate_account_write`] decided about an incoming account-scoped
@@ -2954,36 +3027,62 @@ pub struct NotifySubscriptionRemoval {
 /// The watcher sets of series the account *authored* are swept with the same
 /// member rule: each is keyed by its series coordinate rather than by the
 /// account, so no forward set of the account names them and the caller's
-/// pattern scan (`notify_series_watchers:30005:{pubkey}:*`) finds them
-/// before the script runs. A survivor there — a subscriber whose current
-/// list postdates the vanish — marks a restored series creator with a live
-/// audience, and is reported back so the purge can preserve the account's
-/// author-side delivery claims exactly as surviving `notify_watchers`
-/// members do.
+/// pattern scan (`notify_series_watchers:30005:{pubkey}:*`) finds them. A
+/// survivor there — a subscriber whose current list postdates the vanish —
+/// marks a restored series creator with a live audience, and is reported back
+/// so the purge can preserve the account's author-side delivery claims
+/// exactly as surviving `notify_watchers` members do.
 ///
 /// The account's own bell list is guarded the same way: a list whose
 /// ordering stamp postdates the vanish is a restore, and its forward set,
 /// its reverse-index memberships, its series bells and its stamp all stay.
 ///
-/// New-post rate markers are swept by pattern afterwards: the script can
-/// only name creators still on the forward set, and a marker left from a
-/// creator the subscriber unbelled before the purge would otherwise ride out
-/// its own TTL as one more per-pubkey key the purge missed. A series bell
-/// rate-limits through the same per-(subscriber, creator) marker — the
-/// coordinate's creator — so the same sweep covers it.
+/// The own-list half — forward sets, reverse-index memberships, rate
+/// markers and the stamp — is one Lua script, and that atomicity is
+/// load-bearing: a kind-30000 replacement landing between a plain
+/// `SMEMBERS` and a pipeline could add creators after the read whose
+/// `notify_watchers` memberships then survive the `DEL notify_subs` with no
+/// forward index left to name them. Both forward sets are capped by
+/// `notify_list_max_creators` and `notify_list_max_series`, so that
+/// script's work is bounded by the list config.
 ///
-/// The read and the removal are one Lua script: a kind-30000 replacement
-/// landing between a plain `SMEMBERS` and a pipeline could add creators
-/// after the read whose `notify_watchers` memberships then survive the
-/// `DEL notify_subs` with no forward index left to name them. The series
-/// watcher sets the account authored arrive from the caller's scan, so one
-/// a concurrent list apply creates is missed by this run — but the deletion
-/// record keeps pre-vanish lists from re-adding members while the purge
-/// runs, and the next purge's scan reaches whatever a post-record apply
-/// legitimately kept. As with `replace_notify_subscriptions`, the script
-/// writes `notify_watchers:*`, `notify_series_watchers:*` and
-/// `notify_subs_ts:*` keys that are not declared in `KEYS`, so it is not
-/// Redis Cluster safe; this deployment uses a single Redis instance.
+/// The watcher-set sweeps cannot stay one script the same way: a creator's
+/// audience is other accounts' bell choices, as large as the follower base
+/// with no list-config cap, so one script over the whole set — an
+/// `SMEMBERS` plus a `notify_subs_ts` read per member — would block the
+/// single-threaded instance for as long as the audience is large, stalling
+/// delivery and pushing the purge past Redis's busy-script threshold. The
+/// account's own watcher set and each authored series watcher set are
+/// swept page by page instead, `SSCAN` pages of
+/// [`NOTIFY_PURGE_SWEEP_BATCH`] members and one script per page, the way
+/// the new-post fan-out pages its reads (`get_notify_watchers_page`).
+/// Each member's keep-or-remove decision and its removal stay inside that
+/// per-page script, so a list apply naming the watched account — which
+/// rewrites the member's stamp and re-adds the membership — either fully
+/// precedes the page, and the fresh post-vanish stamp keeps the member, or
+/// fully follows it, and the apply restores whatever the page removed.
+/// A membership the pages never return is one a post-vanish apply created
+/// mid-sweep — newer state the sweep must keep anyway — and pre-vanish
+/// applies are dropped whole by the deletion record while the purge runs,
+/// the same argument that covers the batch boundaries in
+/// [`remove_account_tokens`]. The series watcher sets the account authored
+/// arrive from the caller's scan, so one a concurrent list apply creates
+/// is missed by this run — but the deletion record keeps pre-vanish lists
+/// from re-adding members while the purge runs, and the next purge's scan
+/// reaches whatever a post-record apply legitimately kept.
+///
+/// New-post rate markers are swept by pattern afterwards: the own-list
+/// script can only name creators still on the forward set, and a marker
+/// left from a creator the subscriber unbelled before the purge would
+/// otherwise ride out its own TTL as one more per-pubkey key the purge
+/// missed. A series bell rate-limits through the same per-(subscriber,
+/// creator) marker — the coordinate's creator — so the same sweep covers
+/// it.
+///
+/// As with `replace_notify_subscriptions`, the scripts write
+/// `notify_watchers:*`, `notify_series_watchers:*` and `notify_subs_ts:*`
+/// keys that are not declared in `KEYS`, so they are not Redis Cluster
+/// safe; this deployment uses a single Redis instance.
 ///
 /// Returns what the removal deleted, and whether any authored series
 /// watcher set survived the sweep.
@@ -2992,7 +3091,12 @@ pub async fn remove_notify_subscriptions(
     subscriber: &PublicKey,
     vanish_created_at: u64,
 ) -> Result<NotifySubscriptionRemoval> {
-    static REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+    // The subscriber's own bells: forward sets, reverse-index memberships,
+    // rate markers and the ordering stamp, kept or removed whole by the
+    // list's stamp against the vanish. One script, because the forward
+    // index is the only record of the reverse memberships (see the function
+    // doc) and both sets are capped by the list config.
+    static REMOVE_OWN_NOTIFY_LIST_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
         Script::new(
             r#"
             -- A bell list's ordering stamp is `created_at:event_id`, with a
@@ -3041,89 +3145,68 @@ pub async fn remove_notify_subscriptions(
               end
               removed = removed + redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
             end
-            -- The account's watcher set — the account as a creator — holds
-            -- other accounts' bell choices, so the pre-deletion audience
-            -- goes; but each member's own forward-index stamp dates that
-            -- follower's current list, and after a restore a post-vanish
-            -- list naming the restored creator rebuilt this set. Only
-            -- memberships whose follower's list predates the vanish are
-            -- removed, so a historical vanish fetched late cannot delete
-            -- followers who re-belled the restored account. A follower
-            -- with no stamp predates the stamp's introduction and goes;
-            -- Redis drops the set once the last member leaves.
-            local watchers = redis.call('SMEMBERS', ARGV[2] .. ARGV[1])
-            for _, watcher in ipairs(watchers) do
-              local at = applied_at(redis.call('GET', ARGV[5] .. watcher))
-              if not (at and at > tonumber(ARGV[4])) then
-                removed = removed + redis.call('SREM', ARGV[2] .. ARGV[1], watcher)
-              end
-            end
-            -- The watcher sets of series the account authored, from the
-            -- caller's pattern scan: the same member rule as the creator
-            -- set above — keep a subscriber whose current list postdates
-            -- the vanish (they belled the restored account's series),
-            -- remove the pre-deletion audience — and report whether
-            -- anything survived, so the caller can treat a live audience
-            -- on the account's series as a restore, exactly like the
-            -- surviving `notify_watchers` members above.
-            local series_watchers_remain = 0
-            for i = 7, #ARGV do
-              local series_key = ARGV[i]
-              local series_watchers = redis.call('SMEMBERS', series_key)
-              for _, watcher in ipairs(series_watchers) do
-                local at = applied_at(redis.call('GET', ARGV[5] .. watcher))
-                if not (at and at > tonumber(ARGV[4])) then
-                  removed = removed + redis.call('SREM', series_key, watcher)
-                end
-              end
-              if redis.call('SCARD', series_key) > 0 then
-                series_watchers_remain = 1
-              end
-            end
-            return {removed, series_watchers_remain}
+            return removed
             "#,
         )
     });
 
-    // The series the account authored have no forward set naming their
-    // watcher sets — each key holds the series coordinate, not the account —
-    // so one bounded pattern scan finds them before the script runs.
-    let authored_series_keys = scan_keys_matching(
-        pool,
-        &authored_series_watchers_pattern(&subscriber.to_hex()),
-    )
-    .await?;
+    let subscriber_hex = subscriber.to_hex();
+    let mut removed_total: u64 = 0;
 
-    let mut conn = pool
-        .get()
-        .await
-        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-
-    let mut invocation = REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT.prepare_invoke();
-    invocation
-        .key(build_notify_subs_key(subscriber))
-        .key(build_notify_subs_ts_key(subscriber))
-        .key(build_notify_series_subs_key(subscriber))
-        .arg(subscriber.to_hex())
-        .arg(NOTIFY_WATCHERS_PREFIX)
-        .arg("notify_rate:")
-        .arg(vanish_created_at)
-        .arg("notify_subs_ts:")
-        .arg(NOTIFY_SERIES_WATCHERS_PREFIX);
-    for series_key in &authored_series_keys {
-        invocation.arg(series_key);
+    {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let own_removed: i64 = REMOVE_OWN_NOTIFY_LIST_SCRIPT
+            .prepare_invoke()
+            .key(build_notify_subs_key(subscriber))
+            .key(build_notify_subs_ts_key(subscriber))
+            .key(build_notify_series_subs_key(subscriber))
+            .arg(&subscriber_hex)
+            .arg(NOTIFY_WATCHERS_PREFIX)
+            .arg("notify_rate:")
+            .arg(vanish_created_at)
+            .arg("notify_subs_ts:")
+            .arg(NOTIFY_SERIES_WATCHERS_PREFIX)
+            .invoke_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        drop(conn);
+        removed_total += own_removed.max(0) as u64;
     }
 
-    let (removed, series_watchers_remain): (i64, i64) = invocation
-        .invoke_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
-    drop(conn);
+    // The account's own watcher set — the account as a creator — holds other
+    // accounts' bell choices with no cap, so it is swept page by page rather
+    // than loaded into one script.
+    let watchers_key = format!("{}{}", NOTIFY_WATCHERS_PREFIX, subscriber_hex);
+    let (watchers_removed, _) = sweep_watchers_set(pool, &watchers_key, vanish_created_at).await?;
+    removed_total += watchers_removed;
+
+    // The watcher sets of series the account authored have no forward set
+    // naming their keys — each key holds the series coordinate, not the
+    // account — so one bounded pattern scan finds them, and each is swept
+    // with the same paged member rule. A surviving member is a subscriber
+    // whose bell list postdates the vanish, so the set marks a restored
+    // series creator with a live audience.
+    let authored_series_keys = scan_keys_matching(
+        pool,
+        &authored_series_watchers_pattern(&subscriber_hex),
+    )
+    .await?;
+    let mut series_watchers_remain = false;
+    for series_key in &authored_series_keys {
+        let (swept, remaining) = sweep_watchers_set(pool, series_key, vanish_created_at).await?;
+        removed_total += swept;
+        if remaining > 0 {
+            series_watchers_remain = true;
+        }
+    }
 
     // Strays from creators unbelled before the purge, on top of the
     // in-script removals above.
     let stray_rate_markers =
-        scan_keys_matching(pool, &format!("notify_rate:{}:*", subscriber.to_hex())).await?;
+        scan_keys_matching(pool, &format!("notify_rate:{}:*", subscriber_hex)).await?;
     let mut swept = 0u64;
     if !stray_rate_markers.is_empty() {
         let mut conn = pool.get().await.map_err(|e| {
@@ -3138,9 +3221,110 @@ pub async fn remove_notify_subscriptions(
     }
 
     Ok(NotifySubscriptionRemoval {
-        removed: (removed.max(0) as u64) + swept,
-        authored_series_watchers_remain: series_watchers_remain != 0,
+        removed: removed_total + swept,
+        authored_series_watchers_remain: series_watchers_remain,
     })
+}
+
+/// Members per `SSCAN` page of the account purge's watcher-set sweeps.
+///
+/// A watcher set is other accounts' bell choices and has no cap a list
+/// config could impose — a popular creator's audience is as large as its
+/// follower base — so one whole-set Lua read would block the
+/// single-threaded instance for the whole sweep and could push a big
+/// audience past Redis's busy-script threshold, stalling every other
+/// client with it. The sweep pages the set instead, the way the new-post
+/// fan-out pages its reads; the page size matches the fan-out's configured
+/// default so a sweep page never costs the instance more than what the hot
+/// path already accepts per page.
+const NOTIFY_PURGE_SWEEP_BATCH: usize = 1000;
+
+/// Sweep one watcher set of the account purge page by page: keep every
+/// member whose own bell list postdates the vanish — it re-belled a
+/// restored account, which is newer state a historical vanish fetched late
+/// must not delete — and remove the pre-deletion audience, a member with
+/// no stamp included, since it predates the stamp's introduction.
+///
+/// Returns what the sweep removed, and how many members the set holds as
+/// of the final page's script — for the account's own watcher set the
+/// caller only wants the count of removals, and for a series the account
+/// authored a nonzero remainder marks a restored series creator with a
+/// live audience.
+async fn sweep_watchers_set(
+    pool: &RedisPool,
+    key: &str,
+    vanish_created_at: u64,
+) -> Result<(u64, i64)> {
+    // One page of a watcher-set sweep. Each member's keep-or-remove
+    // decision and its removal stay in one atomic script: a list apply
+    // naming the watched account rewrites the member's stamp and re-adds
+    // the membership, so it either fully precedes this page — and the
+    // fresh post-vanish stamp keeps the member — or fully follows it — and
+    // the apply restores whatever this page removed. Paging the sweep
+    // changes neither ordering.
+    static SWEEP_WATCHERS_PAGE_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r#"
+            -- A bell list's ordering stamp is `created_at:event_id`, with a
+            -- bare timestamp left by an earlier build; only the timestamp
+            -- matters here, as the instant of the last list apply.
+            local function applied_at(stamp)
+              if not stamp then return nil end
+              local sep = string.find(stamp, ':')
+              if sep then
+                return tonumber(stamp:sub(1, sep - 1))
+              end
+              return tonumber(stamp)
+            end
+
+            local removed = 0
+            for i = 3, #ARGV do
+              local watcher = ARGV[i]
+              local at = applied_at(redis.call('GET', ARGV[2] .. watcher))
+              if not (at and at > tonumber(ARGV[1])) then
+                removed = removed + redis.call('SREM', KEYS[1], watcher)
+              end
+            end
+            -- The cardinality the caller reads as the sweep's remainder is
+            -- taken in the same atomic script as the final page's removals,
+            -- so it never counts a member the sweep already removed.
+            return {removed, redis.call('SCARD', KEYS[1])}
+            "#,
+        )
+    });
+
+    let mut removed: u64 = 0;
+    let mut remaining: i64 = 0;
+    let mut cursor: u64 = 0;
+    loop {
+        let (next_cursor, members) =
+            scan_members_page(pool, key, cursor, NOTIFY_PURGE_SWEEP_BATCH).await?;
+        if !members.is_empty() {
+            let mut conn = pool
+                .get()
+                .await
+                .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+            let (page_removed, card): (i64, i64) = SWEEP_WATCHERS_PAGE_SCRIPT
+                .prepare_invoke()
+                .key(key)
+                .arg(vanish_created_at)
+                .arg("notify_subs_ts:")
+                .arg(&members)
+                .invoke_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            drop(conn);
+            removed += page_removed.max(0) as u64;
+            remaining = card.max(0);
+        }
+
+        if next_cursor == 0 {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    Ok((removed, remaining))
 }
 
 /// Read every subscriber watching `creator` in one `SMEMBERS`.
@@ -3220,25 +3404,45 @@ pub async fn get_series_watchers_page(
     .await
 }
 
+/// Read one raw `SSCAN` page of a set's members, unparsed.
+///
+/// The account purge sweeps the watcher sets and the device-token set with
+/// this rather than a whole-set `SMEMBERS`: both are uncapped — a popular
+/// creator's audience, an account's unbounded device fleet — and a
+/// whole-set read hands one blocking reply as many members as the set
+/// holds. The members stay raw strings because the purge's sweeps decide
+/// per member with the member as written, so a corrupt entry the parsed
+/// page read would skip is still swept instead of left behind. `count` is
+/// the `SSCAN` hint, not a ceiling: Redis may return somewhat more per
+/// page, and the caller bounds work per script call, not per reply.
+async fn scan_members_page(
+    pool: &RedisPool,
+    key: &str,
+    cursor: u64,
+    count: usize,
+) -> Result<(u64, Vec<String>)> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    redis::cmd("SSCAN")
+        .arg(key)
+        .arg(cursor)
+        .arg("COUNT")
+        .arg(count)
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)
+}
+
 async fn scan_watchers_page(
     pool: &RedisPool,
     key: String,
     cursor: u64,
     count: usize,
 ) -> Result<NotifyWatcherPage> {
-    let mut conn = pool
-        .get()
-        .await
-        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-
-    let (next_cursor, members): (u64, Vec<String>) = redis::cmd("SSCAN")
-        .arg(&key)
-        .arg(cursor)
-        .arg("COUNT")
-        .arg(count)
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
+    let (next_cursor, members) = scan_members_page(pool, &key, cursor, count).await?;
 
     let mut seen = HashSet::with_capacity(members.len());
     let mut watchers = Vec::with_capacity(members.len());

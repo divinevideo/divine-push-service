@@ -207,6 +207,10 @@ impl MentionParserService {
                 }
             }
         }
+        // The relay fetch and the cache writes below take their own
+        // connections, so this one goes back to the pool for the fetch's
+        // full timeout instead of idling through it.
+        drop(conn);
 
         // Fetch missing profiles from relays
         if !missing_pubkeys.is_empty() {
@@ -220,41 +224,40 @@ impl MentionParserService {
                     // would let the next fetch recreate it. A kind-0
                     // published *after* the recorded deletion can only come
                     // from a live signer — a restored account — so it is
-                    // cached like anyone else's. The record read fails
-                    // closed: a Redis error is not "no deletion record",
-                    // and treating it as one would let a transient failure
-                    // re-create the per-pubkey cache key the purge removed.
+                    // cached like anyone else's. The record check and the
+                    // write are one atomic script
+                    // (`redis_store::cache_profile_unless_deleted`), so a
+                    // purge racing the write on another replica cannot land
+                    // its `DEL` between the two and leave the deleted
+                    // account's cache recreated behind it. The write fails
+                    // closed: a Redis error skips the cache entry rather
+                    // than writing without knowing the record.
                     for (pubkey, (profile, published_at)) in &fetched {
-                        let skip = match crate::redis_store::deletion_record_for(
-                            &self.redis_pool,
-                            pubkey,
-                        )
-                        .await
-                        {
-                            Ok(Some(recorded)) => *published_at <= recorded,
-                            Ok(None) => false,
-                            Err(e) => {
-                                warn!(
-                                    pubkey = %pubkey,
-                                    error = %e,
-                                    "Deletion record unreadable; skipping the profile cache write"
-                                );
-                                true
-                            }
-                        };
-                        if skip {
-                            debug!(pubkey = %pubkey, "Skipping profile cache for pre-deletion metadata of a deleted account");
-                            profiles.insert(pubkey.clone(), profile.clone());
-                            continue;
-                        }
                         if let Ok(json) = serde_json::to_string(profile) {
-                            let cache_key = format!("profile_cache:{}", pubkey);
-                            let _: Result<(), redis::RedisError> = redis::cmd("SETEX")
-                                .arg(&cache_key)
-                                .arg(self.cache_ttl_secs)
-                                .arg(json)
-                                .query_async(&mut *conn)
-                                .await;
+                            match crate::redis_store::cache_profile_unless_deleted(
+                                &self.redis_pool,
+                                pubkey,
+                                self.cache_ttl_secs,
+                                *published_at,
+                                &json,
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    debug!(
+                                        pubkey = %pubkey,
+                                        "Skipping profile cache for pre-deletion metadata of a deleted account"
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        pubkey = %pubkey,
+                                        error = %e,
+                                        "Deletion record unreadable; skipping the profile cache write"
+                                    );
+                                }
+                            }
                         }
                         profiles.insert(pubkey.clone(), profile.clone());
                     }

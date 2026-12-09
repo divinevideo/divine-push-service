@@ -2157,6 +2157,172 @@ async fn a_late_fetched_vanish_keeps_subscribers_who_rebelled_a_series() {
     .await;
 }
 
+/// A popular creator's watcher set spans several sweep pages: the purge
+/// sweeps it `SSCAN` page by page instead of loading the whole set into one
+/// Lua script, so a large audience must still lose every pre-deletion
+/// member across the pages, while a follower whose bell list postdates the
+/// vanish survives. The audience below is past Redis's listpack set
+/// encoding and several sweep batches large, so an implementation that
+/// walked only the first page cannot reach the end of the set.
+#[tokio::test]
+async fn the_purge_sweeps_a_watchers_set_larger_than_one_page() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let creator = Keys::generate().public_key();
+    let creator_hex = creator.to_hex();
+    let rebel = Keys::generate().public_key();
+    let vanish_at = now_secs() - 100;
+
+    // A follower whose list naming the creator postdates the vanish — the
+    // restore case — applied through the real list path so the follower
+    // carries a genuine ordering stamp.
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &rebel,
+            &[creator],
+            now_secs(),
+            &test_event_id(111)
+        )
+        .await
+        .unwrap(),
+        "the post-vanish list must apply while no deletion record stands"
+    );
+
+    // The pre-deletion audience: members with no stamp of their own
+    // predate the stamp's introduction, so every one of them must go.
+    let audience: Vec<PublicKey> = (0..2500).map(|_| Keys::generate().public_key()).collect();
+    let mut conn = pool.get().await.expect("redis connection");
+    let mut pipe = redis::pipe();
+    for member in &audience {
+        pipe.sadd(format!("notify_watchers:{creator_hex}"), member.to_hex());
+    }
+    pipe.query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed an audience spanning several sweep pages");
+    drop(conn);
+
+    let removal = redis_store::remove_notify_subscriptions(&pool, &creator, vanish_at)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        removal.removed, 2500,
+        "every unstamped member is removed across the sweep pages"
+    );
+    assert!(
+        !removal.authored_series_watchers_remain,
+        "the creator authored no series"
+    );
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (rebel_member, card): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_watchers:{creator_hex}"), rebel.to_hex())
+        .scard(format!("notify_watchers:{creator_hex}"))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        rebel_member, 1,
+        "the follower whose list postdates the vanish survives the sweep"
+    );
+    assert_eq!(card, 1, "only the post-vanish follower remains");
+
+    del(
+        &pool,
+        &[
+            format!("notify_watchers:{creator_hex}"),
+            format!("notify_subs:{}", rebel.to_hex()),
+            format!("notify_subs_ts:{}", rebel.to_hex()),
+        ],
+    )
+    .await;
+}
+
+/// The watcher set of a series the account authored is swept page by page
+/// with the same member rule: a large series audience must lose every
+/// pre-deletion subscriber across the pages, and a post-vanish subscriber
+/// must survive and mark the author as restored.
+#[tokio::test]
+async fn the_purge_sweeps_an_authored_series_watchers_set_larger_than_one_page() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let author = Keys::generate().public_key();
+    let author_hex = author.to_hex();
+    let rebel = Keys::generate().public_key();
+    let vanish_at = now_secs() - 100;
+    let coordinate = format!("30005:{author_hex}:d-story");
+
+    // A subscriber whose bell list postdates the vanish; the series watcher
+    // membership is seeded the way the series-bell apply writes it.
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &rebel,
+            &[],
+            now_secs(),
+            &test_event_id(112)
+        )
+        .await
+        .unwrap(),
+        "the post-vanish list must apply while no deletion record stands"
+    );
+
+    let subscribers: Vec<PublicKey> = (0..2500).map(|_| Keys::generate().public_key()).collect();
+    let mut conn = pool.get().await.expect("redis connection");
+    let mut pipe = redis::pipe();
+    for member in &subscribers {
+        pipe.sadd(format!("notify_series_watchers:{coordinate}"), member.to_hex());
+    }
+    pipe.sadd(format!("notify_series_watchers:{coordinate}"), rebel.to_hex());
+    pipe.query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed a series audience spanning several sweep pages");
+    drop(conn);
+
+    let removal = redis_store::remove_notify_subscriptions(&pool, &author, vanish_at)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        removal.removed, 2500,
+        "every unstamped subscriber is removed across the sweep pages"
+    );
+    assert!(
+        removal.authored_series_watchers_remain,
+        "the surviving post-vanish subscriber marks a restored series author with a live audience"
+    );
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (rebel_member, card): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_watchers:{coordinate}"), rebel.to_hex())
+        .scard(format!("notify_series_watchers:{coordinate}"))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        rebel_member, 1,
+        "the subscriber whose list postdates the vanish survives the sweep"
+    );
+    assert_eq!(card, 1, "only the post-vanish subscriber remains");
+
+    del(
+        &pool,
+        &[
+            format!("notify_series_watchers:{coordinate}"),
+            format!("notify_subs:{}", rebel.to_hex()),
+            format!("notify_subs_ts:{}", rebel.to_hex()),
+        ],
+    )
+    .await;
+}
+
 /// A restored list keeps its series bells: the series forward set rides the
 /// same replaceable list and the same ordering stamp as the creator bells,
 /// so a historical vanish fetched late must leave both untouched.
