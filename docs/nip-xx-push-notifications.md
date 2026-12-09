@@ -477,14 +477,17 @@ removed.
 
 - The tag list MUST include at least one `relay` value, per NIP-62. A kind 62
   without one is ignored.
-- The request is honored when it arrives through the service's relay
-  subscription, whatever relay the tag names: the client chose to publish it
-  there.
-- Unlike the other control kinds, a vanish request is not subject to the
-  seven-day replay horizon, and it SHOULD be fetched over a longer retention
-  window than ordinary control events — the deletion does not go stale, and
-  the purge is idempotent, so an outage is the only way a deletion can be
-  permanently missed. The same window SHOULD be fetched again when the relay
+- The request is honored only when a `relay` tag names `ALL_RELAYS` (the
+  NIP's global form) or the service's own relay URL: NIP-62 scopes a
+  deletion to the relays its tags name, so one addressed only to other relays
+  is not this service's to honor, whatever relay subscription delivered the
+  event.
+- Unlike the other control kinds, a vanish request addressed to this service
+  is not subject to the seven-day replay horizon, and it SHOULD be fetched
+  over a longer retention window than ordinary control events — the deletion
+  does not go stale, and the purge is idempotent, so an outage is the only
+  way a deletion can be permanently missed. The same window SHOULD be fetched
+  again when the relay
   subscription recovers, so a vanish published during a relay outage longer
   than the live lookback is still honored, and it SHOULD be re-fetched
   periodically while the subscription is healthy, so a vanish deferred by a

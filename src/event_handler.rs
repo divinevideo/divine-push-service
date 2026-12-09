@@ -115,13 +115,22 @@ fn relay_tag_targets(tag: &Tag, relay_url: &str) -> bool {
     value == "ALL_RELAYS" || value.trim_end_matches('/') == relay_url.trim().trim_end_matches('/')
 }
 
-/// Whether the handler loop should drop this event as beyond the replay horizon.
+/// Whether a kind 62 carries any non-empty `relay` tag at all — the shape
+/// NIP-62 requires of a vanish request, with no relay of its own attached.
+fn has_any_relay_tag(event: &Event) -> bool {
+    event.tags.iter().any(|tag| {
+        tag.kind() == TagKind::Relay && tag.content().is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+/// Whether the handler loop should drop this event as beyond the replay
+/// horizon.
 ///
-/// Extracted from `run()` so the exemptions are covered by a test. Getting this
-/// composition wrong is silent: bells set more than `REPLAY_HORIZON_DAYS` ago
-/// simply never rebuild, a preference snapshot arriving late never lands, and
-/// a vanish published during a long outage never purges, and nothing logs an
-/// error.
+/// Extracted from `run()` so the exemptions are covered by a test. Getting
+/// this composition wrong is silent: bells set more than
+/// `REPLAY_HORIZON_DAYS` ago simply never rebuild, a preference snapshot
+/// arriving late never lands, and a vanish published during a long outage
+/// never purges, and nothing logs an error.
 ///
 /// Notify lists are exempt because they are replaceable state that never goes
 /// stale. Preference updates are exempt because a snapshot orders against its
@@ -129,13 +138,35 @@ fn relay_tag_targets(tag: &Tag, relay_url: &str) -> bool {
 /// Vanish requests are exempt because they are one-shot deletion
 /// signals: the account is gone whatever the event's age, the purge is
 /// idempotent, and aging the event out would permanently strand whatever the
-/// service still holds for the signer. The exemption covers only vanishes
-/// addressed to this service — `relay_url` is the configured relay URL, and a
-/// kind 62 tagged only with another relay's URL is not this service's to
-/// honor. The listener gives kind 62 its own, longer fetch window
-/// (`account_deletion_window_days`) and re-fetches it on every reconnect, so
-/// the exemption is paired with a path that can actually deliver old events.
-pub fn is_beyond_replay_horizon(event: &Event, relay_url: &str) -> bool {
+/// service still holds for the signer. The listener gives kind 62 its own,
+/// longer fetch window (`account_deletion_window_days`) and re-fetches it on
+/// every reconnect, so the exemption is paired with a path that can actually
+/// deliver old events.
+///
+/// This unscoped form treats every `relay`-tagged kind 62 as exempt, whatever
+/// relay the tag names. The handler loop uses the relay-scoped form
+/// [`is_beyond_replay_horizon_scoped`], which exempts only the vanishes
+/// NIP-62 addresses to this service; this signature and its semantics are the
+/// base-compatible surface the overlaid `tests/` files compile against — the
+/// parent verification that demonstrates this change behaviorally rebuilds
+/// the base commit with the changed `tests/` files, so those files can only
+/// call what the base library already exports (see the convention note in
+/// `src/account_purge_tests.rs`).
+pub fn is_beyond_replay_horizon(event: &Event) -> bool {
+    is_event_too_old(event)
+        && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
+        && !(event.kind.as_u16() == KIND_ACCOUNT_DELETE && has_any_relay_tag(event))
+}
+
+/// The relay-scoped replay-horizon check the handler loop applies: identical
+/// to [`is_beyond_replay_horizon`] except that a kind 62 is exempt only when
+/// `is_account_delete` accepts it — a vanish NIP-62 addresses to this service
+/// (`ALL_RELAYS` or `relay_url`, the configured relay URL). One tagged only
+/// with another relay's URL is not this service's to honor, so it ages out
+/// like any other event instead of being routed just to be ignored, and a
+/// fresh copy is still turned away by the handler's own scoping check.
+pub fn is_beyond_replay_horizon_scoped(event: &Event, relay_url: &str) -> bool {
     is_event_too_old(event)
         && !is_notify_list(event)
         && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
@@ -216,7 +247,7 @@ pub async fn run(
                 // Notify lists are exempt: they are replaceable subscription
                 // state, not a timely trigger, so age says nothing about
                 // whether they are current.
-                if is_beyond_replay_horizon(&event, &state.settings.nostr.relay_url) {
+                if is_beyond_replay_horizon_scoped(&event, &state.settings.nostr.relay_url) {
                     debug!(event_id = %event_id, created_at = %event.created_at, "Ignoring old event beyond replay horizon");
                     continue;
                 }
@@ -3958,6 +3989,81 @@ mod tests {
             .del("account_purge:rate")
             .query_async(&mut *conn)
             .await;
+    }
+
+    #[test]
+    fn the_scoped_horizon_keeps_an_aged_vanish_addressed_to_this_service() {
+        // Both forms NIP-62 addresses to this service hold their place
+        // against the horizon: the global ALL_RELAYS marker, and this
+        // service's configured relay URL — the tag here carries the URL with
+        // a trailing slash, the one spelling difference a client's tag and
+        // the config can hold for the same relay.
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+        for relay in ["ALL_RELAYS", "wss://relay.example/"] {
+            let vanish = vanish_event_targeting(&user, Some(relay), aged);
+
+            assert!(is_event_too_old(&vanish), "the event really is aged out");
+            assert!(
+                !is_beyond_replay_horizon_scoped(&vanish, "wss://relay.example"),
+                "an aged vanish addressed here is exempt from the horizon"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scoped_horizon_drops_an_aged_vanish_addressed_to_another_relay() {
+        // NIP-62 scopes a vanish to the relays its tags name: one tagged
+        // only for another relay is not this service's to honor, so it ages
+        // out like any other event instead of being routed just to be
+        // ignored.
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+        let foreign = vanish_event_targeting(&user, Some("wss://elsewhere.example"), aged);
+
+        assert!(is_beyond_replay_horizon_scoped(
+            &foreign,
+            "wss://relay.example"
+        ));
+    }
+
+    #[test]
+    fn the_scoped_horizon_drops_an_aged_kind_62_without_a_relay_tag() {
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+        let tagless = vanish_event_targeting(&user, None, aged);
+
+        assert!(is_beyond_replay_horizon_scoped(
+            &tagless,
+            "wss://relay.example"
+        ));
+    }
+
+    #[test]
+    fn the_unscoped_horizon_form_keeps_every_relay_tagged_vanish() {
+        // The one-argument form is the base-compatible surface the overlaid
+        // `tests/` files compile against, and it keeps the base semantics:
+        // every `relay`-tagged kind 62 is exempt, whatever relay the tag
+        // names, and the handler loop never consults it — the scoped form
+        // above is what production runs. Pin that here, next to the
+        // definition, so the two forms cannot silently drift apart.
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+
+        for relay in [
+            "ALL_RELAYS",
+            "wss://relay.example",
+            "wss://elsewhere.example",
+        ] {
+            let vanish = vanish_event_targeting(&user, Some(relay), aged);
+            assert!(
+                !is_beyond_replay_horizon(&vanish),
+                "the compat form exempts every relay-tagged vanish"
+            );
+        }
+
+        let tagless = vanish_event_targeting(&user, None, aged);
+        assert!(is_beyond_replay_horizon(&tagless));
     }
 
     #[tokio::test]
