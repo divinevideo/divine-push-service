@@ -1247,6 +1247,173 @@ async fn the_vanish_claim_is_written_only_after_a_completed_purge() {
         .await;
 }
 
+/// A completed vanish stamped into the future skew is never subsumed by the
+/// deletion record — its stamp sits above the record forever — so its
+/// `dedup` completion claim is the only thing standing between the
+/// completed purge and the hourly refetch that keeps offering the event.
+/// The handler sizes that claim to the deletion fetch window plus the
+/// future skew, so the claim outlasts every fetch that can still see the
+/// event: the refetch of the completed vanish is a no-op, with no second
+/// admission, no second purge, and no rewrite of the recorded instants.
+#[tokio::test]
+async fn a_completed_future_dated_vanish_cannot_be_re_admitted_inside_the_fetch_window() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    let owner = Keys::generate();
+    let account = owner.public_key();
+    let hex = account.to_hex();
+    let event = test_event_id(101);
+    let now = now_secs();
+    // The window the listener keeps fetching vanishes over, and the claim
+    // TTL the handler derives from it.
+    let window = 30 * 24 * 60 * 60u64;
+    let skew = crate::event_handler::CONTROL_EVENT_FUTURE_SKEW_SECS;
+    let claim_ttl = window + skew;
+
+    // A pre-deletion device, un-fenced, so the purge has state to remove
+    // and the probe bills the real-deletion budget.
+    let old_token = unique_token("pre-vanish");
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(format!("user_tokens:{hex}"), &old_token)
+        .hset("token_to_pubkey", &old_token, &hex)
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed a pre-deletion device");
+    drop(conn);
+
+    // Admission, purge, and completion of the future-dated vanish.
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &account,
+            now + 200,
+            TEST_LOCK_SECS,
+            claim_ttl,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+        "a vanish inside the future skew is admitted"
+    );
+    account_purge::purge_account(&pool, &account, now + 200)
+        .await
+        .unwrap();
+    redis_store::complete_account_purge(&pool, &event, &account, claim_ttl)
+        .await
+        .unwrap();
+
+    // The claim outlasts the whole fetch window: nothing inside it can
+    // re-admit the completed event.
+    let mut conn = pool.get().await.expect("redis connection");
+    let claim_ttl_left: i64 = redis::cmd("TTL")
+        .arg(format!("dedup:{}", event.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    let finished_record: Option<String> = redis::cmd("GET")
+        .arg(redis_store::account_purge_tombstone_key(&account))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(
+        claim_ttl_left as u64 >= window,
+        "the completion claim must outlast the fetch window ({window}s), got {claim_ttl_left}s"
+    );
+    let finished_record = finished_record.expect("completion raises the deletion record");
+
+    // A restore registered after the record: the write gates admit it, and
+    // only a re-admitted purge could delete it.
+    let token = unique_token("post-record-restore");
+    let registration = EventBuilder::new(Kind::from(3079), "")
+        .custom_created_at(Timestamp::from(now + 150))
+        .sign_with_keys(&owner)
+        .unwrap();
+    let payload: crate::crypto::TokenPayload =
+        serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
+    assert_eq!(
+        redis_store::apply_device_registration(&pool, &registration, &payload, None, 0)
+            .await
+            .unwrap(),
+        redis_store::DeviceControlOutcome::Applied {
+            previous_owner: None
+        },
+        "a registration published after the record applies"
+    );
+
+    // The refetch offers the same event again: the claim answers before the
+    // record is even read, and no durable instant moves.
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &account,
+            now + 200,
+            TEST_LOCK_SECS,
+            claim_ttl,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::AlreadyCompleted,
+        "the completed vanish's claim suppresses the refetch"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let untouched_record: Option<String> = redis::cmd("GET")
+        .arg(redis_store::account_purge_tombstone_key(&account))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        untouched_record.as_deref(),
+        Some(finished_record.as_str()),
+        "the suppressed refetch rewrites nothing"
+    );
+    let tokens = redis_store::get_tokens_for_pubkey(&pool, &account)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokens,
+        vec![token.clone()],
+        "the restore survives the refetch because no second purge can run"
+    );
+
+    redis_store::abandon_account_purge(&pool, &event, &account)
+        .await
+        .unwrap();
+    del(
+        &pool,
+        &[
+            format!("dedup:{}", event.to_hex()),
+            format!("user_tokens:{hex}"),
+            format!("account_purge:inprogress:{hex}"),
+            redis_store::account_purge_tombstone_key(&account),
+            redis_store::account_purge_vanish_at_key(&account),
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ),
+            // This test admits a purge under a 10_000 budget; leave the
+            // shared counter clean for whichever gate test runs next.
+            "account_purge:rate".to_string(),
+        ],
+    )
+    .await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .hdel("token_to_pubkey", &token)
+        .zrem("stale_tokens", &token)
+        .query_async::<redis::Value>(&mut *conn)
+        .await;
+}
+
 /// The global hourly budget bounds how many purges may start across all
 /// accounts: without it, a flood of vanish events from fresh pubkeys — each
 /// one a per-account first, invisible to every per-account rule — forces
@@ -2654,6 +2821,93 @@ async fn a_series_only_account_bills_the_real_deletion_budget() {
     .await;
 }
 
+/// Contact-delivery generations are direct account state too: an account
+/// holding nothing else must bill the real-deletion budget, not the sweep
+/// budget a fresh-key vanish flood relies on, and the purge must remove
+/// them with the rest of the delivery state.
+#[tokio::test]
+async fn a_contact_generations_only_account_bills_the_real_deletion_budget() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    let account = Keys::generate().public_key();
+    let hex = account.to_hex();
+    del(
+        &pool,
+        &[
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(format!("delivery_contact_generations:{hex}"))
+        .arg("1")
+        .query_async(&mut *conn)
+        .await;
+    drop(conn);
+
+    let event = test_event_id(103);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &account,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run,
+        "an account with contact generations is not probe-empty"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (real_budget, sweep_budget): (Option<i64>, Option<i64>) = redis::pipe()
+        .atomic()
+        .get("account_purge:rate")
+        .get("account_purge:sweep_rate")
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        real_budget,
+        Some(1),
+        "contact delivery generations bill the real-deletion budget"
+    );
+    assert_eq!(
+        sweep_budget, None,
+        "contact delivery generations must not bill the sweep budget"
+    );
+
+    account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
+    assert!(
+        !exists(&pool, &format!("delivery_contact_generations:{hex}")).await,
+        "the purge removes the contact generations"
+    );
+
+    redis_store::abandon_account_purge(&pool, &event, &account)
+        .await
+        .unwrap();
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&account),
+            redis_store::account_purge_vanish_at_key(&account),
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+}
+
 /// An account holding nothing but DM push-ticket state is not a fresh key
 /// either: the ticket sets are direct account state, so their vanish bills
 /// the real-deletion budget, and the purge removes them with the rest of
@@ -3358,6 +3612,148 @@ async fn the_purge_removes_every_registered_token_across_batches() {
         ],
     )
     .await;
+}
+
+/// The registration fence must outlive the deletion fetch window: a vanish
+/// fetched at the end of its window still relies on the fence to tell a
+/// restored device from residue, so a registration taken out today keeps
+/// its fence for the whole window, not just the replay horizon. A fence
+/// that expired inside the horizon made a >7-day-old restore read as
+/// pre-deletion residue to the late purge.
+#[tokio::test]
+async fn a_registration_fence_outlives_the_deletion_fetch_window() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let owner = Keys::generate();
+    let hex = owner.public_key().to_hex();
+    let token = unique_token("fence-window");
+    let window = 30 * 24 * 60 * 60u64;
+
+    let registration = EventBuilder::new(Kind::from(3079), "")
+        .custom_created_at(Timestamp::from(now_secs()))
+        .sign_with_keys(&owner)
+        .unwrap();
+    let payload: crate::crypto::TokenPayload =
+        serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
+    assert_eq!(
+        redis_store::apply_device_registration(&pool, &registration, &payload, None, window)
+            .await
+            .unwrap(),
+        redis_store::DeviceControlOutcome::Applied {
+            previous_owner: None
+        },
+        "the registration applies"
+    );
+
+    let fence_key = format!(
+        "device_registration_order:{}",
+        blake3::hash(token.as_bytes()).to_hex()
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let ttl: i64 = redis::cmd("TTL")
+        .arg(&fence_key)
+        .query_async(&mut *conn)
+        .await
+        .expect("the fence exists");
+    drop(conn);
+    assert!(
+        ttl as u64 >= window,
+        "the fence must cover the deletion fetch window ({window}s), got {ttl}s"
+    );
+
+    del(&pool, &[format!("user_tokens:{hex}"), fence_key]).await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .hdel("token_to_pubkey", &token)
+        .zrem("stale_tokens", &token)
+        .query_async::<redis::Value>(&mut *conn)
+        .await;
+}
+
+/// The restore case the deletion fetch window exists for: the account
+/// vanished weeks ago, restored more than a replay horizon ago, and the
+/// vanish is honored at the end of its fetch window. The retained fence
+/// says the device registered after the vanish, so the late purge keeps
+/// it — and, with a live endpoint surviving, the restore's
+/// timestamp-less bookkeeping too.
+#[tokio::test]
+async fn a_late_fetched_vanish_keeps_a_restore_registered_beyond_the_replay_horizon() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let owner = Keys::generate();
+    let account = owner.public_key();
+    let hex = account.to_hex();
+    let now = now_secs();
+    let vanish_at = now - 25 * 24 * 60 * 60;
+    let restored_at = now - 20 * 24 * 60 * 60;
+
+    // The restore: registered twenty days ago, five days after the vanish.
+    // The fence is seeded in the shape the device script writes — the
+    // retention the window now guarantees is what keeps it alive at this
+    // age, where the old horizon-bound fence had already expired.
+    let token = unique_token("old-restore");
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(format!("user_tokens:{hex}"), &token)
+        .hset("token_to_pubkey", &token, &hex)
+        .zadd("stale_tokens", &token, restored_at)
+        .set(
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ),
+            format!(
+                r#"{{"operation":"register","owner":"{hex}","at":"{:020}","id":"cc"}}"#,
+                restored_at
+            ),
+        )
+        .set(format!("delivery_budget:{hex}"), "1")
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed a restore older than the replay horizon");
+    drop(conn);
+
+    let summary = account_purge::purge_account(&pool, &account, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.tokens, 0,
+        "a restore older than the horizon must not read as pre-vanish residue"
+    );
+    let tokens = redis_store::get_tokens_for_pubkey(&pool, &account)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokens,
+        vec![token.clone()],
+        "the restored device survives the late-fetched vanish"
+    );
+    assert!(
+        exists(&pool, &format!("delivery_budget:{hex}")).await,
+        "a surviving endpoint keeps the restore's timestamp-less bookkeeping"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("user_tokens:{hex}"),
+            format!("delivery_budget:{hex}"),
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ),
+        ],
+    )
+    .await;
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<redis::Value> = redis::pipe()
+        .hdel("token_to_pubkey", &token)
+        .zrem("stale_tokens", &token)
+        .query_async::<redis::Value>(&mut *conn)
+        .await;
 }
 
 /// An applied empty bell list is a supported restore: it names no creators,

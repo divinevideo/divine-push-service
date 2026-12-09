@@ -1696,7 +1696,7 @@ mod tests {
             let hour = (chrono::Utc::now().timestamp().rem_euclid(86400) / 3600) as i32;
             let offset = ((12 - hour + 12).rem_euclid(24) - 12) * 60;
             let payload = serde_json::from_value(serde_json::json!({"token":device,"timezoneOffsetMinutes":offset,"directMessageRouting":true})).unwrap();
-            crate::redis_store::apply_device_registration(&pool, &registration, &payload, None)
+            crate::redis_store::apply_device_registration(&pool, &registration, &payload, None, 0)
                 .await
                 .unwrap();
             let ticket = "ab".repeat(32);
@@ -1788,7 +1788,7 @@ mod tests {
                     let moved = EventBuilder::new(Kind::from(3079), "")
                         .sign_with_keys(&other)
                         .unwrap();
-                    crate::redis_store::apply_device_registration(&pool, &moved, &payload, None)
+                    crate::redis_store::apply_device_registration(&pool, &moved, &payload, None, 0)
                         .await
                         .unwrap();
                 }

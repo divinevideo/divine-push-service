@@ -160,7 +160,10 @@ fn shared_budget_prefixes(
 }
 
 pub(crate) const CONTACT_BUDGET_PREFIX: &str = "delivery_contact_budget";
-const CONTACT_GENERATIONS_PREFIX: &str = "delivery_contact_generations";
+/// Also read by the account-purge gate's family probe, so an account whose
+/// only direct state is contact-delivery generations bills the
+/// real-deletion budget rather than the sweep budget.
+pub(crate) const CONTACT_GENERATIONS_PREFIX: &str = "delivery_contact_generations";
 const CONTACT_WINDOW_PREFIX: &str = "delivery_contact_window";
 
 /// Bounds for contact direct messages.

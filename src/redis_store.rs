@@ -455,13 +455,19 @@ pub async fn add_or_update_token_with_timezone_name(
 /// Applies signed registration state in event order, atomically across replicas.
 /// Within one author, equal timestamps prefer deregistration, then the lowest
 /// event ID within one operation. Cross-author ties retain registration arrival order.
-/// Ordering tombstones survive removal and cleanup within the replay window; their keys hash the token so
-/// deregistration does not retain the token itself or device metadata.
+/// Ordering tombstones survive removal and cleanup within their retention window
+/// — the deletion fetch window, at least the replay horizon; their keys hash the
+/// token so deregistration does not retain the token itself or device metadata.
+///
+/// `deletion_fetch_window_secs` sizes that retention; see
+/// [`apply_ordered_device_control`] for why it must cover the vanish fetch
+/// window.
 pub(crate) async fn apply_device_registration(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
     payload: &crate::crypto::TokenPayload,
     release: Option<&crate::release_eligibility::DeviceReleaseMetadata>,
+    deletion_fetch_window_secs: u64,
 ) -> Result<DeviceControlOutcome> {
     let metadata = serde_json::json!({
         "dm_routing_owner": (payload.direct_message_routing == Some(true)).then(|| event.pubkey.to_hex()),
@@ -472,16 +478,28 @@ pub(crate) async fn apply_device_registration(
         "release": release.map(serde_json::to_string).transpose()
             .map_err(|e| ServiceError::Internal(format!("Device metadata: {e}")))?,
     });
-    apply_ordered_device_control(pool, event, payload.token.trim(), Some(metadata)).await
+    apply_ordered_device_control(
+        pool,
+        event,
+        payload.token.trim(),
+        Some(metadata),
+        deletion_fetch_window_secs,
+    )
+    .await
 }
 
 /// Removes only the current owner's device, fencing delayed registrations.
+///
+/// `deletion_fetch_window_secs` sizes the registration fence's retention;
+/// see [`apply_ordered_device_control`] for why it must cover the vanish
+/// fetch window.
 pub(crate) async fn apply_device_deregistration(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
     token: &str,
+    deletion_fetch_window_secs: u64,
 ) -> Result<DeviceControlOutcome> {
-    apply_ordered_device_control(pool, event, token, None).await
+    apply_ordered_device_control(pool, event, token, None, deletion_fetch_window_secs).await
 }
 
 /// What a signed device control event did, so callers can log ownership changes.
@@ -573,6 +591,7 @@ async fn apply_ordered_device_control(
     event: &nostr_sdk::Event,
     token: &str,
     metadata: Option<serde_json::Value>,
+    deletion_fetch_window_secs: u64,
 ) -> Result<DeviceControlOutcome> {
     let now = Timestamp::now().as_secs();
     let at = event.created_at.as_secs();
@@ -581,11 +600,21 @@ async fn apply_ordered_device_control(
     if at > now.saturating_add(skew) || at < now.saturating_sub(horizon) {
         return Ok(DeviceControlOutcome::InvalidTimestamp);
     }
+    // The fence outlives the replay horizon on purpose. A kind-62 vanish is
+    // exempt from that horizon and is fetched over the much longer deletion
+    // window, so a purge honoring it can arrive long after a registration:
+    // the fence is the only per-device record of whether that registration
+    // predates the vanish (residue to remove) or postdates it (a restore to
+    // keep). Retention therefore spans the fetch window — any registration
+    // the purge could still question has its fence alive — with the replay
+    // horizon as the floor so device-event ordering keeps its guarantees
+    // when the deletion window is configured shorter or off.
+    let fence_retention_secs = deletion_fetch_window_secs.max(horizon) + skew;
     let incoming = serde_json::json!({
         // Fixed-width decimal preserves the full u64 order in Lua without f64 rounding.
         "at": format!("{:020}", event.created_at.as_secs()),
         "id": event.id.to_hex(), "owner": event.pubkey.to_hex(),
-        "now": now, "metadata": metadata, "expires_at": at + horizon + skew,
+        "now": now, "metadata": metadata, "expires_at": at + fence_retention_secs,
     });
     let mut conn = pool
         .get()
@@ -680,8 +709,11 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
 /// Part of the account-deletion purge (`account_purge`), not a device event:
 /// unlike a kind 3080 deregistration this does not touch the
 /// `device_registration_order:*` fences. Those fences keep a delayed or
-/// replayed device event fenced after the purge, and they expire on their own
-/// within the replay horizon.
+/// replayed device event fenced after the purge, and they expire on their
+/// own; their retention spans the deletion fetch window — a vanish is
+/// fetched over that much longer window and is exempt from the replay
+/// horizon — so a purge honoring a late vanish still finds the fence that
+/// says whether a device registered before or after the deletion.
 ///
 /// A token whose registration fence postdates the vanish is kept: a
 /// historical vanish fetched after the account re-registered must not delete
@@ -747,8 +779,11 @@ pub async fn remove_account_tokens(
             -- read and this script must not be deleted by a decision the race
             -- made stale. A fence stamped after the vanish marks newer state
             -- — a restore a historical vanish fetched late must not delete —
-            -- and a missing or unparseable fence means the registration
-            -- predates the replay horizon and is safe to remove. Each shared
+            -- and a missing or unparseable fence means the last device event
+            -- predates the fence retention, which spans the deletion fetch
+            -- window: every vanish whose purge could still reach this token
+            -- was published after that event, so the token is pre-deletion
+            -- residue either way. Each shared
             -- entry is still guarded by ownership, and a token removed from
             -- the set by a concurrent deregistration is a no-op here.
             local removed = 0
@@ -784,10 +819,12 @@ pub async fn remove_account_tokens(
         )
     });
 
-    // The fence lives about seven days past the registration, and a vanish
-    // older than the replay horizon never reaches this purge, so a
-    // post-vanish registration always still has one; a missing fence means
-    // the registration predates the horizon and is safe to remove.
+    // The fence's retention spans the deletion fetch window — a vanish is
+    // fetched over that window and exempt from the replay horizon — so a
+    // registration published after the vanish still has one however late
+    // the purge honoring that vanish runs; a missing fence means the last
+    // device event predates the window, and with it every vanish whose
+    // purge could still arrive, so the token is pre-deletion residue.
     let user_tokens_key = build_user_tokens_key(pubkey);
     let mut removed_total: usize = 0;
     let mut kept_total: usize = 0;
@@ -1588,7 +1625,13 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   purge and released only on a clean failure could survive a crash
 ///   mid-purge or a failed release, and once it outlived the event's fetch
 ///   windows the partial purge was never retried. Here a crash leaves the
-///   event unclaimed, so the next replay retries the idempotent purge.
+///   event unclaimed, so the next replay retries the idempotent purge. The
+///   caller sizes a vanish's claim to outlast the deletion fetch window
+///   plus the future skew: the listener keeps re-fetching that window, and
+///   a vanish stamped into the skew is never subsumed by the deletion
+///   record — its stamp sits above the record forever — so the claim is
+///   what keeps a completed purge from being re-admitted while the event
+///   can still arrive.
 /// - `account_purge:inprogress:{pubkey}` is the short-lived lock this call
 ///   takes. It keeps concurrent purges of one account from piling up — they
 ///   are idempotent, so a duplicate is only wasted keyspace work — and its
@@ -1651,21 +1694,25 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   deletions, while an account that re-registered without a device
 ///   token — through a Live Activity registration, a preference update,
 ///   or a notify list — still has state and bills the purge budget. The
-///   probe list is every direct account-scoped family, TTL'd ones
-///   included — tokens, preferences, campaign consent, the DM push-ticket
-///   sets and their permanent contact stop, the bell list and its ordering
-///   stamp, the reverse watcher index, the series bell set, Live
-///   Activities, the visit/activity keys, the delivery budgets and
-///   generations of all three delivery classes — with one shape the gate
-///   cannot see: the watcher
-///   sets of series the account *authored* are keyed by series coordinate,
-///   so an author holding nothing else has no O(1) key to probe and a
-///   pattern scan has no place in the gate's atomic script. Such an
-///   author is classified probe-empty, bills the sweep budget, and leans
-///   on the documented probe-empty tradeoff: the admitted purge's scan
-///   still reaches and removes those sets, and any series watchers a
-///   replayed pre-deletion list rebuilds during a rate-denied deferral go
-///   with the same sweep.
+///   probe list is every family with a single account-scoped key, TTL'd
+///   ones included — tokens, preferences, campaign consent, the DM
+///   push-ticket sets and their permanent contact stop, the bell list and
+///   its ordering stamp, the reverse watcher index, the series bell set,
+///   Live Activities, the visit/activity keys, and the delivery budgets
+///   and generations of all three delivery classes. The shapes the gate
+///   cannot see are the ones with no O(1) account key: the per-session
+///   activity records, work-generation markers, and per-ticket contact
+///   decision windows are pattern-keyed per session, work hash, or
+///   ticket; the account's memberships in other creators' watcher sets —
+///   and the watcher sets of series the account *authored* — are keyed by
+///   the far side of the relationship; and the mention parser's
+///   `profile_cache:{pubkey}` is written for any pubkey a mention names,
+///   so it is not evidence the account holds push state. An account
+///   holding only those is classified probe-empty, bills the sweep
+///   budget, and leans on the documented probe-empty tradeoff: the
+///   admitted purge's scans still reach and remove them, and any state a
+///   replayed pre-deletion write rebuilds during a rate-denied deferral
+///   goes with the same sweep.
 /// - `account_purge:rate` and `account_purge:sweep_rate` are two global
 ///   fixed-window counters, one budget for purges of accounts with direct
 ///   state and one for the probe-empty purges, because the per-account
@@ -1722,9 +1769,15 @@ pub async fn gate_account_purge(
         -- The probe decides which budget the purge bills, not whether it
         -- runs: the scan-swept families are reachable only through the
         -- purge's keyspace scans, so even a probe-empty account must purge.
-        -- Every direct account-scoped family is probed, TTL'd ones
-        -- included, so an account holding only visit or delivery state
-        -- still bills the real-deletion budget.
+        -- Every family with a single account-scoped key is probed, TTL'd
+        -- ones included, so an account holding only visit or delivery
+        -- state still bills the real-deletion budget. The pattern-keyed
+        -- families — per-session activity records, work generations, and
+        -- per-ticket contact decision windows — plus the mention parser's
+        -- profile cache and memberships in other accounts' watcher sets
+        -- have no O(1) account key to probe here; the purge's scans still
+        -- remove them, and an account holding only those bills the sweep
+        -- budget.
         local empty = redis.call('EXISTS', KEYS[3]) == 0
           and redis.call('EXISTS', KEYS[6]) == 0
           and redis.call('EXISTS', KEYS[7]) == 0
@@ -1745,6 +1798,7 @@ pub async fn gate_account_purge(
           and redis.call('EXISTS', KEYS[24]) == 0
           and redis.call('EXISTS', KEYS[25]) == 0
           and redis.call('EXISTS', KEYS[26]) == 0
+          and redis.call('EXISTS', KEYS[27]) == 0
         if not empty then
           write_record()
         end
@@ -1808,6 +1862,11 @@ pub async fn gate_account_purge(
         .key(format!(
             "{}:{}",
             crate::notification_delivery::CONTACT_BUDGET_PREFIX,
+            hex
+        ))
+        .key(format!(
+            "{}:{}",
+            crate::notification_delivery::CONTACT_GENERATIONS_PREFIX,
             hex
         ))
         .arg(lock_secs)

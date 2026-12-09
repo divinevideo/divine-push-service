@@ -563,6 +563,18 @@ fn default_account_deletion_window_days() -> i64 {
     30
 }
 
+impl ServiceSettings {
+    /// The account-deletion fetch window in seconds: how long a published
+    /// vanish stays fetchable by the listener's windowed backfills.
+    ///
+    /// The registration-fence retention and the vanish completion claim
+    /// are sized from this, so a vanish fetched at any point inside the
+    /// window still meets the state it needs to purge correctly.
+    pub fn account_deletion_window_secs(&self) -> u64 {
+        self.account_deletion_window_days.max(0) as u64 * 24 * 60 * 60
+    }
+}
+
 fn default_account_purge_max_per_hour() -> u64 {
     60
 }

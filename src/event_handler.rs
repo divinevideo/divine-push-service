@@ -434,6 +434,10 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
         event,
         &token_payload,
         release_metadata.as_ref(),
+        // Fence retention must cover the vanish fetch window, so a
+        // late-fetched deletion can still tell a restored device's
+        // registration from residue the registration predates.
+        state.settings.service.account_deletion_window_secs(),
     )
     .await
     {
@@ -516,7 +520,14 @@ async fn handle_deregistration(state: &AppState, event: &Event) -> Result<()> {
         return Ok(());
     }
 
-    match redis_store::apply_device_deregistration(&state.redis_pool, event, fcm_token).await? {
+    match redis_store::apply_device_deregistration(
+        &state.redis_pool,
+        event,
+        fcm_token,
+        state.settings.service.account_deletion_window_secs(),
+    )
+    .await?
+    {
         redis_store::DeviceControlOutcome::Applied {
             previous_owner: Some(_),
         } => {
@@ -626,7 +637,17 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
         return Ok(());
     }
 
-    let claim_ttl = state.settings.service.processed_event_ttl_secs;
+    // A completed vanish's claim must outlast every window that can still
+    // fetch the event: the listener re-fetches the deletion window hourly,
+    // and a vanish stamped into the future skew is never subsumed by the
+    // deletion record (its stamp sits above the record forever), so the
+    // claim is the only thing keeping a completed purge from being
+    // re-admitted while the event can still arrive. A distinct newer
+    // vanish — even one published inside the first event's future window —
+    // carries its own event id, so it is never mistaken for this replay.
+    let claim_ttl = state.settings.service.processed_event_ttl_secs.max(
+        state.settings.service.account_deletion_window_secs() + CONTROL_EVENT_FUTURE_SKEW_SECS,
+    );
     match redis_store::gate_account_purge(
         &state.redis_pool,
         &event.id,
@@ -3531,7 +3552,7 @@ mod tests {
             let event = signed(KIND_REGISTRATION, user);
             let (pool, payload) = (pool.clone(), &payload);
             async move {
-                redis_store::apply_device_registration(&pool, &event, payload, None)
+                redis_store::apply_device_registration(&pool, &event, payload, None, 0)
                     .await
                     .unwrap()
             }
@@ -3539,7 +3560,7 @@ mod tests {
         let deregister = |event: Event| {
             let (pool, token) = (pool.clone(), token.clone());
             async move {
-                redis_store::apply_device_deregistration(&pool, &event, &token)
+                redis_store::apply_device_deregistration(&pool, &event, &token, 0)
                     .await
                     .unwrap()
             }
@@ -4011,6 +4032,160 @@ mod tests {
             .query_async(&mut *conn)
             .await;
         drop(conn);
+    }
+
+    /// A vanish stamped into the allowed future skew, end to end through
+    /// the live routing: such a vanish is never subsumed by the deletion
+    /// record (its stamp sits above the record forever), so its completion
+    /// claim is sized to the deletion fetch window plus the future skew —
+    /// outlasting every fetch that can still offer the event. The hourly
+    /// refetch of the completed vanish is therefore a no-op: no second
+    /// admission bills budget, no second purge runs, and a restore
+    /// registered after the record survives it.
+    #[tokio::test]
+    async fn a_refetched_future_dated_vanish_is_a_noop_after_completion() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let settings = crate::config::Settings::new().unwrap();
+        let window_secs = settings.service.account_deletion_window_secs();
+
+        // A pre-deletion device, un-fenced, so the first purge has state to
+        // remove and the probe bills the real-deletion budget.
+        let pre_token = format!("skew-pre-vanish-{user_hex}");
+        let mut conn = pool.get().await.unwrap();
+        redis::pipe()
+            .atomic()
+            .sadd(format!("user_tokens:{user_hex}"), &pre_token)
+            .hset("token_to_pubkey", &pre_token, &user_hex)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The vanish is stamped inside the allowed future skew.
+        let now = Timestamp::now().as_secs();
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now + 200));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first purge removes the pre-deletion device"
+        );
+
+        // The completion claim outlasts the deletion fetch window: that is
+        // what keeps the hourly refetch from re-admitting the completed
+        // event while it can still arrive.
+        let mut conn = pool.get().await.unwrap();
+        let claim_ttl: i64 = redis::cmd("TTL")
+            .arg(format!("dedup:{}", vanish.id.to_hex()))
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        let real_budget: Option<i64> = redis::cmd("GET")
+            .arg("account_purge:rate")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(
+            claim_ttl as u64 >= window_secs,
+            "the vanish claim must outlast the fetch window ({window_secs}s), got {claim_ttl}s"
+        );
+        let real_budget = real_budget.unwrap_or(0);
+
+        // The restore: registered inside the event's skew band, after the
+        // record — the device script admits it as a live signer's write.
+        // Only a re-admitted purge could delete it.
+        let token = format!("skew-restore-{user_hex}");
+        let registration = EventBuilder::new(Kind::from(KIND_REGISTRATION), "")
+            .custom_created_at(Timestamp::from(now + 150))
+            .sign_with_keys(&user)
+            .unwrap();
+        let payload: crate::crypto::TokenPayload =
+            serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
+        assert_eq!(
+            redis_store::apply_device_registration(&pool, &registration, &payload, None, 0)
+                .await
+                .unwrap(),
+            redis_store::DeviceControlOutcome::Applied {
+                previous_owner: None
+            },
+            "a registration published after the record applies"
+        );
+
+        // The hourly refetch offers the same event again, claim standing —
+        // exactly what the listener does until the event ages out of the
+        // fetch window.
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let tokens = redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokens,
+            vec![token.clone()],
+            "the restore survives the refetch because no second purge can run"
+        );
+        let mut conn = pool.get().await.unwrap();
+        let budget_after: Option<i64> = redis::cmd("GET")
+            .arg("account_purge:rate")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            budget_after,
+            Some(real_budget),
+            "the suppressed refetch admits nothing and bills no budget"
+        );
+        assert!(
+            key_exists(&pool, &format!("dedup:{}", vanish.id.to_hex())).await,
+            "the completed vanish's claim still stands"
+        );
+
+        // Leave nothing behind: the shared budget counters, the recorded
+        // instants, and the restore's own device state.
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<redis::Value> = redis::pipe()
+            .atomic()
+            .hdel("token_to_pubkey", &token)
+            .zrem("stale_tokens", &token)
+            .del(format!("user_tokens:{user_hex}"))
+            .del(format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ))
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(redis_store::account_purge_vanish_at_key(&user.public_key()))
+            .del("account_purge:rate")
+            .query_async(&mut *conn)
+            .await;
     }
 
     /// The replay scenario end to end, through the live routing: the account's
@@ -5710,7 +5885,7 @@ mod tests {
             install_channel: None,
             app_version: None,
         };
-        let outcome = redis_store::apply_device_registration(&pool, &restore, &payload, None)
+        let outcome = redis_store::apply_device_registration(&pool, &restore, &payload, None, 0)
             .await
             .unwrap();
         assert!(
@@ -5884,7 +6059,7 @@ mod tests {
             install_channel: None,
             app_version: None,
         };
-        let outcome = redis_store::apply_device_registration(&pool, &raced, &payload, None)
+        let outcome = redis_store::apply_device_registration(&pool, &raced, &payload, None, 0)
             .await
             .unwrap();
         assert!(
@@ -5905,7 +6080,7 @@ mod tests {
             .custom_created_at(Timestamp::from(now + 50))
             .sign_with_keys(&user)
             .unwrap();
-        let outcome = redis_store::apply_device_registration(&pool, &restored, &payload, None)
+        let outcome = redis_store::apply_device_registration(&pool, &restored, &payload, None, 0)
             .await
             .unwrap();
         assert!(
@@ -6487,7 +6662,12 @@ mod tests {
             .query_async(&mut *conn)
             .await
             .unwrap();
-        assert_eq!(expiry, (now - 60 + 7 * 86400 + 300) as i64);
+        // The fence must outlive the deletion fetch window — a vanish is
+        // fetched over that much longer window and exempt from the replay
+        // horizon — not just the horizon itself.
+        let window_secs = state.settings.service.account_deletion_window_secs();
+        let skew = crate::event_handler::CONTROL_EVENT_FUTURE_SKEW_SECS;
+        assert_eq!(expiry, (now - 60 + window_secs + skew) as i64);
     }
 
     #[tokio::test]
@@ -8535,7 +8715,7 @@ mod tests {
         let payload = serde_json::from_value(serde_json::json!({
             "token": token, "timezoneOffsetMinutes": timezone_offset_minutes, "directMessageRouting": true
         })).unwrap();
-        redis_store::apply_device_registration(pool, &registration, &payload, None).await?;
+        redis_store::apply_device_registration(pool, &registration, &payload, None, 0).await?;
         preferences::set_user_preferences(
             pool,
             &user.public_key().to_hex(),

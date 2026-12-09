@@ -449,9 +449,13 @@ every account-scoped record it holds for that pubkey:
   is keyed per account and repopulated from relay data.
 
 Kept on purpose: the per-event processing claims (`dedup:<event id>`, which
-name no account and expire within the replay horizon), the per-token ordering
-fences (they keep a replayed device event fenced after the purge and expire
-the same way), the Live Activity tombstones (replay protection, expiring with
+name no account and expire within the replay horizon — a vanish's own
+completion claim lasts the deletion fetch window instead, so a completed
+vanish cannot be re-admitted while the listener can still fetch it), the
+per-token ordering fences (they keep a replayed device event fenced after the
+purge; their retention spans the deletion fetch window, so a vanish fetched
+late still finds the fence that says whether a device registered before or
+after the deletion), the Live Activity tombstones (replay protection, expiring with
 the activity's window), the activity-token bindings of activities that ended
 before the purge (the purge cannot name them, and deleting a binding at end
 time would free a still-secret token for another signer; they expire with the
@@ -498,7 +502,12 @@ removed.
   and enqueueing indefinitely.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
-  that did not complete, while a completed purge stays suppressed. Passing the
+  that did not complete, while a completed purge stays suppressed. For a
+  vanish the claim lasts the deletion fetch window plus the future skew — a
+  vanish stamped into the skew is never subsumed by the deletion record (its
+  stamp sits above the record forever), so the claim is what keeps a
+  completed purge from being re-admitted while the event can still arrive.
+  Passing the
   stale check SHOULD record the deletion durably before the purge's walk, so a
   delayed or replayed pre-deletion write cannot rebuild state while the
   event's own claim or retry window suppresses the only purge replay. The

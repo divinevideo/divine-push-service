@@ -49,12 +49,20 @@
 //! Deliberately kept, with the reason:
 //!
 //! - `dedup:{event-id}` processing claims. They are event-scoped replay
-//!   suppression, name no account, and expire within the replay horizon. The
+//!   suppression, name no account, and expire within the replay horizon —
+//!   except a vanish's own completion claim, which the handler holds for the
+//!   deletion fetch window plus the future skew: a vanish stamped into the
+//!   skew is never subsumed by the deletion record, so its claim is the
+//!   only thing keeping a completed purge from being re-admitted while the
+//!   listener can still fetch the event. The
 //!   per-recipient claims with the account as recipient are removed, as are
 //!   the author-side coordinate claims; only the bare per-event claims stay.
 //! - `device_registration_order:{token-hash}` fences. They fence delayed or
-//!   replayed device events after the purge and expire within the replay
-//!   horizon.
+//!   replayed device events after the purge, and their retention spans the
+//!   deletion fetch window (the replay horizon at minimum): a vanish is
+//!   fetched over that window and exempt from the horizon, so a purge
+//!   honoring one still finds the fence that says whether a device
+//!   registered before or after the deletion.
 //! - The Live Activity tombstone hashes. Ending an activity keeps
 //!   `state = ended` (with the owner pubkey, no tokens) until
 //!   `windowEndsAt` + 30 minutes, so a replayed `active` registration cannot
@@ -172,7 +180,9 @@ pub struct PurgeSummary {
 /// Removes every account-scoped key the push service holds for `pubkey`.
 ///
 /// `vanish_created_at` is the publication instant of the vanish event being
-/// honored. Each stateful family keeps the instant of the write that last
+/// honored. A completed vanish's `dedup` claim outlasts the deletion fetch
+/// window — see the module docs — so this purge runs once per deletion.
+/// Each stateful family keeps the instant of the write that last
 /// applied it — the registration fence for tokens, the preference version,
 /// the bell list's ordering stamp, the Live Activity's `last_at` — and a
 /// family whose stored instant postdates the vanish is *newer* state: a
