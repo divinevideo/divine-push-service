@@ -1226,8 +1226,12 @@ pub async fn has_notify_watchers(pool: &RedisPool, pubkey: &PublicKey) -> Result
 /// so a bounded record would let a replay rebuild the deleted account's
 /// subscriptions after expiry — and a key the account asked to forget must
 /// not retain the raw identifier indefinitely. The preimage-resistant hash
-/// keeps the record unlinkable without already knowing the pubkey, the same
-/// convention the device ordering fences use.
+/// keeps the never-expiring record from working as a directory of deleted
+/// accounts, which is enumeration resistance, not anonymity: anyone who
+/// already has the pubkey can hash it and confirm the record is theirs. That
+/// is fine, because the record reveals nothing the vanish does not — the
+/// NIP-62 request is a public event signed by the account's own key and
+/// already names it. The same convention the device ordering fences use.
 pub fn account_purge_tombstone_key(pubkey: &PublicKey) -> String {
     account_purge_tombstone_key_hex(&pubkey.to_hex())
 }
@@ -1466,8 +1470,9 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   or a notify list — still has state and bills the purge budget. The
 ///   probe list is every direct account-scoped family, TTL'd ones
 ///   included — tokens, preferences, campaign consent, the bell list and
-///   its ordering stamp, the reverse watcher index, Live Activities, the
-///   visit/activity keys, and the delivery budgets and generations.
+///   its ordering stamp, the reverse watcher index, the series bell set,
+///   Live Activities, the visit/activity keys, and the delivery budgets
+///   and generations.
 /// - `account_purge:rate` and `account_purge:sweep_rate` are two global
 ///   fixed-window counters, one budget for purges of accounts with direct
 ///   state and one for the probe-empty purges, because the per-account
@@ -1542,6 +1547,7 @@ pub async fn gate_account_purge(
           and redis.call('EXISTS', KEYS[17]) == 0
           and redis.call('EXISTS', KEYS[18]) == 0
           and redis.call('EXISTS', KEYS[19]) == 0
+          and redis.call('EXISTS', KEYS[22]) == 0
         if not empty then
           write_record()
         end
@@ -1598,6 +1604,7 @@ pub async fn gate_account_purge(
         .key(build_author_video_claims_key(pubkey))
         .key(ACCOUNT_PURGE_SWEEP_RATE_KEY)
         .key(account_purge_vanish_at_key(pubkey))
+        .key(build_notify_series_subs_key(pubkey))
         .arg(lock_secs)
         .arg(claim_secs)
         .arg(event_id.to_hex())
@@ -2380,6 +2387,32 @@ fn build_notify_watchers_key(creator: &PublicKey) -> String {
     format!("{}{}", NOTIFY_WATCHERS_PREFIX, creator.to_hex())
 }
 
+/// Forward index for series bells: the canonical `30005:<creator>:<d-tag>`
+/// coordinates this subscriber has belled, the `a`-tag counterpart of
+/// [`build_notify_subs_key`]'s `p`-tag set. One replaceable kind 30000
+/// `d=notify` list carries both tag kinds, so both sets are applied at once
+/// and the account purge removes them together under the same
+/// ordering-stamp restore guard.
+fn build_notify_series_subs_key(subscriber: &PublicKey) -> String {
+    format!("notify_series_subs:{}", subscriber.to_hex())
+}
+
+/// Prefix of the series reverse index: one subscriber set per belled series,
+/// keyed by the canonical `30005:<creator>:<d-tag>` coordinate the forward
+/// set holds as a member. Kept as a prefix (not a built key) because the
+/// Lua scripts below compose watcher keys from it.
+const NOTIFY_SERIES_WATCHERS_PREFIX: &str = "notify_series_watchers:";
+
+/// Every series watcher set for a series `pubkey_hex` authored — the
+/// account as a series *creator*, the series analogue of
+/// `notify_watchers:{pubkey}`. No forward set of the account names these
+/// keys, so the account-deletion purge reaches them by pattern: a hex
+/// pubkey is fixed-length and carries no `:`, so the pattern cannot reach
+/// another creator's series.
+fn authored_series_watchers_pattern(pubkey_hex: &str) -> String {
+    format!("{NOTIFY_SERIES_WATCHERS_PREFIX}30005:{pubkey_hex}:*")
+}
+
 /// Rate-limit window marker for one (subscriber, creator) pair.
 pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> String {
     format!("notify_rate:{}:{}", subscriber.to_hex(), creator.to_hex())
@@ -2630,8 +2663,23 @@ pub async fn replace_notify_subscriptions(
     Ok(applied == 1)
 }
 
+/// What [`remove_notify_subscriptions`] removed, and what survived.
+#[derive(Debug)]
+pub struct NotifySubscriptionRemoval {
+    /// Keys and reverse-index memberships actually removed, creator bells
+    /// and series bells together.
+    pub removed: u64,
+    /// Whether any series watcher set the account authored still holds
+    /// members after the sweep. Survivors are subscribers whose bell lists
+    /// postdate the vanish, so the account is a restored series creator
+    /// with a live audience — the series counterpart of what
+    /// [`has_notify_watchers`] reports for creator bells, which the purge
+    /// reads to preserve a restored author's delivery claims.
+    pub authored_series_watchers_remain: bool,
+}
+
 /// Removes an account's bell subscriptions, every reverse-index entry, and
-/// the account's own watcher set.
+/// the account's own watcher set — for creators and for series alike.
 ///
 /// Part of the account-deletion purge. `notify_subs:{subscriber}` is the only
 /// record of which `notify_watchers:{creator}` sets hold this subscriber (see
@@ -2639,6 +2687,14 @@ pub async fn replace_notify_subscriptions(
 /// deleting it first would strand the memberships and the account would keep
 /// receiving pushes for creators it no longer follows — or, once its tokens
 /// are gone, leave those memberships behind for nothing.
+///
+/// The series bells are the same relation one tag kind deeper:
+/// `notify_series_subs:{subscriber}` holds the canonical
+/// `30005:<creator>:<d-tag>` coordinates the account belled, and each
+/// coordinate names a `notify_series_watchers:{coordinate}` set holding this
+/// subscriber. Both come from the same replaceable list as the `p` tags, so
+/// both are removed under the same ordering-stamp restore guard, reverse
+/// index first.
 ///
 /// `notify_watchers:{subscriber}` — the deleted account as a *creator* — is
 /// emptied of its pre-deletion audience: no new-post delivery can read the
@@ -2653,32 +2709,62 @@ pub async fn replace_notify_subscriptions(
 /// introduction and goes); Redis drops the set itself once the last member
 /// leaves.
 ///
+/// The watcher sets of series the account *authored* are swept with the same
+/// member rule: each is keyed by its series coordinate rather than by the
+/// account, so no forward set of the account names them and the caller's
+/// pattern scan (`notify_series_watchers:30005:{pubkey}:*`) finds them
+/// before the script runs. A survivor there — a subscriber whose current
+/// list postdates the vanish — marks a restored series creator with a live
+/// audience, and is reported back so the purge can preserve the account's
+/// author-side delivery claims exactly as surviving `notify_watchers`
+/// members do.
+///
 /// The account's own bell list is guarded the same way: a list whose
 /// ordering stamp postdates the vanish is a restore, and its forward set,
-/// its reverse-index memberships and its stamp all stay.
+/// its reverse-index memberships, its series bells and its stamp all stay.
 ///
 /// New-post rate markers are swept by pattern afterwards: the script can
 /// only name creators still on the forward set, and a marker left from a
 /// creator the subscriber unbelled before the purge would otherwise ride out
-/// its own TTL as one more per-pubkey key the purge missed.
+/// its own TTL as one more per-pubkey key the purge missed. A series bell
+/// rate-limits through the same per-(subscriber, creator) marker — the
+/// coordinate's creator — so the same sweep covers it.
 ///
 /// The read and the removal are one Lua script: a kind-30000 replacement
 /// landing between a plain `SMEMBERS` and a pipeline could add creators
 /// after the read whose `notify_watchers` memberships then survive the
-/// `DEL notify_subs` with no forward index left to name them. As with
-/// `replace_notify_subscriptions`, the script writes `notify_watchers:*` and
+/// `DEL notify_subs` with no forward index left to name them. The series
+/// watcher sets the account authored arrive from the caller's scan, so one
+/// a concurrent list apply creates is missed by this run — but the deletion
+/// record keeps pre-vanish lists from re-adding members while the purge
+/// runs, and the next purge's scan reaches whatever a post-record apply
+/// legitimately kept. As with `replace_notify_subscriptions`, the script
+/// writes `notify_watchers:*`, `notify_series_watchers:*` and
 /// `notify_subs_ts:*` keys that are not declared in `KEYS`, so it is not
 /// Redis Cluster safe; this deployment uses a single Redis instance.
 ///
-/// Returns the number of keys and reverse-index memberships actually removed.
+/// Returns what the removal deleted, and whether any authored series
+/// watcher set survived the sweep.
 pub async fn remove_notify_subscriptions(
     pool: &RedisPool,
     subscriber: &PublicKey,
     vanish_created_at: u64,
-) -> Result<u64> {
+) -> Result<NotifySubscriptionRemoval> {
     static REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
         Script::new(
             r#"
+            -- A bell list's ordering stamp is `created_at:event_id`, with a
+            -- bare timestamp left by an earlier build; only the timestamp
+            -- matters here, as the instant of the last list apply.
+            local function applied_at(stamp)
+              if not stamp then return nil end
+              local sep = string.find(stamp, ':')
+              if sep then
+                return tonumber(stamp:sub(1, sep - 1))
+              end
+              return tonumber(stamp)
+            end
+
             -- The subscriber's own bell list is dated by its ordering
             -- stamp, and a list applied after the vanish is newer state: a
             -- historical vanish fetched after the account re-registered
@@ -2690,17 +2776,9 @@ pub async fn remove_notify_subscriptions(
             -- are older state and safe to remove.
             local own_stamp = redis.call('GET', KEYS[2])
             local own_list_is_newer = false
-            if own_stamp then
-              local sep = string.find(own_stamp, ':')
-              local applied_at
-              if sep then
-                applied_at = tonumber(own_stamp:sub(1, sep - 1))
-              else
-                applied_at = tonumber(own_stamp)
-              end
-              if applied_at and applied_at > tonumber(ARGV[4]) then
-                own_list_is_newer = true
-              end
+            local own_applied_at = applied_at(own_stamp)
+            if own_applied_at and own_applied_at > tonumber(ARGV[4]) then
+              own_list_is_newer = true
             end
             local removed = 0
             if not own_list_is_newer then
@@ -2709,7 +2787,17 @@ pub async fn remove_notify_subscriptions(
                 removed = removed + redis.call('SREM', ARGV[2] .. creator, ARGV[1])
                 redis.call('DEL', ARGV[3] .. ARGV[1] .. ':' .. creator)
               end
-              removed = removed + redis.call('DEL', KEYS[1], KEYS[2])
+              -- The series bells ride the same replaceable list, so the
+              -- same restore guard covers them: the forward set names the
+              -- belled series coordinates, each of which keys a watcher
+              -- set holding this subscriber. Reverse index first, then
+              -- both forward sets and the stamp together, for the same
+              -- half-applied-script reasons as the creator walk above.
+              local series = redis.call('SMEMBERS', KEYS[3])
+              for _, coordinate in ipairs(series) do
+                removed = removed + redis.call('SREM', ARGV[6] .. coordinate, ARGV[1])
+              end
+              removed = removed + redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
             end
             -- The account's watcher set — the account as a creator — holds
             -- other accounts' bell choices, so the pre-deletion audience
@@ -2723,42 +2811,68 @@ pub async fn remove_notify_subscriptions(
             -- Redis drops the set once the last member leaves.
             local watchers = redis.call('SMEMBERS', ARGV[2] .. ARGV[1])
             for _, watcher in ipairs(watchers) do
-              local stamp = redis.call('GET', ARGV[5] .. watcher)
-              local keep = false
-              if stamp then
-                local sep = string.find(stamp, ':')
-                local applied_at
-                if sep then
-                  applied_at = tonumber(stamp:sub(1, sep - 1))
-                else
-                  applied_at = tonumber(stamp)
-                end
-                if applied_at and applied_at > tonumber(ARGV[4]) then
-                  keep = true
-                end
-              end
-              if not keep then
+              local at = applied_at(redis.call('GET', ARGV[5] .. watcher))
+              if not (at and at > tonumber(ARGV[4])) then
                 removed = removed + redis.call('SREM', ARGV[2] .. ARGV[1], watcher)
               end
             end
-            return removed
+            -- The watcher sets of series the account authored, from the
+            -- caller's pattern scan: the same member rule as the creator
+            -- set above — keep a subscriber whose current list postdates
+            -- the vanish (they belled the restored account's series),
+            -- remove the pre-deletion audience — and report whether
+            -- anything survived, so the caller can treat a live audience
+            -- on the account's series as a restore, exactly like the
+            -- surviving `notify_watchers` members above.
+            local series_watchers_remain = 0
+            for i = 7, #ARGV do
+              local series_key = ARGV[i]
+              local series_watchers = redis.call('SMEMBERS', series_key)
+              for _, watcher in ipairs(series_watchers) do
+                local at = applied_at(redis.call('GET', ARGV[5] .. watcher))
+                if not (at and at > tonumber(ARGV[4])) then
+                  removed = removed + redis.call('SREM', series_key, watcher)
+                end
+              end
+              if redis.call('SCARD', series_key) > 0 then
+                series_watchers_remain = 1
+              end
+            end
+            return {removed, series_watchers_remain}
             "#,
         )
     });
+
+    // The series the account authored have no forward set naming their
+    // watcher sets — each key holds the series coordinate, not the account —
+    // so one bounded pattern scan finds them before the script runs.
+    let authored_series_keys = scan_keys_matching(
+        pool,
+        &authored_series_watchers_pattern(&subscriber.to_hex()),
+    )
+    .await?;
 
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
-    let removed: i64 = REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT
+    let mut invocation = REMOVE_NOTIFY_SUBSCRIPTIONS_SCRIPT.prepare_invoke();
+    invocation
         .key(build_notify_subs_key(subscriber))
         .key(build_notify_subs_ts_key(subscriber))
+        .key(build_notify_series_subs_key(subscriber))
         .arg(subscriber.to_hex())
         .arg(NOTIFY_WATCHERS_PREFIX)
         .arg("notify_rate:")
         .arg(vanish_created_at)
         .arg("notify_subs_ts:")
+        .arg(NOTIFY_SERIES_WATCHERS_PREFIX);
+    for series_key in &authored_series_keys {
+        invocation.arg(series_key);
+    }
+
+    let (removed, series_watchers_remain): (i64, i64) = invocation
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
@@ -2781,7 +2895,10 @@ pub async fn remove_notify_subscriptions(
         swept = deleted.max(0) as u64;
     }
 
-    Ok((removed.max(0) as u64) + swept)
+    Ok(NotifySubscriptionRemoval {
+        removed: (removed.max(0) as u64) + swept,
+        authored_series_watchers_remain: series_watchers_remain != 0,
+    })
 }
 
 /// Read every subscriber watching `creator` in one `SMEMBERS`.

@@ -143,6 +143,7 @@ fn owner_keys(pubkey: &PublicKey) -> Vec<String> {
         format!("notify_subs:{hex}"),
         format!("notify_subs_ts:{hex}"),
         format!("notify_watchers:{hex}"),
+        format!("notify_series_subs:{hex}"),
         format!("coalesce:emitted:{hex}"),
         format!("coalesce:throttle:{hex}"),
         format!("account_purge:inprogress:{hex}"),
@@ -211,6 +212,26 @@ async fn seed_account(
         .sadd(format!("notify_watchers:{}", creator.to_hex()), &hex)
         .set(format!("notify_rate:{hex}:{}", creator.to_hex()), "1")
         .sadd(format!("notify_watchers:{hex}"), watcher.to_hex())
+        // Series bells: the account belled one of the creator's series, and
+        // authored a series of its own with `watcher` subscribed — the
+        // three shapes `notify_series_*` stores, seeded directly because
+        // their writer rides the notify-list apply.
+        .sadd(
+            format!("notify_series_subs:{hex}"),
+            format!("30005:{}:d-series", creator.to_hex()),
+        )
+        .sadd(
+            format!("notify_series_watchers:30005:{}:d-series", creator.to_hex()),
+            &hex,
+        )
+        .sadd(
+            format!("notify_series_watchers:30005:{}:d-series", creator.to_hex()),
+            watcher.to_hex(),
+        )
+        .sadd(
+            format!("notify_series_watchers:30005:{hex}:d-own"),
+            watcher.to_hex(),
+        )
         .zadd(format!("coalesce:emitted:{hex}"), "e-1", now_secs())
         .hset(format!("coalesce:throttle:{hex}"), "tokens", "1")
         .hset(format!("coalesce:g:{group_id}"), "owner", &hex)
@@ -273,6 +294,11 @@ async fn seed_account(
     keys.push(format!("notification_work_generation:{hex}:workhash"));
     keys.push(format!("notify_watchers:{}", creator.to_hex()));
     keys.push(format!("notify_rate:{hex}:{}", creator.to_hex()));
+    keys.push(format!(
+        "notify_series_watchers:30005:{}:d-series",
+        creator.to_hex()
+    ));
+    keys.push(format!("notify_series_watchers:30005:{hex}:d-own"));
     keys.push(format!("coalesce:g:{group_id}"));
     keys.push(format!("coalesce:hll:{group_id}"));
     keys.push(format!("coalesce:disp:{event_id_hex}:{hex}"));
@@ -419,6 +445,10 @@ async fn purge_removes_every_account_scoped_family() {
         summary.profile_cache, 1,
         "the mention-parser's cached profile must be deleted"
     );
+    assert!(
+        summary.subscriptions >= 7,
+        "the bell and series-bell keys and memberships must be removed: {summary:?}"
+    );
 
     let hex = deleted.to_hex();
     // Tokens and per-device state.
@@ -439,6 +469,8 @@ async fn purge_removes_every_account_scoped_family() {
         format!("notify_subs:{hex}"),
         format!("notify_subs_ts:{hex}"),
         format!("notify_watchers:{hex}"),
+        format!("notify_series_subs:{hex}"),
+        format!("notify_series_watchers:30005:{hex}:d-own"),
         format!("notify_rate:{hex}:{}", creator.to_hex()),
         format!("coalesce:emitted:{hex}"),
         format!("coalesce:throttle:{hex}"),
@@ -478,6 +510,31 @@ async fn purge_removes_every_account_scoped_family() {
         .unwrap();
     assert_eq!(is_watcher, 0, "reverse-index membership must be removed");
     drop(conn);
+    // The series bells went with the bell list: the account's series
+    // forward set, its membership in the creator's series watcher set, and
+    // the watcher set of the series it authored. Another subscriber of the
+    // same series keeps its membership.
+    let series_coordinate = format!("30005:{}:d-series", creator.to_hex());
+    let mut conn = pool.get().await.expect("redis connection");
+    let (user_series_member, watcher_series_member): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_watchers:{series_coordinate}"), &hex)
+        .sismember(
+            format!("notify_series_watchers:{series_coordinate}"),
+            watcher.to_hex(),
+        )
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        user_series_member, 0,
+        "the deleted account's series watcher membership must be removed"
+    );
+    assert_eq!(
+        watcher_series_member, 1,
+        "another subscriber's series membership must survive the purge"
+    );
     let group_id = format!("activity:{hex}:t-1:b-1");
     assert_eq!(zscore(&pool, "coalesce:due", &group_id).await, None);
     assert_eq!(zscore(&pool, "coalesce:leases", &group_id).await, None);
@@ -1828,6 +1885,522 @@ async fn a_late_fetched_vanish_keeps_followers_who_rebelled_the_restore() {
             format!("notify_subs_ts:{}", rebel.to_hex()),
             format!("notify_subs:{}", stale_follower.to_hex()),
             format!("notify_subs_ts:{}", stale_follower.to_hex()),
+        ],
+    )
+    .await;
+}
+
+/// A series bell is three Redis shapes at once — the subscriber's series
+/// forward set, its membership in each belled series' watcher set, and, for
+/// an author, the watcher sets of the series the account created. The purge
+/// must take all three without touching any other subscriber's bells, and
+/// the per-(subscriber, creator) rate marker a series bell shares with a
+/// creator bell goes with them.
+#[tokio::test]
+async fn the_purge_removes_series_bells_in_every_index() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let user = Keys::generate().public_key();
+    let hex = user.to_hex();
+    let creator = Keys::generate().public_key();
+    let other = Keys::generate().public_key();
+    let coordinate_a = format!("30005:{}:d-story", creator.to_hex());
+    let coordinate_b = format!("30005:{}:d-clip", creator.to_hex());
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .set(format!("notify_subs_ts:{hex}"), "1:abc")
+        .sadd(format!("notify_series_subs:{hex}"), &coordinate_a)
+        .sadd(format!("notify_series_subs:{hex}"), &coordinate_b)
+        .sadd(
+            format!("notify_series_subs:{}", other.to_hex()),
+            &coordinate_a,
+        )
+        .sadd(format!("notify_series_watchers:{coordinate_a}"), &hex)
+        .sadd(
+            format!("notify_series_watchers:{coordinate_a}"),
+            other.to_hex(),
+        )
+        .sadd(format!("notify_series_watchers:{coordinate_b}"), &hex)
+        .set(format!("notify_rate:{hex}:{}", creator.to_hex()), "active")
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed series bells");
+    drop(conn);
+
+    account_purge::purge_account(&pool, &user, u64::MAX)
+        .await
+        .unwrap();
+
+    assert!(
+        !exists(&pool, &format!("notify_series_subs:{hex}")).await,
+        "the purge removes the series forward set"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_series_watchers:{coordinate_b}")).await,
+        "a watcher set only the deleted account held disappears with its membership"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_rate:{hex}:{}", creator.to_hex())).await,
+        "the rate marker a series bell shares with the creator bell is swept"
+    );
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (user_membership, other_membership, other_forward_set): (i64, i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_watchers:{coordinate_a}"), &hex)
+        .sismember(
+            format!("notify_series_watchers:{coordinate_a}"),
+            other.to_hex(),
+        )
+        .exists(format!("notify_series_subs:{}", other.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        user_membership, 0,
+        "the deleted account's membership in another creator's series watcher set must go"
+    );
+    assert_eq!(
+        other_membership, 1,
+        "another subscriber's membership in the same series must survive"
+    );
+    assert_eq!(
+        other_forward_set, 1,
+        "another subscriber's series forward set must survive"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("notify_series_watchers:{coordinate_a}"),
+            format!("notify_series_subs:{}", other.to_hex()),
+        ],
+    )
+    .await;
+}
+
+/// A historical vanish fetched after the account re-registered must not
+/// delete the subscribers who re-belled a series of the restored account:
+/// each membership in a series watcher set the account authored is dated by
+/// the subscriber's own list stamp, exactly like `notify_watchers` members.
+#[tokio::test]
+async fn a_late_fetched_vanish_keeps_subscribers_who_rebelled_a_series() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let author = Keys::generate().public_key();
+    let author_hex = author.to_hex();
+    let rebel = Keys::generate().public_key();
+    let stale = Keys::generate().public_key();
+    let vanish_at = now_secs() - 100;
+    let coordinate = format!("30005:{author_hex}:d-story");
+
+    // Real (empty) list applies put an ordering stamp on each subscriber;
+    // the series watcher memberships are seeded the way the series-bell
+    // apply writes them.
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &rebel,
+            &[],
+            now_secs(),
+            &test_event_id(91)
+        )
+        .await
+        .unwrap(),
+        "the post-vanish list must apply while no deletion record stands"
+    );
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &stale,
+            &[],
+            now_secs() - 500,
+            &test_event_id(92),
+        )
+        .await
+        .unwrap(),
+        "the pre-vanish list must apply while no deletion record stands"
+    );
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(
+            format!("notify_series_watchers:{coordinate}"),
+            rebel.to_hex(),
+        )
+        .sadd(
+            format!("notify_series_watchers:{coordinate}"),
+            stale.to_hex(),
+        )
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed series watchers");
+    drop(conn);
+
+    account_purge::purge_account(&pool, &author, vanish_at)
+        .await
+        .unwrap();
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (rebel_member, stale_member): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(
+            format!("notify_series_watchers:{coordinate}"),
+            rebel.to_hex(),
+        )
+        .sismember(
+            format!("notify_series_watchers:{coordinate}"),
+            stale.to_hex(),
+        )
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        rebel_member, 1,
+        "a subscriber whose list postdates the vanish keeps the series bell"
+    );
+    assert_eq!(
+        stale_member, 0,
+        "a subscriber whose list predates the vanish is removed with the pre-deletion audience"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("notify_series_watchers:{coordinate}"),
+            format!("notify_subs:{}", rebel.to_hex()),
+            format!("notify_subs_ts:{}", rebel.to_hex()),
+            format!("notify_subs:{}", stale.to_hex()),
+            format!("notify_subs_ts:{}", stale.to_hex()),
+        ],
+    )
+    .await;
+}
+
+/// A restored list keeps its series bells: the series forward set rides the
+/// same replaceable list and the same ordering stamp as the creator bells,
+/// so a historical vanish fetched late must leave both untouched.
+#[tokio::test]
+async fn a_restored_list_keeps_its_series_bells() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let user = Keys::generate().public_key();
+    let hex = user.to_hex();
+    let creator = Keys::generate().public_key();
+    let coordinate = format!("30005:{}:d-story", creator.to_hex());
+    let vanish_at = now_secs() - 100;
+
+    assert!(
+        redis_store::replace_notify_subscriptions(
+            &pool,
+            &user,
+            &[creator],
+            now_secs(),
+            &test_event_id(95),
+        )
+        .await
+        .unwrap(),
+        "the post-vanish list must apply while no deletion record stands"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(format!("notify_series_subs:{hex}"), &coordinate)
+        .sadd(format!("notify_series_watchers:{coordinate}"), &hex)
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed series bells");
+    drop(conn);
+
+    account_purge::purge_account(&pool, &user, vanish_at)
+        .await
+        .unwrap();
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let (forward_set, membership, stamp): (i64, i64, i64) = redis::pipe()
+        .atomic()
+        .exists(format!("notify_series_subs:{hex}"))
+        .sismember(format!("notify_series_watchers:{coordinate}"), &hex)
+        .exists(format!("notify_subs_ts:{hex}"))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        forward_set, 1,
+        "a restored list keeps its series forward set"
+    );
+    assert_eq!(
+        membership, 1,
+        "a restored list keeps its series watcher memberships"
+    );
+    assert_eq!(stamp, 1, "a restored list keeps its ordering stamp");
+
+    del(
+        &pool,
+        &[
+            format!("notify_subs:{hex}"),
+            format!("notify_subs_ts:{hex}"),
+            format!("notify_series_subs:{hex}"),
+            format!("notify_series_watchers:{coordinate}"),
+            format!("notify_watchers:{}", creator.to_hex()),
+        ],
+    )
+    .await;
+}
+
+/// A surviving audience on the account's series — subscribers whose bell
+/// lists postdate the vanish — marks a restored series creator exactly the
+/// way surviving `notify_watchers` members mark a restored creator, so the
+/// author-side delivery claims must be preserved: the legacy
+/// `SCAN dedup:*` fallback must not run for them, while an author whose
+/// series audience predates the vanish is swept in full.
+#[tokio::test]
+async fn surviving_series_watchers_preserve_an_authors_delivery_claims() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let restored = Keys::generate().public_key();
+    let swept = Keys::generate().public_key();
+    let rebel = Keys::generate().public_key();
+    let stale = Keys::generate().public_key();
+    let filler = Keys::generate().public_key();
+    let vanish_at = now_secs() - 100;
+
+    // Both authors hold the same direct state: a pre-vanish bell, an indexed
+    // pre-vanish author claim, and an unindexed legacy claim only the
+    // `SCAN dedup:*` fallback can find.
+    for (author, tag) in [(&restored, "restored"), (&swept, "swept")] {
+        let author_hex = author.to_hex();
+        assert!(
+            redis_store::replace_notify_subscriptions(
+                &pool,
+                author,
+                &[filler],
+                now_secs() - 500,
+                &test_event_id(96),
+            )
+            .await
+            .unwrap(),
+            "the pre-vanish bell list must apply while no deletion record stands"
+        );
+        let indexed_claim = format!(
+            "dedup:34236:newPost:{author_hex}:d-{tag}:{}",
+            rebel.to_hex()
+        );
+        redis_store::record_video_coordinate_claim(
+            &pool,
+            author,
+            &indexed_claim,
+            vanish_at - 10,
+            3600,
+        )
+        .await
+        .unwrap();
+        set_exists(
+            &pool,
+            &format!(
+                "dedup:34236:newPost:{author_hex}:d-{tag}-legacy:{}",
+                rebel.to_hex()
+            ),
+        )
+        .await;
+    }
+
+    // The restored author's series still has an audience whose bell list
+    // postdates the vanish; the swept author's series does not.
+    assert!(redis_store::replace_notify_subscriptions(
+        &pool,
+        &rebel,
+        &[],
+        now_secs(),
+        &test_event_id(97)
+    )
+    .await
+    .unwrap());
+    assert!(redis_store::replace_notify_subscriptions(
+        &pool,
+        &stale,
+        &[],
+        now_secs() - 500,
+        &test_event_id(98),
+    )
+    .await
+    .unwrap());
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(
+            format!("notify_series_watchers:30005:{}:d-story", restored.to_hex()),
+            rebel.to_hex(),
+        )
+        .sadd(
+            format!("notify_series_watchers:30005:{}:d-story", swept.to_hex()),
+            stale.to_hex(),
+        )
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed series watchers");
+    drop(conn);
+
+    let restored_summary = account_purge::purge_account(&pool, &restored, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_summary.author_claims, 1,
+        "the indexed pre-vanish claim still goes; only the legacy scan is held back"
+    );
+    assert!(
+        exists(
+            &pool,
+            &format!(
+                "dedup:34236:newPost:{}:d-restored-legacy:{}",
+                restored.to_hex(),
+                rebel.to_hex()
+            )
+        )
+        .await,
+        "a live series audience means a restored author, so the legacy dedup scan must be skipped"
+    );
+
+    let swept_summary = account_purge::purge_account(&pool, &swept, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        swept_summary.author_claims, 2,
+        "without surviving series watchers the legacy scan finds the unindexed claim too"
+    );
+    assert!(
+        !exists(
+            &pool,
+            &format!(
+                "dedup:34236:newPost:{}:d-swept-legacy:{}",
+                swept.to_hex(),
+                rebel.to_hex()
+            )
+        )
+        .await,
+        "the pre-deletion series audience is swept, so the legacy scan runs"
+    );
+
+    del(
+        &pool,
+        &[
+            format!(
+                "dedup:34236:newPost:{}:d-restored-legacy:{}",
+                restored.to_hex(),
+                rebel.to_hex()
+            ),
+            format!(
+                "dedup:34236:newPost:{}:d-swept-legacy:{}",
+                swept.to_hex(),
+                rebel.to_hex()
+            ),
+            format!("notify_watchers:{}", filler.to_hex()),
+            format!("notify_series_watchers:30005:{}:d-story", restored.to_hex()),
+            format!("notify_subs:{}", rebel.to_hex()),
+            format!("notify_subs_ts:{}", rebel.to_hex()),
+            format!("notify_subs:{}", stale.to_hex()),
+            format!("notify_subs_ts:{}", stale.to_hex()),
+            redis_store::build_author_video_claims_key(&restored),
+            redis_store::build_author_video_claims_key(&swept),
+        ],
+    )
+    .await;
+}
+
+/// An account holding nothing but series bells is not a fresh key: the
+/// series forward set is direct account state, so its vanish bills the
+/// real-deletion budget rather than the sweep budget, and the purge removes
+/// the set.
+#[tokio::test]
+async fn a_series_only_account_bills_the_real_deletion_budget() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    let account = Keys::generate().public_key();
+    let hex = account.to_hex();
+    del(
+        &pool,
+        &[
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("SADD")
+        .arg(format!("notify_series_subs:{hex}"))
+        .arg(format!(
+            "30005:{}:d-story",
+            Keys::generate().public_key().to_hex()
+        ))
+        .query_async(&mut *conn)
+        .await;
+    drop(conn);
+
+    let event = test_event_id(94);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &account,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (real_budget, sweep_budget): (Option<i64>, Option<i64>) = redis::pipe()
+        .atomic()
+        .get("account_purge:rate")
+        .get("account_purge:sweep_rate")
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        real_budget,
+        Some(1),
+        "an account with series bells bills the real-deletion budget"
+    );
+    assert_eq!(
+        sweep_budget, None,
+        "an account with series bells must not bill the sweep budget"
+    );
+
+    account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
+    assert!(
+        !exists(&pool, &format!("notify_series_subs:{hex}")).await,
+        "the purge removes the series forward set"
+    );
+    redis_store::abandon_account_purge(&pool, &event, &account)
+        .await
+        .unwrap();
+
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&account),
+            redis_store::account_purge_vanish_at_key(&account),
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
         ],
     )
     .await;

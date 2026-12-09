@@ -311,7 +311,11 @@ every account-scoped record it holds for that pubkey:
 - delivery budgets, visit generations and interruption-policy state;
 - bell subscriptions, both the account's own list and its entries in every
   author's subscriber index, plus the subscriber index of the deleted account
-  itself;
+  itself — and, where the list also carries series subscriptions, the same
+  three shapes for them: the account's series entries, its memberships in
+  every series index, and the indexes of series it authored, with each
+  surviving member dated by that subscriber's own list so a post-deletion
+  re-bell of a restored account survives;
 - pending like/repost summaries and the per-event delivery claims that name
   the account as a recipient, plus the video-coordinate claims that name it
   as the author of a video;
@@ -328,6 +332,9 @@ time would free a still-secret token for another signer; they expire with the
 activity's window), and the deletion record itself — hashed, timestamp-only,
 never expiring, because relay history replays forever and a bounded record
 would let a replay rebuild the deleted account's subscriptions after expiry.
+The record's hash is enumeration resistance, not anonymity: anyone holding
+the pubkey can confirm the record is theirs, and that reveals nothing the
+public vanish event does not.
 The shared per-token hashes are walked once per purge so that even orphaned
 fields naming the account — state from before the purge existed — are
 removed.

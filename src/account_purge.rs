@@ -22,7 +22,9 @@
 //! - visit state, presence, per-session records and work-generation markers
 //!   (`activity::delete_account_state`)
 //! - bell subscriptions, including this account's membership in every
-//!   `notify_watchers:{creator}` set and its own set as a creator
+//!   `notify_watchers:{creator}` set and its own set as a creator, and its
+//!   series bells with it: the series forward set, every series watcher set
+//!   it is a member of, and the watcher sets of the series it authored
 //!   (`redis_store::remove_notify_subscriptions`)
 //! - like/repost coalescing state: emission window, throttle, pending groups
 //!   and per-event dispositions (`coalesce::purge_recipient_state`)
@@ -60,10 +62,14 @@
 //!   forever, so the record that keeps replays from rebuilding the account's
 //!   state — and late pre-deletion writes from recreating it — can never
 //!   expire. It is keyed on a preimage-resistant hash and holds only a
-//!   completion timestamp, so the one record the account asked to have
-//!   forgotten retains no identifier anyone without the pubkey can use; its
-//!   indefinite retention is a deliberate design point for the owner to
-//!   sign off on.
+//!   completion timestamp. The hash is enumeration resistance, not
+//!   anonymity: anyone holding the pubkey can hash it and confirm the record
+//!   is theirs, which is fine because the record reveals nothing the vanish
+//!   does not — the NIP-62 request is a public event signed by the account's
+//!   own key and already names the account. What the hash does keep is a
+//!   never-expiring key that cannot serve as a directory of deleted
+//!   accounts; the record's indefinite retention is a deliberate design
+//!   point for the owner to sign off on.
 //! - The `live_activity_token_owner` bindings of activities that ended before
 //!   the purge. Ending erases the id from the owner set and the token from
 //!   the hash, so the purge's walk over the account's records cannot name
@@ -144,7 +150,8 @@ pub struct PurgeSummary {
     /// Visit state, presence, session records and work-generation markers
     /// deleted.
     pub activity_state: u64,
-    /// Bell subscription keys and reverse-index memberships removed.
+    /// Bell subscription keys and reverse-index memberships removed,
+    /// creator bells and series bells together.
     pub subscriptions: u64,
     /// Coalescing keys deleted for this account.
     pub coalescing: u64,
@@ -175,7 +182,8 @@ pub struct PurgeSummary {
 /// coalescing state, or delivery budgets while live endpoints remain would
 /// cause reconnect lookback and NIP-33 video edits to re-send duplicate
 /// pushes. Likewise, author-side video claims are preserved when post-vanish
-/// endpoints or watchers survive so editing an existing `d-tag` video cannot
+/// endpoints or watchers survive — the account's own watchers, or the watcher
+/// sets of its series — so editing an existing `d-tag` video cannot
 /// re-spam followers, and the legacy `SCAN dedup:*` fallback only runs for
 /// accounts that held direct state in Redis.
 ///
@@ -213,14 +221,19 @@ pub async fn purge_account(
     };
     let subscriptions =
         redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at).await?;
-    let restored_author =
-        restored_recipient || redis_store::has_notify_watchers(pool, pubkey).await?;
+    // A restored author is one whose audience survived the bell sweep:
+    // followers (or series subscribers) whose bell lists postdate the
+    // vanish re-belled the account after it re-registered, so its
+    // author-side claims must be preserved like any other restore.
+    let restored_author = restored_recipient
+        || redis_store::has_notify_watchers(pool, pubkey).await?
+        || subscriptions.authored_series_watchers_remain;
     let had_direct_state = tokens > 0
         || live_activities > 0
         || preferences > 0
         || delivery_state > 0
         || activity_state > 0
-        || subscriptions > 0;
+        || subscriptions.removed > 0;
     let author_claims = redis_store::delete_author_delivery_claims(
         pool,
         pubkey,
@@ -237,7 +250,7 @@ pub async fn purge_account(
         preferences,
         delivery_state,
         activity_state,
-        subscriptions,
+        subscriptions: subscriptions.removed,
         coalescing,
         delivery_claims,
         author_claims,

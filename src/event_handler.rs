@@ -3381,6 +3381,7 @@ mod tests {
         let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let creator = Keys::generate();
+        let series_peer = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("vanish-token-{}", user_hex);
         let session_id = uuid::Uuid::new_v4();
@@ -3466,6 +3467,28 @@ mod tests {
                 "claimed",
             )
             .set(format!("dedup:{}", control_claim.to_hex()), "1")
+            .sadd(
+                format!("notify_series_subs:{user_hex}"),
+                format!("30005:{}:d-story", creator.public_key().to_hex()),
+            )
+            .sadd(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                &user_hex,
+            )
+            .sadd(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                series_peer.public_key().to_hex(),
+            )
+            .sadd(
+                format!("notify_series_watchers:30005:{user_hex}:d-own"),
+                series_peer.public_key().to_hex(),
+            )
             .query_async::<()>(&mut *conn)
             .await
             .unwrap();
@@ -3522,6 +3545,8 @@ mod tests {
             format!("notification_activity_session:{user_hex}:{session_id}"),
             format!("notify_subs:{user_hex}"),
             format!("notify_subs_ts:{user_hex}"),
+            format!("notify_series_subs:{user_hex}"),
+            format!("notify_series_watchers:30005:{user_hex}:d-own"),
             redis_store::build_notify_rate_key(&user.public_key(), &creator.public_key()),
             format!("coalesce:emitted:{user_hex}"),
             format!("coalesce:throttle:{user_hex}"),
@@ -3550,6 +3575,36 @@ mod tests {
         assert!(due_member.is_none(), "the due queue loses the purged group");
         assert_eq!(watcher_member, 0, "the reverse index loses the account");
 
+        let mut conn = pool.get().await.unwrap();
+        let (series_member, series_peer_member): (i64, i64) = redis::pipe()
+            .atomic()
+            .sismember(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                &user_hex,
+            )
+            .sismember(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                series_peer.public_key().to_hex(),
+            )
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            series_member, 0,
+            "the reverse index loses the account's series bell"
+        );
+        assert_eq!(
+            series_peer_member, 1,
+            "another subscriber's series bell survives the purge"
+        );
+
         // Deliberately kept: replay suppression for the events themselves, the
         // device fence, and the vanish's own processing claim.
         assert!(
@@ -3564,6 +3619,18 @@ mod tests {
             key_exists(&pool, &format!("dedup:{}", event.id.to_hex())).await,
             "a completed purge keeps its claim so a replay cannot re-purge"
         );
+
+        // The surviving series peer's membership is another account's state,
+        // so take the set with us and leave nothing behind for the next run.
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(format!(
+                "notify_series_watchers:30005:{}:d-story",
+                creator.public_key().to_hex()
+            ))
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
     }
 
     #[tokio::test]

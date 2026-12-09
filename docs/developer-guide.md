@@ -453,7 +453,11 @@ every account-scoped key the service holds for the signer:
 - visit state, presence, per-session records and work-generation markers
 - bell subscriptions, including the account's membership in every
   `notify_watchers:{creator}` set and its own set as a creator
-  (`notify_watchers:{deleted-pubkey}`)
+  (`notify_watchers:{deleted-pubkey}`), and its series bells with them: the
+  series forward set, its membership in every series watcher set, and the
+  watcher sets of series the account authored — swept member-by-member, so
+  subscribers whose bell lists postdate the vanish survive and mark a
+  restored series creator whose author claims are preserved
 - like/repost coalescing state: emission window, throttle, pending groups and
   per-event dispositions
 - per-recipient delivery claims (`dedup:{event-id}:{recipient}` and the
@@ -502,10 +506,14 @@ Deliberately kept, with the reason:
   pre-deletion writes from rebuilding the account's state can never expire.
   It is keyed on a preimage-resistant hash and holds only a timestamp — the
   vanish's publication instant clamped to the then-current Redis time when
-  the purge starts, the finish time when it completes — so the one record the
-  account asked to have forgotten retains
-  no identifier anyone without the pubkey can use; its indefinite retention
-  is a deliberate design point for the owner to sign off on;
+  the purge starts, the finish time when it completes. The hash is
+  enumeration resistance, not anonymity: anyone holding the pubkey can hash
+  it and confirm the record is theirs, which is fine because the record
+  reveals nothing the vanish does not — the NIP-62 request is a public
+  event signed by the account's own key and already names the account. What
+  the hash keeps is a never-expiring key that cannot serve as a directory
+  of deleted accounts; the record's indefinite retention is a deliberate
+  design point for the owner to sign off on;
 - the `live_activity_token_owner` bindings of activities that ended *before*
   the purge: ending erases the id from the owner set and the token from the
   hash, so the purge's walk over the account's records cannot name their key,
@@ -559,7 +567,8 @@ probe decides *which budget* a purge bills, not whether it runs: a vanish for
 an account whose direct families are all empty still runs the full purge, and
 it bills the sweep budget instead of the real-deletion budget. Every direct account-scoped family is probed — tokens, preferences, campaign consent, the
 bell list with its ordering stamp (an applied empty list writes the stamp
-too) and its reverse index, Live Activities, the visit and activity keys,
+too) and its reverse index, the series bell set, Live Activities, the visit
+and activity keys,
 the delivery budgets and generations, and `author_video_claims:{pubkey}` — so an account that re-registered
 without a device token — a Live Activity card, a preference snapshot, a bell
 list, a recent visit — or an author with indexed video claims still bills the real-deletion budget, while a flood of
