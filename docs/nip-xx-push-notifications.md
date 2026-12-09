@@ -419,7 +419,11 @@ When a user deletes their account, the client publishes a
 ```
 
 The event is signed by the account being deleted, so that signature is the only
-authorization a push service needs. On a conforming request the service removes
+authorization a push service needs. NIP-62 scopes a vanish to the relays its
+`relay` tags name, so the service honors a request only when a tag carries
+`ALL_RELAYS` or the service's own configured relay URL; one addressed only to
+other relays deletes those relays' copies and must not touch push state. On a
+conforming request the service removes
 every account-scoped record it holds for that pubkey:
 
 - registered device tokens and their per-device metadata, including fields
@@ -575,7 +579,11 @@ removed.
   direct account-scoped family, including the ones a partial restore leaves
   behind (an applied empty bell list writes its ordering stamp even though it
   names no creators). A rate-denied vanish is left unclaimed for the next
-  fetch to retry. Its deletion record SHOULD be written before the budget
+  fetch to retry, and a service that defers one SHOULD make the deferral
+  visible — a warn log and a deferral counter — so a deletion that stays
+  deferred through every retry is not silent; vanishes that age out of the
+  fetch window are not per-event detectable, so that counter covers only
+  what the handler sees. Its deletion record SHOULD be written before the budget
   decision when the probe finds direct state — so a rate-denied deferral
   still fences that account's replayed pre-deletion history — and at
   admission otherwise, so a flood of vanish events from fresh keys that is

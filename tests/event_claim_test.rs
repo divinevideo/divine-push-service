@@ -191,6 +191,9 @@ fn test_the_exemption_composes_with_the_replay_horizon() {
         .sign_with_keys(&Keys::generate())
         .unwrap();
 
-    assert!(!event_handler::is_beyond_replay_horizon(&old_list));
+    assert!(!event_handler::is_beyond_replay_horizon(
+        &old_list,
+        "wss://relay.example"
+    ));
     assert!(!event_handler::requires_event_claim(&old_list));
 }

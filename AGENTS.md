@@ -174,7 +174,7 @@ results influence work.
 - **3079**: Register push token (encrypted)
 - **3080**: Deregister push token (encrypted)
 - **3083**: Update notification preferences
-- **62**: NIP-62 request to vanish — the account-deletion signal; purges the account's stored state, with the deliberately-kept exceptions documented in `src/account_purge.rs`
+- **62**: NIP-62 request to vanish — the account-deletion signal; honored only when a `relay` tag names `ALL_RELAYS` or the configured relay URL (NIP-62 scopes a vanish to the relays it tags), otherwise ignored. An honored request purges the account's stored state, with the deliberately-kept exceptions documented in `src/account_purge.rs`; a budget-denied one defers with a warn and the `push_account_purges_deferred_total` counter, staying unclaimed for the next fetch
 - **30000**: NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions (public, unencrypted): creators as `p` tags and, as a Divine extension, series as `a` tags holding a canonical `30005:<creator>:<d-tag>` coordinate
 
 ### Redis Keys

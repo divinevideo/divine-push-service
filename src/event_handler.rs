@@ -77,19 +77,42 @@ pub fn is_notify_list(event: &Event) -> bool {
     event.kind.as_u16() == KIND_NOTIFY_LIST && event.tags.identifier() == Some(NOTIFY_LIST_D_TAG)
 }
 
-/// Whether this event is a NIP-62 request to vanish: kind 62 with at least
-/// one non-empty `relay` tag, the shape NIP-62 requires.
+/// Whether this event is a NIP-62 request to vanish that this service must
+/// honor: kind 62 with a `relay` tag naming `ALL_RELAYS` (the NIP's global
+/// form) or the configured relay URL itself.
+///
+/// NIP-62 scopes a vanish to the relays it tags: one addressed only to some
+/// other relay deletes that relay's copies, not this service's push data, and
+/// must be ignored here. The relay-side subscription cannot filter on the
+/// multi-letter `relay` tag, so the scoping runs client-side.
 ///
 /// Checked here and again in `handle_account_deletion`, for the same reason
 /// `is_notify_list` checks the `d` tag: the relay-side filter should already
-/// guarantee the tag, but a buggy or hostile relay can send any kind 62 it
+/// guarantee the shape, but a buggy or hostile relay can send any kind 62 it
 /// likes, and the replay-horizon exemption below should cover exactly the
 /// events it exists for.
-pub fn is_account_delete(event: &Event) -> bool {
+pub fn is_account_delete(event: &Event, relay_url: &str) -> bool {
     event.kind.as_u16() == KIND_ACCOUNT_DELETE
-        && event.tags.iter().any(|tag| {
-            tag.kind() == TagKind::Relay && tag.content().is_some_and(|v| !v.trim().is_empty())
-        })
+        && event
+            .tags
+            .iter()
+            .any(|tag| relay_tag_targets(tag, relay_url))
+}
+
+/// Whether one `relay` tag addresses this service's relay: the NIP-62 global
+/// marker `ALL_RELAYS` (the NIP requires it in exactly that uppercase form),
+/// or the configured relay URL — compared ignoring a trailing slash, the one
+/// spelling difference a client's tag and this service's config can carry
+/// for the same relay.
+fn relay_tag_targets(tag: &Tag, relay_url: &str) -> bool {
+    if tag.kind() != TagKind::Relay {
+        return false;
+    }
+    let Some(value) = tag.content() else {
+        return false;
+    };
+    let value = value.trim();
+    value == "ALL_RELAYS" || value.trim_end_matches('/') == relay_url.trim().trim_end_matches('/')
 }
 
 /// Whether the handler loop should drop this event as beyond the replay horizon.
@@ -106,15 +129,17 @@ pub fn is_account_delete(event: &Event) -> bool {
 /// Vanish requests are exempt because they are one-shot deletion
 /// signals: the account is gone whatever the event's age, the purge is
 /// idempotent, and aging the event out would permanently strand whatever the
-/// service still holds for the signer. The listener gives kind 62 its own,
-/// longer fetch window (`account_deletion_window_days`) and re-fetches it on
-/// every reconnect, so the exemption is paired with a path that can actually
-/// deliver old events.
-pub fn is_beyond_replay_horizon(event: &Event) -> bool {
+/// service still holds for the signer. The exemption covers only vanishes
+/// addressed to this service — `relay_url` is the configured relay URL, and a
+/// kind 62 tagged only with another relay's URL is not this service's to
+/// honor. The listener gives kind 62 its own, longer fetch window
+/// (`account_deletion_window_days`) and re-fetches it on every reconnect, so
+/// the exemption is paired with a path that can actually deliver old events.
+pub fn is_beyond_replay_horizon(event: &Event, relay_url: &str) -> bool {
     is_event_too_old(event)
         && !is_notify_list(event)
         && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
-        && !is_account_delete(event)
+        && !is_account_delete(event, relay_url)
 }
 
 /// Whether the handler loop should claim this event before routing it.
@@ -191,7 +216,7 @@ pub async fn run(
                 // Notify lists are exempt: they are replaceable subscription
                 // state, not a timely trigger, so age says nothing about
                 // whether they are current.
-                if is_beyond_replay_horizon(&event) {
+                if is_beyond_replay_horizon(&event, &state.settings.nostr.relay_url) {
                     debug!(event_id = %event_id, created_at = %event.created_at, "Ignoring old event beyond replay horizon");
                     continue;
                 }
@@ -581,8 +606,10 @@ const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
 ///
 /// divine-mobile publishes a kind 62 vanish request when a user deletes their
 /// Divine account, and the signer is the account being deleted, so the
-/// signature is the authorization. NIP-62 requires at least one `relay` tag;
-/// a kind 62 without one is not a vanish request and is ignored.
+/// signature is the authorization. NIP-62 scopes a vanish to the relays its
+/// `relay` tags name, so only a request tagging `ALL_RELAYS` or this
+/// service's configured relay URL is honored; a kind 62 addressed only to
+/// some other relay is ignored.
 ///
 /// Claim lifecycle: the purge runs under the short per-account in-progress
 /// lock that `redis_store::gate_account_purge` takes, and the seven-day
@@ -613,10 +640,10 @@ const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
 async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_ACCOUNT_DELETE);
 
-    if !is_account_delete(event) {
+    if !is_account_delete(event, &state.settings.nostr.relay_url) {
         debug!(
             event_id = %event.id, pubkey = %event.pubkey,
-            "Ignoring kind 62 without a relay tag; not a NIP-62 request to vanish"
+            "Ignoring kind 62 not addressed to this relay; not a NIP-62 request this service honors"
         );
         return Ok(());
     }
@@ -685,8 +712,14 @@ async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> 
             // Deliberately unclaimed: the listener's hourly vanish refetch,
             // every relay reconnect, and every restart all re-fetch the same
             // thirty-day vanish window, so a denied event retries as soon as
-            // budget frees up.
-            debug!(
+            // budget frees up. The deferral is counted and warned rather than
+            // debugged: a deletion that stays deferred through every retry
+            // would otherwise leave no trace anywhere. Vanishes that age out
+            // of the fetch window entirely are not per-event detectable — the
+            // listener stops offering them without naming one — so the
+            // counter covers what the handler can see.
+            crate::metrics::account_purge_deferred();
+            warn!(
                 event_id = %event.id, pubkey = %event.pubkey,
                 "Deferring vanish request; the hourly purge budget is exhausted"
             );
@@ -3432,11 +3465,13 @@ mod tests {
     use crate::fcm_sender::{FcmClient, FcmError, MockFcmSender};
     use nostr_sdk::prelude::{Keys, SecretKey};
     use std::collections::HashMap;
-    use std::sync::OnceLock;
 
+    /// The lock's home is `redis_store::FANOUT_TEST_LOCK`, next to the queue
+    /// it serializes: every test below that routes video events or claims
+    /// fan-out pages shares the one `new_post_fanout_jobs` zset in Redis,
+    /// and a page claimed by one test is invisible to the next.
     fn fanout_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        &crate::redis_store::FANOUT_TEST_LOCK
     }
 
     #[test]
@@ -3750,9 +3785,24 @@ mod tests {
         with_relay_tag: bool,
         created_at: Timestamp,
     ) -> Event {
+        let relay = if with_relay_tag {
+            Some("ALL_RELAYS")
+        } else {
+            None
+        };
+        vanish_event_targeting(user_keys, relay, created_at)
+    }
+
+    /// A vanish request whose `relay` tag names `relay` — `None` builds the
+    /// tag-less shape a buggy or hostile relay could send.
+    fn vanish_event_targeting(
+        user_keys: &Keys,
+        relay: Option<&str>,
+        created_at: Timestamp,
+    ) -> Event {
         let builder = EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account");
-        let builder = if with_relay_tag {
-            builder.tag(Tag::parse(["relay", "ALL_RELAYS"]).expect("relay tag should parse"))
+        let builder = if let Some(relay) = relay {
+            builder.tag(Tag::parse(["relay", relay]).expect("relay tag should parse"))
         } else {
             builder
         };
@@ -3777,6 +3827,137 @@ mod tests {
             .await
             .unwrap();
         exists == 1
+    }
+
+    /// NIP-62 scopes a vanish to the relays its `relay` tags name, so one
+    /// addressed only to some other relay must not wipe this service's push
+    /// data: the handler turns it away before the gate, and the account's
+    /// devices, and every durable trace of a deletion, stay untouched.
+    #[tokio::test]
+    async fn a_vanish_addressed_to_another_relay_purges_nothing() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("foreign-vanish-token-{user_hex}");
+        let settings = crate::config::Settings::new().unwrap();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        let vanish = vanish_event_targeting(
+            &user,
+            Some("wss://some-other-relay.example"),
+            Timestamp::now(),
+        );
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a vanish scoped to another relay must not delete this service's devices"
+        );
+        assert!(
+            !key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
+            "no deletion record may be written for an out-of-scope vanish"
+        );
+
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<redis::Value> = redis::pipe()
+            .del(format!("user_tokens:{user_hex}"))
+            .hdel("token_to_pubkey", &token)
+            .hdel("token_timezone_offsets", &token)
+            .zrem("stale_tokens", &token)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// The other half of the NIP-62 scoping: a vanish naming this service's
+    /// configured relay URL — the form a client scoping its deletion to
+    /// Divine sends, as opposed to the global `ALL_RELAYS` marker — purges
+    /// like the global form, trailing slash and all.
+    #[tokio::test]
+    async fn a_vanish_tagged_with_the_configured_relay_url_is_honored() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("scoped-vanish-token-{user_hex}");
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.nostr.relay_url = "wss://relay.example".to_string();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The tag carries the same URL with a trailing slash: the one
+        // spelling difference a client's tag and the service's config can
+        // hold for the same relay.
+        let vanish = vanish_event_targeting(&user, Some("wss://relay.example/"), Timestamp::now());
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a vanish naming this service's relay purges the account"
+        );
+        assert!(
+            key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
+            "the purge writes the deletion record"
+        );
+
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<redis::Value> = redis::pipe()
+            .hdel("token_to_pubkey", &token)
+            .hdel("token_timezone_offsets", &token)
+            .zrem("stale_tokens", &token)
+            .del(format!("user_tokens:{user_hex}"))
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(redis_store::account_purge_vanish_at_key(&user.public_key()))
+            .del(format!("dedup:{}", vanish.id.to_hex()))
+            .del("account_purge:rate")
+            .query_async(&mut *conn)
+            .await;
     }
 
     #[tokio::test]
@@ -5211,6 +5392,9 @@ mod tests {
             return;
         };
         let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        // The replayed video events below enqueue real fan-out pages into the
+        // queue this lock serializes.
+        let _fanout_guard = fanout_test_lock().lock().await;
         let user = Keys::generate();
         let author = Keys::generate();
         let service = Keys::generate();
@@ -5376,6 +5560,7 @@ mod tests {
             .del(format!("dedup:{}", restore.id.to_hex()))
             .del(format!("fanout:enqueued:{}", video.id.to_hex()))
             .del(format!("fanout:enqueued:{}", video_edit.id.to_hex()))
+            .del("new_post_fanout_jobs")
             .query_async(&mut *conn)
             .await;
     }
@@ -5390,6 +5575,9 @@ mod tests {
             return;
         };
         let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        // A replay that reaches the enqueue step leaves real pages in the
+        // queue this lock serializes.
+        let _fanout_guard = fanout_test_lock().lock().await;
         let author = Keys::generate();
         let watcher = Keys::generate();
         let service = Keys::generate();
@@ -5510,6 +5698,7 @@ mod tests {
             .del(format!("dedup:{}", vanish.id.to_hex()))
             .del(format!("dedup:{}", watcher_reg.id.to_hex()))
             .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .del("new_post_fanout_jobs")
             .query_async(&mut *conn)
             .await;
     }
@@ -5524,6 +5713,9 @@ mod tests {
             return;
         };
         let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        // The routed video replays below enqueue real fan-out pages into the
+        // queue this lock serializes.
+        let _fanout_guard = fanout_test_lock().lock().await;
         let author = Keys::generate();
         let watcher = Keys::generate();
         let service = Keys::generate();
@@ -5628,6 +5820,7 @@ mod tests {
             .del(format!("dedup:{}", late_vanish.id.to_hex()))
             .del(format!("fanout:enqueued:{}", video.id.to_hex()))
             .del(format!("fanout:enqueued:{}", post_edit.id.to_hex()))
+            .del("new_post_fanout_jobs")
             .query_async(&mut *conn)
             .await;
     }
@@ -12121,6 +12314,22 @@ mod tests {
                 .await
                 .expect("claim durable page")
                 .expect("the creator page is queued first");
+        // The queue is shared across the suite; every producer holds the
+        // same lock, so the first claimed page is this event's creator
+        // page. Say so explicitly: a leftover foreign page would otherwise
+        // surface as a confusing token-set mismatch below.
+        let claimed: NewPostFanoutJob =
+            serde_json::from_str(&creator_page).expect("claimed page parses");
+        let claimed_event: Event =
+            serde_json::from_str(&claimed.event_json).expect("claimed event parses");
+        assert_eq!(
+            claimed_event.id, episode.id,
+            "the first claimed page is this episode's creator page"
+        );
+        assert!(
+            claimed.series.is_none(),
+            "the creator page is queued before the series page"
+        );
         process_fanout_job(&state, &creator_page, CancellationToken::new())
             .await
             .expect("process the creator page");

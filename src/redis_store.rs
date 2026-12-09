@@ -2402,6 +2402,18 @@ fn unix_time_millis() -> Result<u64> {
         .map_err(|_| ServiceError::Internal("Unix timestamp does not fit in u64".to_string()))
 }
 
+/// Serializes the tests that touch the shared durable fan-out queue
+/// (`new_post_fanout_jobs`): every test that routes a real video event —
+/// which enqueues a page — or that claims queue pages holds this lock,
+/// because a page claimed by one test is a page another test's assertions
+/// will never see, and a foreign page claimed in place of a test's own
+/// moves that test's ordering — and its mock state — out from under it.
+/// (The queue-mechanics tests in this module isolate themselves on a
+/// separate Redis database instead and do not take the lock.)
+#[cfg(test)]
+pub(crate) static FANOUT_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Atomically records an event's initial durable fan-out job once.
 pub async fn enqueue_initial_fanout_job(
     pool: &RedisPool,

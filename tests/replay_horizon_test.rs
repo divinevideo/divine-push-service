@@ -2,6 +2,10 @@ use divine_push_service::event_handler;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 
+/// The relay URL the handler is configured with in these tests; a vanish is
+/// honored only when a `relay` tag names it or the global `ALL_RELAYS`.
+const CONFIGURED_RELAY_URL: &str = "wss://relay.example";
+
 #[test]
 fn test_replay_horizon_ignores_old_events() {
     // Create an event that's 8 days old (beyond 7-day horizon)
@@ -95,7 +99,7 @@ fn test_notify_list_survives_the_replay_horizon() {
         "the event really is beyond the horizon"
     );
     assert!(
-        !event_handler::is_beyond_replay_horizon(&list),
+        !event_handler::is_beyond_replay_horizon(&list, CONFIGURED_RELAY_URL),
         "but the handler loop must not drop it"
     );
 }
@@ -104,7 +108,10 @@ fn test_notify_list_survives_the_replay_horizon() {
 fn test_recent_notify_list_is_kept() {
     let list = aged_list_event("notify", Duration::from_secs(60 * 60));
 
-    assert!(!event_handler::is_beyond_replay_horizon(&list));
+    assert!(!event_handler::is_beyond_replay_horizon(
+        &list,
+        CONFIGURED_RELAY_URL
+    ));
 }
 
 #[test]
@@ -115,7 +122,10 @@ fn test_old_content_events_are_still_dropped() {
         .sign_with_keys(&Keys::generate())
         .unwrap();
 
-    assert!(event_handler::is_beyond_replay_horizon(&old_video));
+    assert!(event_handler::is_beyond_replay_horizon(
+        &old_video,
+        CONFIGURED_RELAY_URL
+    ));
 }
 
 #[test]
@@ -125,17 +135,19 @@ fn test_exemption_does_not_cover_other_kind_30000_lists() {
     // this service owns, so it gets no exemption from the horizon.
     let other = aged_list_event("mute", Duration::from_secs(90 * 24 * 60 * 60));
 
-    assert!(event_handler::is_beyond_replay_horizon(&other));
+    assert!(event_handler::is_beyond_replay_horizon(
+        &other,
+        CONFIGURED_RELAY_URL
+    ));
 }
 
-/// Build a kind-62 vanish request aged by `age`, with or without the `relay`
-/// tag NIP-62 requires.
-fn aged_vanish_event(age: Duration, with_relay_tag: bool) -> Event {
+/// Build a kind-62 vanish request aged by `age`, whose `relay` tag — when
+/// present — carries the value a client would send: the configured relay's
+/// URL, another relay's URL, or the global `ALL_RELAYS` marker.
+fn aged_vanish_event(age: Duration, relay: Option<&str>) -> Event {
     let mut builder = EventBuilder::new(Kind::from(62u16), "account deleted");
-    if with_relay_tag {
-        builder = builder.tag(Tag::relay(
-            RelayUrl::parse("wss://relay.example").expect("valid relay url"),
-        ));
+    if let Some(relay) = relay {
+        builder = builder.tag(Tag::parse(["relay", relay]).expect("relay tag should parse"));
     }
     builder
         .custom_created_at(Timestamp::now() - age)
@@ -150,23 +162,42 @@ fn test_vanish_request_survives_the_replay_horizon() {
     // over a longer window than the control kinds. Aging a vanish out would
     // permanently strand whatever the service still holds for the signer —
     // the deletion this whole feature exists to honor.
-    let vanish = aged_vanish_event(Duration::from_secs(20 * 24 * 60 * 60), true);
+    let vanish = aged_vanish_event(
+        Duration::from_secs(20 * 24 * 60 * 60),
+        Some(CONFIGURED_RELAY_URL),
+    );
 
     assert!(
         event_handler::is_event_too_old(&vanish),
         "the event really is beyond the horizon"
     );
     assert!(
-        !event_handler::is_beyond_replay_horizon(&vanish),
+        !event_handler::is_beyond_replay_horizon(&vanish, CONFIGURED_RELAY_URL),
         "but the handler loop must not drop it"
     );
 }
 
 #[test]
-fn test_recent_vanish_request_is_kept() {
-    let vanish = aged_vanish_event(Duration::from_secs(60 * 60), true);
+fn test_the_global_all_relays_vanish_survives_the_replay_horizon() {
+    // The NIP's global form: `ALL_RELAYS` addresses every relay, so an old
+    // one must survive the horizon exactly like a request naming this
+    // service's own URL.
+    let vanish = aged_vanish_event(Duration::from_secs(20 * 24 * 60 * 60), Some("ALL_RELAYS"));
 
-    assert!(!event_handler::is_beyond_replay_horizon(&vanish));
+    assert!(!event_handler::is_beyond_replay_horizon(
+        &vanish,
+        CONFIGURED_RELAY_URL
+    ));
+}
+
+#[test]
+fn test_recent_vanish_request_is_kept() {
+    let vanish = aged_vanish_event(Duration::from_secs(60 * 60), Some(CONFIGURED_RELAY_URL));
+
+    assert!(!event_handler::is_beyond_replay_horizon(
+        &vanish,
+        CONFIGURED_RELAY_URL
+    ));
 }
 
 #[test]
@@ -174,7 +205,27 @@ fn test_exemption_does_not_cover_kind_62_without_a_relay_tag() {
     // The exemption covers exactly the events it exists for: NIP-62 requires
     // at least one `relay` tag, so a kind 62 without one is not a vanish
     // request and stays subject to the horizon.
-    let not_a_vanish = aged_vanish_event(Duration::from_secs(20 * 24 * 60 * 60), false);
+    let not_a_vanish = aged_vanish_event(Duration::from_secs(20 * 24 * 60 * 60), None);
 
-    assert!(event_handler::is_beyond_replay_horizon(&not_a_vanish));
+    assert!(event_handler::is_beyond_replay_horizon(
+        &not_a_vanish,
+        CONFIGURED_RELAY_URL
+    ));
+}
+
+#[test]
+fn test_exemption_does_not_cover_a_vanish_addressed_to_another_relay() {
+    // NIP-62 scopes a vanish to the relays it tags. One addressed only to
+    // some other relay is not this service's to honor, so it gets no
+    // exemption: an old copy relayed here ages out like any other event,
+    // and the handler ignores a fresh one when it is routed.
+    let foreign_vanish = aged_vanish_event(
+        Duration::from_secs(20 * 24 * 60 * 60),
+        Some("wss://elsewhere.example"),
+    );
+
+    assert!(event_handler::is_beyond_replay_horizon(
+        &foreign_vanish,
+        CONFIGURED_RELAY_URL
+    ));
 }

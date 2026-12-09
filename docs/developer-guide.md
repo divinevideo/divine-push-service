@@ -859,7 +859,12 @@ counters (`account_purge:rate` and `account_purge:sweep_rate`, both
 sustained flood of denials cannot saturate either window. A rate-denied event
 stays unclaimed — its record already stands when the probe found state — and
 is retried by the live loop's hourly vanish refetch, by the next relay
-reconnect, and by every restart. The lock expires on its own if a replica
+reconnect, and by every restart. Every deferral warns and increments the
+`push_account_purges_deferred_total` counter, so a deletion that stays
+deferred through every retry is visible instead of silent; vanishes that age
+out of the fetch window entirely are not per-event detectable — the listener
+stops offering them without naming one — so the counter covers what the
+handler can see. The lock expires on its own if a replica
 dies mid-purge.
 
 The deletion record also fences the *writes* a deleted account's history still
@@ -962,7 +967,12 @@ Fetching honors the deletion guarantee across outages: kind 62 is fetched over
 its own, longer window (`service.account_deletion_window_days`, 30 days by
 default) rather than the control kinds' seven days, the same fetch runs again
 after every relay reconnect, and the handler exempts vanish requests from the
-seven-day replay horizon. The live loop also re-fetches the window on an
+seven-day replay horizon — but only the ones NIP-62 addresses to this
+service: a vanish is honored when a `relay` tag carries `ALL_RELAYS` or this
+service's configured relay URL, and one tagged only with another relay's URL
+is neither exempted from the horizon nor purged, because it deletes that
+other relay's copies and not this service's push data. The live loop also
+re-fetches the window on an
 hourly timer while the connection is healthy, so a rate-denied vanish —
 deliberately left unclaimed so the retry is cheap — cannot wait out the
 window on an otherwise stable connection; the refetch runs as its own task,
