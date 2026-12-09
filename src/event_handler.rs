@@ -7434,7 +7434,7 @@ mod tests {
             &[
                 format!("30023:{creator_hex}:d-article"),
                 format!("30005:{}", author.public_key().to_hex()),
-                format!("30005:not-a-key:d-story"),
+                "30005:not-a-key:d-story".to_string(),
                 format!("30005:{creator_hex}:"),
             ],
             Timestamp::now(),
