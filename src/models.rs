@@ -18,12 +18,13 @@ pub struct FcmPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apns: Option<serde_json::Value>,
 
-    /// Transport-level collapse identity for like/repost coalescing.
+    /// Transport-level collapse identity: a like/repost coalescing group's
+    /// digest, or a contact direct message's per-ticket pseudonym.
     ///
     /// Not injected into the FCM message body directly; the transport maps it
     /// to `android.collapse_key` and the `apns-collapse-id` header. A newer
     /// push with the same key replaces the pending/banner notification for the
-    /// same group on the device.
+    /// same group or ticket on the device.
     #[serde(skip)]
     pub collapse_key: Option<String>,
 }

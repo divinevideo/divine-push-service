@@ -18,8 +18,15 @@ use crate::account_purge;
 use crate::live_activity::payload::{ActivityState, LiveActivityRegistration};
 use crate::live_activity::store as live_store;
 use crate::redis_store::{self, AccountPurgeGate, RedisPool, PURGE_GATE_TEST_LOCK};
+use crate::series::SeriesCoordinate;
 use nostr_sdk::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Parse a canonical `30005:<creator>:<d-tag>` coordinate for the
+/// storage-layer tests that exercise the series bells.
+fn series_coordinate(coordinate: &str) -> SeriesCoordinate {
+    SeriesCoordinate::parse(coordinate).expect("canonical series coordinate")
+}
 
 /// Claim TTL long enough to observe, short enough to leave nothing behind.
 const TEST_CLAIM_SECS: u64 = 60;
@@ -444,6 +451,45 @@ async fn purge_removes_every_account_scoped_family() {
         .unwrap();
     drop(conn);
 
+    // The contact-alert families: registered and revoked DM push tickets
+    // with their ordering stamps and the permanent contact stop, plus the
+    // contact delivery class's reservations and one open per-ticket
+    // decision window. All per-pubkey state, so all in scope for the purge.
+    let hex = deleted.to_hex();
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: () = redis::pipe()
+        .atomic()
+        .sadd(format!("dm_ticket_hashes:{hex}"), "tickethash-active")
+        .set(
+            format!("dm_ticket_hashes_version:{hex}"),
+            format!("{:020}:aabbcc", now_secs()),
+        )
+        .sadd(format!("dm_ticket_revoked_hashes:{hex}"), "tickethash-gone")
+        .set(
+            format!("dm_ticket_revoked_hashes_version:{hex}"),
+            format!("{:020}:ccddee", now_secs()),
+        )
+        .set(format!("dm_ticket_limit_reached:{hex}"), "1")
+        .zadd(
+            format!("delivery_contact_budget:{hex}"),
+            "identity-1",
+            now_secs(),
+        )
+        .hset(
+            format!("delivery_contact_generations:{hex}"),
+            "identity-1",
+            "1",
+        )
+        .set_ex(
+            format!("delivery_contact_window:{hex}:pseudonym-1"),
+            "identity-1",
+            3600,
+        )
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
     let summary = account_purge::purge_account(&pool, &deleted, u64::MAX)
         .await
         .unwrap();
@@ -455,6 +501,14 @@ async fn purge_removes_every_account_scoped_family() {
     assert_eq!(
         summary.profile_cache, 1,
         "the mention-parser's cached profile must be deleted"
+    );
+    assert_eq!(
+        summary.preferences, 8,
+        "the preference, consent and DM-ticket keys must be deleted: {summary:?}"
+    );
+    assert_eq!(
+        summary.delivery_state, 7,
+        "every delivery class's reservations must be deleted, the contact window included: {summary:?}"
     );
     assert!(
         summary.subscriptions >= 7,
@@ -477,6 +531,14 @@ async fn purge_removes_every_account_scoped_family() {
         format!("delivery_generations:{hex}"),
         format!("delivery_dm_budget:{hex}"),
         format!("delivery_dm_generations:{hex}"),
+        format!("delivery_contact_budget:{hex}"),
+        format!("delivery_contact_generations:{hex}"),
+        format!("delivery_contact_window:{hex}:pseudonym-1"),
+        format!("dm_ticket_hashes:{hex}"),
+        format!("dm_ticket_hashes_version:{hex}"),
+        format!("dm_ticket_revoked_hashes:{hex}"),
+        format!("dm_ticket_revoked_hashes_version:{hex}"),
+        format!("dm_ticket_limit_reached:{hex}"),
         format!("notify_subs:{hex}"),
         format!("notify_subs_ts:{hex}"),
         format!("notify_watchers:{hex}"),
@@ -2417,6 +2479,156 @@ async fn a_series_only_account_bills_the_real_deletion_budget() {
     .await;
 }
 
+/// An account holding nothing but DM push-ticket state is not a fresh key
+/// either: the ticket sets are direct account state, so their vanish bills
+/// the real-deletion budget, and the purge removes them with the rest of
+/// the preference state.
+#[tokio::test]
+async fn a_dm_ticket_only_account_bills_the_real_deletion_budget() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    let account = Keys::generate().public_key();
+    let hex = account.to_hex();
+    del(
+        &pool,
+        &[
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<i64> = redis::cmd("SADD")
+        .arg(format!("dm_ticket_revoked_hashes:{hex}"))
+        .arg("tickethash-revoked")
+        .query_async(&mut *conn)
+        .await;
+    drop(conn);
+
+    let event = test_event_id(95);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &account,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (real_budget, sweep_budget): (Option<i64>, Option<i64>) = redis::pipe()
+        .atomic()
+        .get("account_purge:rate")
+        .get("account_purge:sweep_rate")
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        real_budget,
+        Some(1),
+        "an account with revoked DM tickets bills the real-deletion budget"
+    );
+    assert_eq!(
+        sweep_budget, None,
+        "an account with revoked DM tickets must not bill the sweep budget"
+    );
+
+    account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
+    assert!(
+        !exists(&pool, &format!("dm_ticket_revoked_hashes:{hex}")).await,
+        "the purge removes the revoked-ticket set"
+    );
+    redis_store::abandon_account_purge(&pool, &event, &account)
+        .await
+        .unwrap();
+
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&account),
+            redis_store::account_purge_vanish_at_key(&account),
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+}
+
+/// The DM push-ticket halves carry their own restore guards inside the
+/// preference purge: a snapshot published after the vanish is a
+/// re-registered account's state and stays, while pre-vanish registrations,
+/// revocations and the permanent contact stop go with the account.
+#[tokio::test]
+async fn dm_ticket_state_follows_the_snapshot_stamps_through_a_restore() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let user = Keys::generate().public_key();
+    let hex = user.to_hex();
+    let vanish_at = now_secs() - 100;
+
+    // Pre-vanish revocations with their stamp and the permanent contact
+    // stop; a post-vanish active registration with its own stamp.
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: () = redis::pipe()
+        .atomic()
+        .sadd(format!("dm_ticket_revoked_hashes:{hex}"), "tickethash-old")
+        .set(
+            format!("dm_ticket_revoked_hashes_version:{hex}"),
+            format!("{:020}:old", vanish_at - 50),
+        )
+        .set(format!("dm_ticket_limit_reached:{hex}"), "1")
+        .sadd(format!("dm_ticket_hashes:{hex}"), "tickethash-new")
+        .set(
+            format!("dm_ticket_hashes_version:{hex}"),
+            format!("{:020}:new", vanish_at + 50),
+        )
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let removed = crate::preferences::delete_user_preferences_before(&pool, &hex, vanish_at)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        removed, 3,
+        "the pre-vanish revoked set, its stamp and the stop go; the restored registrations stay"
+    );
+    assert!(
+        exists(&pool, &format!("dm_ticket_hashes:{hex}")).await,
+        "a post-vanish registration is a restore, not residue"
+    );
+    assert!(exists(&pool, &format!("dm_ticket_hashes_version:{hex}")).await);
+    assert!(!exists(&pool, &format!("dm_ticket_revoked_hashes:{hex}")).await);
+    assert!(!exists(&pool, &format!("dm_ticket_revoked_hashes_version:{hex}")).await);
+    assert!(
+        !exists(&pool, &format!("dm_ticket_limit_reached:{hex}")).await,
+        "the permanent contact stop must not outlive the account it stopped"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("dm_ticket_hashes:{hex}"),
+            format!("dm_ticket_hashes_version:{hex}"),
+        ],
+    )
+    .await;
+}
+
 /// One notify list carries both halves of the bell relation, and the apply
 /// must move the series views exactly like the creator views: index both
 /// from a list, clear the dropped coordinates reverse-index first, and
@@ -2438,7 +2650,10 @@ async fn series_bells_ride_the_notify_list_apply() {
             &pool,
             &subscriber,
             &[],
-            &[coordinate_a.clone(), coordinate_b.clone()],
+            &[
+                series_coordinate(&coordinate_a),
+                series_coordinate(&coordinate_b)
+            ],
             now_secs(),
             &test_event_id(101),
         )
@@ -2466,7 +2681,7 @@ async fn series_bells_ride_the_notify_list_apply() {
         &pool,
         &subscriber,
         &[],
-        std::slice::from_ref(&coordinate_a),
+        std::slice::from_ref(&series_coordinate(&coordinate_a)),
         now_secs() + 10,
         &test_event_id(102),
     )
@@ -2495,7 +2710,7 @@ async fn series_bells_ride_the_notify_list_apply() {
             &pool,
             &subscriber,
             &[],
-            std::slice::from_ref(&coordinate_b),
+            std::slice::from_ref(&series_coordinate(&coordinate_b)),
             now_secs(),
             &test_event_id(103),
         )
@@ -2546,7 +2761,7 @@ async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
             &pool,
             &user,
             &[],
-            std::slice::from_ref(&coordinate),
+            std::slice::from_ref(&series_coordinate(&coordinate)),
             list_at,
             &test_event_id(104),
         )
@@ -2583,7 +2798,7 @@ async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
             &pool,
             &user,
             &[],
-            std::slice::from_ref(&coordinate),
+            std::slice::from_ref(&series_coordinate(&coordinate)),
             list_at,
             &test_event_id(104),
         )
@@ -2626,7 +2841,7 @@ async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
         &pool,
         &subscriber,
         &[],
-        std::slice::from_ref(&coordinate),
+        std::slice::from_ref(&series_coordinate(&coordinate)),
         pre_record_at,
         &test_event_id(105),
     )
@@ -2648,7 +2863,7 @@ async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
             &pool,
             &subscriber,
             &[],
-            std::slice::from_ref(&coordinate),
+            std::slice::from_ref(&series_coordinate(&coordinate)),
             pre_record_at,
             &test_event_id(105),
         )
@@ -2681,7 +2896,7 @@ async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
         &pool,
         &subscriber,
         &[],
-        std::slice::from_ref(&coordinate),
+        std::slice::from_ref(&series_coordinate(&coordinate)),
         post_record_at,
         &test_event_id(106),
     )
@@ -2741,7 +2956,7 @@ async fn an_author_whose_only_state_is_series_watchers_bills_the_sweep_budget() 
         &pool,
         &fan,
         &[],
-        std::slice::from_ref(&coordinate),
+        std::slice::from_ref(&series_coordinate(&coordinate)),
         list_at,
         &test_event_id(107),
     )

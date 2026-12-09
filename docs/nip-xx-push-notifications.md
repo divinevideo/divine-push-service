@@ -30,6 +30,8 @@ All event content fields MUST contain NIP-44 ciphertext strings. The decrypted p
 
 A service MAY additionally read a public NIP-51 list to support per-author
 subscriptions; see [Author subscriptions](#author-subscriptions-kind-30000).
+The same list MAY carry series subscriptions; see
+[Series subscriptions](#series-subscriptions-divine-extension).
 That list is deliberately **not** encrypted, because the service must be able to
 read it. It is not one of the control kinds above and carries no ciphertext.
 
@@ -226,6 +228,57 @@ An empty `kinds` array disables all notifications. Services SHOULD define sensib
 pushes. Missing values read as `false`; the event-kind list never implies
 campaign consent.
 
+A service MAY gate direct-message alerts on per-contact push tickets. In this
+service the content then also carries two lists of ticket hashes, each the
+unpadded base64url encoding of the first 16 bytes of SHA-256 over a 32-byte
+ticket:
+
+```json
+{
+  "kinds": [1059],
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
+```
+
+A ticket-only update omits `kinds` and `campaignsEnabled`, carrying only the
+ticket lists it changes. In that case the service preserves the ordinary
+notification preferences, campaign consent and their ordering stamp.
+`campaignsEnabled` cannot change consent without `kinds`. Full preference
+payloads keep their existing semantics: `kinds: []` is an opt-out, and omitted
+`campaignsEnabled` defaults to false when `kinds` is present. Deploy service
+support first; older versions ignore ticket-only payloads.
+
+- `dmTicketHashes` lists the tickets the account has issued; a DM alert is sent
+  only for a ticket in it.
+- `dmTicketRevokedHashes` lists revoked tickets. A revoked hash never alerts,
+  even while it is still listed in `dmTicketHashes`.
+
+An omitted list (or `null`) leaves that group unchanged. A present active list
+replaces its stored registrations by `created_at`, with the lower event id
+winning a tie; `dmTicketHashes: []` clears registrations. Revoked hashes are
+retained monotonically: every semantically valid, signed and targeted preference update contributes, regardless of
+ordering, and `dmTicketRevokedHashes: []` does not clear them. Revocations are
+removed from active registrations before applying their cap.
+
+At 2400 retained distinct revoked hashes, the service permanently stops contact
+DM alerts for the account. Revocations and the stop marker have no TTL, and
+ordinary preference or ticket updates cannot reset the stop. There is no
+automatic recovery; it requires a future explicit ticket-rotation protocol.
+Ordinary messages, classified notices and other push classes are unaffected.
+While contact alerts are enabled, the service applies old revocation evidence
+through all-time targeted control history and a live subscription without an
+age cutoff. Contact alerts remain
+closed until bounded replay receives explicit complete EOSE and the handler
+acknowledges application. Incomplete history or relay recovery pauses contact
+alerts and retries; it never resets permanent account saturation. This relies on
+the configured trusted relay retaining controls and honoring its advertised
+query limit and EOSE completeness. Ordinary delivery is unaffected.
+
+Malformed entries are dropped without failing valid revocations or ordinary
+preference changes. See the service's developer guide for limits and delivery
+rules.
+
 ### Author subscriptions (kind 30000)
 
 Every trigger described so far is *someone acted on your content*, resolved from
@@ -261,8 +314,9 @@ Requirements:
   that is not a canonical series address MUST be ignored rather than indexed,
   and services SHOULD bound the number of tags honored from one list the way
   they bound the `p` tags.
-- An empty `p` set is **valid** and means "no subscriptions". Services MUST treat
-  it as a clearing update, not as a malformed event.
+- An empty `p` set is **valid** and clears the subscriber's author subscriptions.
+  Services MUST apply the update even when there are no `p` tags. Series
+  subscriptions are read independently from the same list's `a` tags.
 - Services MUST ignore kind 30000 events whose `d` tag is not exactly `notify`.
 - Services MUST NOT age these events out on a replay horizon. A list published
   long ago and never edited is still current.
@@ -290,6 +344,64 @@ SHOULD surface that rather than implying the subscription is private.
 Notifications generated this way SHOULD be rate-limited per (subscriber, author);
 a prolific author otherwise trains users into disabling notifications entirely.
 
+### Series subscriptions (Divine extension)
+
+**This is a Divine extension to NIP-51, not part of it.** NIP-51 defines kind
+30000 follow sets with `p` tags only. Clients that do not know this extension
+ignore the extra tags, so publishing them does not break the list for anyone
+else, and a service that does not support it keeps working from the `p` tags.
+
+A series is a NIP-51 kind 30005 list owned by its creator. A video (kind 34236)
+that is an episode of a series names it with a marked `a` tag:
+
+```json
+["a", "30005:<creator-pubkey-hex>:<series-d-tag>", "", "series"]
+```
+
+To be told about new episodes, a user adds one `a` tag per series to the same
+`d=notify` list that holds their author subscriptions:
+
+```json
+{
+  "kind": 30000,
+  "tags": [
+    ["d", "notify"],
+    ["title", "Notify"],
+    ["p", "<author-pubkey-hex>"],
+    ["a", "30005:<creator-pubkey-hex>:<series-d-tag>"]
+  ],
+  "content": ""
+}
+```
+
+A list may hold only `p` tags, only `a` tags, both, or neither.
+
+Requirements:
+
+- Every requirement of [Author subscriptions](#author-subscriptions-kind-30000)
+  applies to the list as a whole. In particular, each publish replaces the `p`
+  set and the `a` set together, so a list with no `a` tags clears every series
+  subscription, and the out-of-order and tie rules cover both sets with one
+  guard.
+- An `a` tag subscribes to a series only when its value is a canonical kind
+  30005 coordinate: `30005:`, the creator's pubkey as 64 lowercase hex
+  characters, `:`, and a non-empty `d` tag. Services MUST ignore other `a` tags,
+  including coordinates of other kinds. The coordinate is compared as an exact
+  string, so clients MUST write it in that form.
+- On a video, only an `a` tag whose fourth element is `series` names the
+  series. Services MUST honour it only when the coordinate's pubkey equals the
+  video's author: anyone can tag their own video with any coordinate, and
+  honouring a foreign one would let a stranger push their videos to another
+  creator's subscribers. When several marked tags qualify, the first one wins.
+- A series subscription qualifies only for episodes of that series. When both
+  an author subscription and a series subscription qualify for the same
+  notification, services MUST deduplicate delivery per recipient and video.
+- Series notifications are author notifications: the same per-(subscriber,
+  author) rate limit, the same preference category, and the same per-recipient
+  deduplication across NIP-33 edits apply, keyed by the video's author.
+
+Series subscriptions are as public as author subscriptions. Clients SHOULD say
+so rather than implying a series bell is private.
 ### Account deletion (NIP-62 request to vanish)
 
 When a user deletes their account, the client publishes a
@@ -317,8 +429,12 @@ every account-scoped record it holds for that pubkey:
   device and owner entries and its activity-token binding, while the
   ended-state tombstone survives briefly so a replayed `active` registration
   cannot restart a card for the deleted account;
-- notification preferences, the preference version stamp and campaign consent;
-- delivery budgets, visit generations and interruption-policy state;
+- notification preferences, the preference version stamp, campaign consent,
+  and the DM push-ticket state — active registrations, monotonic revocations,
+  the permanent contact stop, and both halves' ordering stamps;
+- delivery budgets, visit generations and interruption-policy state, for every
+  delivery class — the contact class's reservations and open per-ticket
+  decision windows included;
 - bell subscriptions, both the account's own list and its entries in every
   author's subscriber index, plus the subscriber index of the deleted account
   itself — and, where the list also carries series subscriptions, the same

@@ -9,6 +9,7 @@
 
 use crate::error::{Result, ServiceError};
 use crate::redis_connection::PrimaryConnectionManager;
+use crate::series::SeriesCoordinate;
 use bb8_redis::bb8::Pool;
 use nostr_sdk::{EventId, PublicKey, Timestamp};
 use redis::{RedisResult, Script, Value};
@@ -23,13 +24,13 @@ pub type RedisPool = Pool<PrimaryConnectionManager>;
 
 // Redis key constants
 const STALE_TOKENS_ZSET: &str = "stale_tokens";
-const TOKEN_TO_PUBKEY_HASH: &str = "token_to_pubkey";
+pub(crate) const TOKEN_TO_PUBKEY_HASH: &str = "token_to_pubkey";
 const TOKEN_TIMEZONE_NAMES_HASH: &str = "token_timezone_names";
 const TOKEN_TIMEZONE_OFFSETS_HASH: &str = "token_timezone_offsets";
 const TOKEN_CAMPAIGN_TARGET_TYPES_HASH: &str = "token_campaign_target_types";
 // Store the capable registration's owner as the capability value so a
 // device moving accounts during preflight cannot be selected for its old owner.
-const TOKEN_DM_ROUTING_OWNERS_HASH: &str = "token_dm_routing_owners";
+pub(crate) const TOKEN_DM_ROUTING_OWNERS_HASH: &str = "token_dm_routing_owners";
 const TOKEN_RELEASE_METADATA_HASH: &str = "token_release_metadata";
 const NEW_POST_FANOUT_JOBS_ZSET: &str = "new_post_fanout_jobs";
 const USER_TOKENS_PREFIX: &str = "user_tokens:";
@@ -172,12 +173,62 @@ pub async fn all_registered_pubkeys(pool: &RedisPool) -> Result<Vec<String>> {
     Ok(pubkeys.into_iter().collect())
 }
 
+// KEYS are active hashes, retained revocations and the permanent stop marker.
+// Only a full retained set can create state here; unknown tickets cannot.
+const CONTACT_TICKET_ALLOWED_SCRIPT: &str = r#"
+    if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
+    if redis.call('SCARD', KEYS[2]) >= tonumber(ARGV[2]) then
+        redis.call('SET', KEYS[3], 1)
+        return 0
+    end
+    if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then return 0 end
+    if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return 0 end
+    return 1
+"#;
+
+/// True when `recipient` has registered `ticket_hash`, has not revoked it,
+/// and has not reached the retained-revocation limit.
+///
+/// A preexisting full set persists the permanent stop when checked. Unknown
+/// tickets otherwise leave no state behind. Delivery checks again in
+/// [`direct_message_tokens`], with the reservation in
+/// [`crate::notification_delivery::validate_contact_reservation`] just before
+/// sending starts, and per device after OAuth in
+/// [`crate::notification_delivery::validate_contact_dispatch`].
+pub(crate) async fn contact_ticket_allowed(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    ticket_hash: &str,
+) -> Result<bool> {
+    static ALLOWED: std::sync::LazyLock<redis::Script> =
+        std::sync::LazyLock::new(|| redis::Script::new(CONTACT_TICKET_ALLOWED_SCRIPT));
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
+    ALLOWED
+        .key(crate::preferences::build_dm_ticket_hashes_key(&owner))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(
+            &owner,
+        ))
+        .arg(ticket_hash)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)
+}
+
 /// Filter awake devices against the current account choice and the owner
 /// of each device's routing capability in the same Redis snapshot.
 pub(crate) async fn direct_message_tokens(
     pool: &RedisPool,
     recipient: &PublicKey,
     awake: Vec<String>,
+    ticket_hash: Option<&str>,
 ) -> Result<Vec<String>> {
     if awake.is_empty() {
         return Ok(awake);
@@ -187,16 +238,48 @@ pub(crate) async fn direct_message_tokens(
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
-    let (prefs, routing_owners): (Option<String>, Vec<Option<String>>) = redis::pipe()
-        .atomic()
+    // Consent, device capability and ticket membership are read in one atomic
+    // snapshot, so a preference update cannot split them.
+    let mut pipe = redis::pipe();
+    pipe.atomic()
         .get(crate::preferences::build_preferences_key(&owner))
         .cmd("HMGET")
         .arg(TOKEN_DM_ROUTING_OWNERS_HASH)
-        .arg(&awake)
-        .query_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
+        .arg(&awake);
+    let ((prefs, routing_owners), registered): ((Option<String>, Vec<Option<String>>), bool) =
+        match ticket_hash {
+            Some(hash) => {
+                // Execute the same admission guard inside this atomic snapshot.
+                pipe.cmd("EVAL")
+                    .arg(CONTACT_TICKET_ALLOWED_SCRIPT)
+                    .arg(3)
+                    .arg(crate::preferences::build_dm_ticket_hashes_key(&owner))
+                    .arg(crate::preferences::build_dm_ticket_revoked_hashes_key(
+                        &owner,
+                    ))
+                    .arg(crate::preferences::build_dm_ticket_limit_reached_key(
+                        &owner,
+                    ))
+                    .arg(hash)
+                    .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES);
+                let (prefs, routing_owners, allowed): (_, _, bool) = pipe
+                    .query_async(&mut *conn)
+                    .await
+                    .map_err(ServiceError::Redis)?;
+                ((prefs, routing_owners), allowed)
+            }
+            None => (
+                pipe.query_async(&mut *conn)
+                    .await
+                    .map_err(ServiceError::Redis)?,
+                true,
+            ),
+        };
     if !crate::preferences::explicit_dm_consent(prefs.as_deref()) {
+        return Ok(Vec::new());
+    }
+    if !registered {
+        crate::notification_delivery::outcome("dm_ticket_rejected");
         return Ok(Vec::new());
     }
     Ok(awake
@@ -1496,10 +1579,12 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   token — through a Live Activity registration, a preference update,
 ///   or a notify list — still has state and bills the purge budget. The
 ///   probe list is every direct account-scoped family, TTL'd ones
-///   included — tokens, preferences, campaign consent, the bell list and
-///   its ordering stamp, the reverse watcher index, the series bell set,
-///   Live Activities, the visit/activity keys, and the delivery budgets
-///   and generations — with one shape the gate cannot see: the watcher
+///   included — tokens, preferences, campaign consent, the DM push-ticket
+///   sets and their permanent contact stop, the bell list and its ordering
+///   stamp, the reverse watcher index, the series bell set, Live
+///   Activities, the visit/activity keys, the delivery budgets and
+///   generations of all three delivery classes — with one shape the gate
+///   cannot see: the watcher
 ///   sets of series the account *authored* are keyed by series coordinate,
 ///   so an author holding nothing else has no O(1) key to probe and a
 ///   pattern scan has no place in the gate's atomic script. Such an
@@ -1583,6 +1668,10 @@ pub async fn gate_account_purge(
           and redis.call('EXISTS', KEYS[18]) == 0
           and redis.call('EXISTS', KEYS[19]) == 0
           and redis.call('EXISTS', KEYS[22]) == 0
+          and redis.call('EXISTS', KEYS[23]) == 0
+          and redis.call('EXISTS', KEYS[24]) == 0
+          and redis.call('EXISTS', KEYS[25]) == 0
+          and redis.call('EXISTS', KEYS[26]) == 0
         if not empty then
           write_record()
         end
@@ -1640,6 +1729,14 @@ pub async fn gate_account_purge(
         .key(ACCOUNT_PURGE_SWEEP_RATE_KEY)
         .key(account_purge_vanish_at_key(pubkey))
         .key(build_notify_series_subs_key(pubkey))
+        .key(crate::preferences::build_dm_ticket_hashes_key(&hex))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(&hex))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(&hex))
+        .key(format!(
+            "{}:{}",
+            crate::notification_delivery::CONTACT_BUDGET_PREFIX,
+            hex
+        ))
         .arg(lock_secs)
         .arg(claim_secs)
         .arg(event_id.to_hex())
@@ -2490,8 +2587,15 @@ fn build_notify_series_subs_key(subscriber: &PublicKey) -> String {
 /// Prefix of the series reverse index: one subscriber set per belled series,
 /// keyed by the canonical `30005:<creator>:<d-tag>` coordinate the forward
 /// set holds as a member. Kept as a prefix (not a built key) because the
-/// Lua scripts below compose watcher keys from it.
+/// Lua scripts below compose watcher keys from it; the episode fan-out's
+/// paged reads go through [`build_notify_series_watchers_key`].
 const NOTIFY_SERIES_WATCHERS_PREFIX: &str = "notify_series_watchers:";
+
+/// Reverse index: subscribers watching this series. Read when an episode of it
+/// is published.
+fn build_notify_series_watchers_key(series: &SeriesCoordinate) -> String {
+    format!("{}{}", NOTIFY_SERIES_WATCHERS_PREFIX, series.as_str())
+}
 
 /// Every series watcher set for a series `pubkey_hex` authored — the
 /// account as a series *creator*, the series analogue of
@@ -2508,15 +2612,29 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
     format!("notify_rate:{}:{}", subscriber.to_hex(), creator.to_hex())
 }
 
+/// Diff-and-apply a replacement notify list that bells creators only.
+///
+/// Shorthand for [`replace_notify_list`] with no series: a list carrying only
+/// `p` tags. Like any replacement, it clears series bells the subscriber held.
+pub async fn replace_notify_subscriptions(
+    pool: &RedisPool,
+    subscriber: &PublicKey,
+    creators: &[PublicKey],
+    created_at: u64,
+    event_id: &EventId,
+) -> Result<bool> {
+    replace_notify_list(pool, subscriber, creators, &[], created_at, event_id).await
+}
+
 /// Diff-and-apply a replacement notify list atomically.
 ///
-/// `notify_subs` and `notify_watchers` are two views of the same relation and
-/// must move together, so the whole diff runs in one Lua script rather than a
-/// read-then-write from the caller. The series bells are a second relation
-/// riding the same list — `notify_series_subs` and `notify_series_watchers`,
-/// one coordinate in place of the creator — and move in the same script for
-/// the same reason: a half-applied list must never leave the two views
-/// disagreeing about whether a series is belled.
+/// The list holds two relations: creators (`p` tags, `notify_subs` and
+/// `notify_watchers`) and series (`a` tags, `notify_series_subs` and
+/// `notify_series_watchers`). Each pair is a forward and a reverse view of the
+/// same relation and must move together, and both relations come from one
+/// replaceable event, so one Lua script applies both diffs without interleaving
+/// another revision. One `notify_subs_ts` stamp guards both and advances only
+/// after both diffs finish.
 ///
 /// The script re-checks the stored `created_at` internally: a relay can deliver
 /// an older replacement after a newer one, and an advisory check in the caller
@@ -2602,60 +2720,25 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 /// help — only re-belling that exact creator and unbelling again would, which
 /// is not something a user would think to do.
 ///
+/// The series relation follows the same write order and the same recovery
+/// argument, with `notify_series_subs` as its forward set.
+///
 /// `creators` and `series` must already be bounded by the caller
 /// (`notify_list_max_creators`, `notify_list_max_series`): the script runs as
 /// one blocking unit and Redis is single-threaded, so an unbounded list stalls
 /// the instance for every user.
 ///
 /// Not Redis Cluster safe: the script writes `notify_watchers:*` and
-/// `notify_series_watchers:*` keys that are not declared in `KEYS`, because
-/// the set of creators and series is only known from the event body. This
-/// deployment uses single-instance Redis (see `docker-compose.yml`); moving
-/// to Cluster requires resharding this into one call per creator slot or a
-/// hash-tagged key layout.
+/// `notify_series_watchers:*` keys that are not declared in `KEYS`, because the
+/// set of creators and series is only known from the event body. This
+/// deployment uses single-instance Redis (see `docker-compose.yml`); moving to
+/// Cluster requires resharding this into one call per slot or a hash-tagged
+/// key layout.
 pub async fn replace_notify_list(
     pool: &RedisPool,
     subscriber: &PublicKey,
     creators: &[PublicKey],
-    series: &[String],
-    created_at: u64,
-    event_id: &EventId,
-) -> Result<bool> {
-    replace_notify_list_impl(
-        pool, subscriber, creators, series, true, created_at, event_id,
-    )
-    .await
-}
-
-/// Applies one notify list's `p` tags only, leaving any series bells
-/// untouched.
-///
-/// The behavior this name has always meant: the creator bells, and nothing
-/// else. The full-list apply — the series bells the list's `a` tags carry
-/// included — is [`replace_notify_list`]; callers that never saw an `a` tag
-/// keep a series-agnostic entry point, and its "empty list" clears the
-/// creator bells only.
-pub async fn replace_notify_subscriptions(
-    pool: &RedisPool,
-    subscriber: &PublicKey,
-    creators: &[PublicKey],
-    created_at: u64,
-    event_id: &EventId,
-) -> Result<bool> {
-    replace_notify_list_impl(pool, subscriber, creators, &[], false, created_at, event_id).await
-}
-
-/// The shared apply: one script, with the series half in or out of scope.
-///
-/// `apply_series == false` leaves the series keys untouched rather than
-/// treating an absent series list as "unbelled every series", so the p-tag
-/// entry point cannot be tricked into clearing bells it never read.
-async fn replace_notify_list_impl(
-    pool: &RedisPool,
-    subscriber: &PublicKey,
-    creators: &[PublicKey],
-    series: &[String],
-    apply_series: bool,
+    series: &[SeriesCoordinate],
     created_at: u64,
     event_id: &EventId,
 ) -> Result<bool> {
@@ -2710,116 +2793,74 @@ async fn replace_notify_list_impl(
           end
         end
 
-        local prefix = ARGV[2]
         local subscriber = ARGV[3]
+        local first_creator = 7
+        local first_series = first_creator + 2 * tonumber(ARGV[6])
 
-        -- Creators arrive at a fixed offset with a known count, because the
-        -- series coordinates and their tombstone preimages follow them in
-        -- the same ARGV.
-        local creator_count = tonumber(ARGV[7])
-        local incoming = {}
-        for i = 8, 7 + 2 * creator_count, 2 do
-          incoming[ARGV[i]] = true
-        end
-
-        -- Drop the subscriber from creators no longer on the list, reverse
-        -- index first. Applying the difference rather than replacing the
-        -- forward set wholesale is what keeps a half-applied script
-        -- recoverable; see the ordering note in the function doc. An empty
-        -- incoming list is legitimate (the user unbelled everyone) and Redis
-        -- drops the key once its last member is removed.
-        local previous = redis.call('SMEMBERS', KEYS[1])
-        for _, creator in ipairs(previous) do
-          if not incoming[creator] then
-            redis.call('SREM', prefix .. creator, subscriber)
-            redis.call('SREM', KEYS[1], creator)
+        -- Replace one relation: the forward set `forward_key` and the reverse
+        -- sets `prefix .. member`, from the members in ARGV[from..to]. Each
+        -- member arrives interleaved with the preimage of the deletion-record
+        -- key of its author — the creator for a `p` tag, the series' creator
+        -- for an `a` tag — because Lua cannot hash and the record key never
+        -- carries the raw pubkey.
+        local function apply(forward_key, prefix, from, to)
+          local incoming = {}
+          for i = from, to, 2 do
+            incoming[ARGV[i]] = true
           end
-        end
 
-        -- Add the new ones, forward index first, for the same reason. Both
-        -- writes are unconditional, and the second one is why: re-asserting the
-        -- reverse entry for a creator already on the forward set is exactly
-        -- what lets an exact replay repair a `notify_watchers:*` that Redis
-        -- lost while `notify_subs:*` survived. Skipping either write when the
-        -- creator "is already applied" would take that repair away, and the
-        -- forward `SADD` it would save is a no-op on a member anyway.
-        --
-        -- One exception: a creator whose account was deleted *before this
-        -- list was published*. Re-asserting would rebuild
-        -- `notify_watchers:{deleted}` from any replay, so the creator is
-        -- kept out of the reverse index and dropped from the forward set
-        -- while the record stands and predates the list. A list published
-        -- *after* the creator's recorded deletion can only come from a
-        -- live lister naming a creator they want bells from — a restored
-        -- creator included, since the record is never cleared and a fresh
-        -- list postdates it — so it applies as an ordinary addition.
-        -- The reverse entry is removed on the drop, not just left
-        -- unwritten: a membership that predates the record — a
-        -- cross-replica purge racing this apply, or a Redis partial loss —
-        -- must not survive either, or `notify_watchers:{deleted-pubkey}`
-        -- would persist while every replay claims no list can rebuild it.
-        --
-        -- Creators arrive interleaved with the preimage of their own
-        -- tombstone key (`creator`, `blake3(creator)`): Lua cannot hash, and
-        -- the tombstone key never carries the raw pubkey.
-        for i = 8, 7 + 2 * creator_count, 2 do
-          local creator = ARGV[i]
-          local creator_recorded = redis.call('GET', ARGV[i+1])
-          if creator_recorded and incoming_at <= tonumber(creator_recorded) then
-            redis.call('SREM', prefix .. creator, subscriber)
-            redis.call('SREM', KEYS[1], creator)
-          else
-            redis.call('SADD', KEYS[1], creator)
-            redis.call('SADD', prefix .. creator, subscriber)
-          end
-        end
-
-        -- The series bells ride the same list under the same rules, with
-        -- the coordinate standing in for the creator: removals clear the
-        -- reverse index first, additions write the forward set first, an
-        -- empty series list is a legitimate "unbelled every series", and
-        -- both halves are re-asserted so an exact replay repairs the
-        -- `notify_series_watchers:*` side of a Redis partial loss.
-        --
-        -- The same deletion-record check guards the additions, one level
-        -- deeper: the coordinate names the series' creator, whose record
-        -- preimage arrives with the coordinate for the same reason the
-        -- creators' do. A series whose creator's record stands and predates
-        -- this list is skip-and-strip — reverse membership first, then the
-        -- forward coordinate — so a replayed pre-deletion list cannot
-        -- rebuild `notify_series_watchers` for a deleted creator's series;
-        -- a list published after the creator's recorded deletion can only
-        -- come from a live lister, so it applies, the same
-        -- restored-creator rule the p tags follow.
-        --
-        -- The whole section runs only when the caller put the series half
-        -- in scope; the p-tag-only entry point leaves these keys alone.
-        if ARGV[6] == '1' then
-          local series_prefix = ARGV[5]
-          local series_first = 8 + 2 * creator_count
-          local incoming_series = {}
-          for i = series_first, #ARGV, 2 do
-            incoming_series[ARGV[i]] = true
-          end
-          local previous_series = redis.call('SMEMBERS', KEYS[4])
-          for _, coordinate in ipairs(previous_series) do
-            if not incoming_series[coordinate] then
-              redis.call('SREM', series_prefix .. coordinate, subscriber)
-              redis.call('SREM', KEYS[4], coordinate)
+          -- Drop the subscriber from members no longer on the list, reverse
+          -- index first. Applying the difference rather than replacing the
+          -- forward set wholesale is what keeps a half-applied script
+          -- recoverable; see the ordering note in the function doc. An empty
+          -- incoming list is legitimate (the user unbelled everything) and
+          -- Redis drops the key once its last member is removed.
+          local previous = redis.call('SMEMBERS', forward_key)
+          for _, member in ipairs(previous) do
+            if not incoming[member] then
+              redis.call('SREM', prefix .. member, subscriber)
+              redis.call('SREM', forward_key, member)
             end
           end
-          for i = series_first, #ARGV, 2 do
-            local coordinate = ARGV[i]
-            local creator_recorded = redis.call('GET', ARGV[i+1])
-            if creator_recorded and incoming_at <= tonumber(creator_recorded) then
-              redis.call('SREM', series_prefix .. coordinate, subscriber)
-              redis.call('SREM', KEYS[4], coordinate)
+
+          -- Add the new ones, forward index first, for the same reason. Both
+          -- writes are unconditional, and the second one is why: re-asserting
+          -- the reverse entry for a member already on the forward set is
+          -- exactly what lets an exact replay repair a reverse set that Redis
+          -- lost while the forward set survived. Skipping either write when
+          -- the member "is already applied" would take that repair away, and
+          -- the forward `SADD` it would save is a no-op on a member anyway.
+          --
+          -- One exception: a member whose author's account was deleted
+          -- *before this list was published*. Re-asserting would rebuild
+          -- `notify_watchers:{deleted}` — or, one tag kind deeper,
+          -- `notify_series_watchers` for a deleted creator's series — from
+          -- any replay, so the member is kept out of the reverse index and
+          -- dropped from the forward set while the record stands and predates
+          -- the list. A list published *after* the recorded deletion can only
+          -- come from a live lister naming someone they want bells from — a
+          -- restored creator included, since the record is never cleared and a
+          -- fresh list postdates it — so it applies as an ordinary addition.
+          -- The reverse entry is removed on the drop, not just left
+          -- unwritten: a membership that predates the record — a
+          -- cross-replica purge racing this apply, or a Redis partial loss —
+          -- must not survive either, or the deleted account's watcher sets
+          -- would persist while every replay claims no list can rebuild them.
+          for i = from, to, 2 do
+            local member = ARGV[i]
+            local author_recorded = redis.call('GET', ARGV[i+1])
+            if author_recorded and incoming_at <= tonumber(author_recorded) then
+              redis.call('SREM', prefix .. member, subscriber)
+              redis.call('SREM', forward_key, member)
             else
-              redis.call('SADD', KEYS[4], coordinate)
-              redis.call('SADD', series_prefix .. coordinate, subscriber)
+              redis.call('SADD', forward_key, member)
+              redis.call('SADD', prefix .. member, subscriber)
             end
           end
         end
+
+        apply(KEYS[1], ARGV[2], first_creator, first_series - 1)
+        apply(KEYS[4], ARGV[5], first_series, #ARGV)
 
         -- ARGV[1] verbatim rather than `incoming_at`, so the stored timestamp
         -- is the caller's decimal string and never Lua's float formatting.
@@ -2844,25 +2885,16 @@ async fn replace_notify_list_impl(
         .arg(subscriber.to_hex())
         .arg(event_id.to_hex())
         .arg(NOTIFY_SERIES_WATCHERS_PREFIX)
-        .arg(if apply_series { "1" } else { "0" })
         .arg(creators.len());
     for creator in creators {
         invocation
             .arg(creator.to_hex())
             .arg(account_purge_tombstone_key(creator));
     }
-    if apply_series {
-        for coordinate in series {
-            let creator_hex = coordinate.split(':').nth(1).ok_or_else(|| {
-                ServiceError::Internal(format!("series coordinate missing creator: {coordinate}"))
-            })?;
-            let creator = PublicKey::from_hex(creator_hex).map_err(|e| {
-                ServiceError::Internal(format!("series coordinate creator unparseable: {e}"))
-            })?;
-            invocation
-                .arg(coordinate)
-                .arg(account_purge_tombstone_key(&creator));
-        }
+    for coordinate in series {
+        invocation
+            .arg(coordinate.as_str())
+            .arg(account_purge_tombstone_key(coordinate.creator()));
     }
 
     let applied: i64 = invocation
@@ -3167,13 +3199,40 @@ pub async fn get_notify_watchers_page(
     cursor: u64,
     count: usize,
 ) -> Result<NotifyWatcherPage> {
+    scan_watchers_page(pool, build_notify_watchers_key(creator), cursor, count).await
+}
+
+/// Read one SSCAN page of subscribers watching `series`.
+///
+/// The episode stage of the same fan-out; see `get_notify_watchers_page`.
+pub async fn get_series_watchers_page(
+    pool: &RedisPool,
+    series: &SeriesCoordinate,
+    cursor: u64,
+    count: usize,
+) -> Result<NotifyWatcherPage> {
+    scan_watchers_page(
+        pool,
+        build_notify_series_watchers_key(series),
+        cursor,
+        count,
+    )
+    .await
+}
+
+async fn scan_watchers_page(
+    pool: &RedisPool,
+    key: String,
+    cursor: u64,
+    count: usize,
+) -> Result<NotifyWatcherPage> {
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
     let (next_cursor, members): (u64, Vec<String>) = redis::cmd("SSCAN")
-        .arg(build_notify_watchers_key(creator))
+        .arg(&key)
         .arg(cursor)
         .arg("COUNT")
         .arg(count)
@@ -3191,8 +3250,8 @@ pub async fn get_notify_watchers_page(
                 }
             }
             Err(e) => tracing::warn!(
-                creator = %creator.to_hex(),
-                member = %member,
+                key = key.as_str(),
+                member = member.as_str(),
                 error = %e,
                 "Skipping unparseable notify watcher"
             ),
@@ -3207,14 +3266,31 @@ pub async fn get_notify_watchers_page(
 
 /// Test whether `subscriber` watches `creator`.
 ///
-/// The membership question on its own. The bell fallback in
-/// `send_notification_to_user` asks it per muted-mention recipient, and it is
-/// the whole answer it needs, so it must not pay `get_notify_watchers`'s
-/// transfer-and-parse of a creator's entire watcher set. `SISMEMBER` answers
-/// in the server. Fan-out reads use `get_notify_watchers_page`.
+/// The bell fallback checks membership per muted-mention recipient.
+/// `SISMEMBER` avoids transferring the creator's entire watcher set.
+/// Fan-out reads use `get_notify_watchers_page`.
 pub async fn is_notify_watcher(
     pool: &RedisPool,
     creator: &PublicKey,
+    subscriber: &PublicKey,
+) -> Result<bool> {
+    watcher_set_contains(pool, build_notify_watchers_key(creator), subscriber).await
+}
+
+/// Test whether `subscriber` watches `series`.
+///
+/// The series counterpart of `is_notify_watcher`, for the same bell fallback.
+pub async fn is_series_watcher(
+    pool: &RedisPool,
+    series: &SeriesCoordinate,
+    subscriber: &PublicKey,
+) -> Result<bool> {
+    watcher_set_contains(pool, build_notify_series_watchers_key(series), subscriber).await
+}
+
+async fn watcher_set_contains(
+    pool: &RedisPool,
+    key: String,
     subscriber: &PublicKey,
 ) -> Result<bool> {
     let mut conn = pool
@@ -3223,7 +3299,7 @@ pub async fn is_notify_watcher(
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
 
     redis::cmd("SISMEMBER")
-        .arg(build_notify_watchers_key(creator))
+        .arg(key)
         .arg(subscriber.to_hex())
         .query_async(&mut *conn)
         .await

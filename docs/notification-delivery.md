@@ -17,9 +17,15 @@ and device tokens:
 - No push while any of the account's devices is in the foreground. Presence
   lapses 180 seconds after a session's last foreground report, so a crashed
   app cannot suppress pushes indefinitely.
-- All notification categories, including DMs, share the older rolling bounds of five per hour
-  and twenty per day. DM preferences, timezone/quiet-hour checks, replay
-  deduplication, visit fencing, and final provider preflight still apply.
+- All notification categories, including moderation and report-outcome DMs,
+  share the older rolling bounds of five per hour and twenty per day. DM
+  preferences, timezone/quiet-hour checks, replay deduplication, visit fencing,
+  and final provider preflight still apply.
+- Contact direct messages (`direct_message`, authorized by the recipient's push
+  ticket) are the exception: they have their own bound of 60 per rolling hour
+  and one decision per recipient and ticket every 30 seconds, and neither spend
+  nor are limited by the shared five/twenty bounds. Presence, visit fencing and
+  quiet hours still apply. See the developer guide's contact-messages section.
 
 Retries reuse their identity and keep their allowance and visit generation;
 failed or ambiguous provider attempts conservatively keep their slot. Work
@@ -157,6 +163,12 @@ The additional Redis state is:
   reservations and their visit generations, with the same day-long lifetime.
   Their counts are combined atomically with nonurgent reservations for hourly
   and daily caps, while their timestamps do not affect nonurgent cooldown.
+- `delivery_contact_budget:{pubkey}` / `delivery_contact_generations:{pubkey}`:
+  contact-message reservations and their visit generations, with the same
+  day-long lifetime, counted only against the contact hourly bound.
+- `delivery_contact_window:{pubkey}:{pseudonym}`: the wrap owning a ticket's
+  30-second decision window, keyed by the HMAC pseudonym of recipient and
+  ticket hash.
 - `notification_activity:{pubkey}`: the account's visit `generation`,
   `absence_used`, and `activity_reported`. Accepted activity renews its 90-day
   expiry; duplicate or stale reports do not. Accounts without registered devices

@@ -15,10 +15,13 @@
 //! - Live Activities: each one is ended through the store's finish script,
 //!   dropping its stored FCM token, its device and owner entries and its
 //!   token binding (`live_activity::store::purge_owner`)
-//! - notification preferences, the preference version stamp and campaign
-//!   consent (`preferences::delete_user_preferences_before`)
-//! - delivery budgets and visit generations for both delivery classes
-//!   (`notification_delivery::delete_delivery_state`)
+//! - notification preferences, the preference version stamp, campaign
+//!   consent, and the DM push-ticket state — active registrations, monotonic
+//!   revocations, the permanent contact stop, and both halves' ordering
+//!   stamps (`preferences::delete_user_preferences_before`)
+//! - delivery budgets and visit generations for every delivery class —
+//!   nonurgent, direct-message, and contact reservations with their
+//!   per-ticket decision windows (`notification_delivery::delete_delivery_state`)
 //! - visit state, presence, per-session records and work-generation markers
 //!   (`activity::delete_account_state`)
 //! - bell subscriptions, including this account's membership in every
@@ -143,9 +146,10 @@ pub struct PurgeSummary {
     pub tokens: usize,
     /// Live Activities ended, with their token bindings and owner keys.
     pub live_activities: u64,
-    /// Preference, preference-version and campaign-consent keys deleted.
+    /// Preference, preference-version, campaign-consent and DM push-ticket
+    /// keys deleted.
     pub preferences: u64,
-    /// Delivery budget and generation keys deleted, both delivery classes.
+    /// Delivery budget and generation keys deleted, every delivery class.
     pub delivery_state: u64,
     /// Visit state, presence, session records and work-generation markers
     /// deleted.

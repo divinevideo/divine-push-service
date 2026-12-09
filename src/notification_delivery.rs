@@ -117,54 +117,349 @@ impl BudgetDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryClass {
     Nonurgent,
+    /// Moderation notices and report outcomes. Shares the hourly and daily
+    /// guardrails with nonurgent pushes.
     DirectMessage,
+    /// A contact's `direct_message`, authorized by the recipient's push
+    /// ticket. Has its own hourly guardrail and per-ticket decision window,
+    /// reserved through [`reserve_contact_message`]; it neither spends nor is
+    /// limited by the shared guardrails.
+    ContactMessage,
 }
 
 /// Per-class key prefixes. Each class owns its own budget and generation
 /// hashes and shares the other class's under the shared hourly/daily caps:
 /// `(own budget, own generations, other budget, other generations)`.
 impl DeliveryClass {
-    fn budget_prefixes(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    /// Budget keys for the classes that share the hourly and daily bounds.
+    fn budget_prefixes(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
         match self {
-            Self::Nonurgent => (
+            Self::Nonurgent => Some((
                 "delivery_budget",
                 "delivery_generations",
                 "delivery_dm_budget",
                 "delivery_dm_generations",
-            ),
-            Self::DirectMessage => (
+            )),
+            Self::DirectMessage => Some((
                 "delivery_dm_budget",
                 "delivery_dm_generations",
                 "delivery_budget",
                 "delivery_generations",
-            ),
+            )),
+            Self::ContactMessage => None,
         }
     }
 }
 
+fn shared_budget_prefixes(
+    class: DeliveryClass,
+) -> Result<(&'static str, &'static str, &'static str, &'static str)> {
+    class.budget_prefixes().ok_or_else(|| {
+        ServiceError::Internal("contact messages reserve through reserve_contact_message".into())
+    })
+}
+
+pub(crate) const CONTACT_BUDGET_PREFIX: &str = "delivery_contact_budget";
+const CONTACT_GENERATIONS_PREFIX: &str = "delivery_contact_generations";
+const CONTACT_WINDOW_PREFIX: &str = "delivery_contact_window";
+
+/// Bounds for contact direct messages.
+#[derive(Debug, Clone, Copy)]
+pub struct ContactLimits {
+    pub hourly_cap: u64,
+    pub window_secs: u64,
+}
+
+/// The result of reserving one contact direct-message push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactDecision {
+    Allowed,
+    /// Another wrap owns this ticket's decision window.
+    Coalesced,
+    Active,
+    StaleVisit,
+    Capped,
+    /// The account's retained-revocation limit stops contact DM alerts.
+    Disabled,
+}
+
+/// Reserve one contact push for `identity` under the ticket pseudonym
+/// `window`.
+///
+/// The first wrap for a recipient and ticket charges the recipient's contact
+/// budget and owns the ticket's decision window. A different wrap inside that
+/// window is coalesced. The owning wrap's retry resumes its decision: it is not
+/// charged again, and it re-opens its window, or restarts it if it is still
+/// open, so the window runs from the retry's push. A retry of a reservation
+/// older than an hour must still fit the hourly cap, and every retry counts in
+/// the hour it is sent.
+/// Presence and visit fencing match the other classes.
+pub async fn reserve_contact_message(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    limits: ContactLimits,
+) -> Result<ContactDecision> {
+    static RESERVE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            if redis.call('EXISTS', KEYS[6]) == 1 then return 5 end
+            if redis.call('SCARD', KEYS[7]) >= tonumber(ARGV[5]) then
+                redis.call('SET', KEYS[6], 1)
+                return 5
+            end
+            local now = tonumber(redis.call('TIME')[1])
+            local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
+            for _, id in ipairs(expired) do redis.call('HDEL', KEYS[4], id) end
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
+            redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+            local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
+            if ARGV[3] ~= '' and tonumber(ARGV[3]) ~= generation then return 2 end
+            if redis.call('ZCARD', KEYS[3]) > 0 then return 1 end
+            local owner = redis.call('GET', KEYS[5])
+            if owner and owner ~= ARGV[1] then return 3 end
+            local hour_count = redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf')
+            local previous_score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+            if previous_score then
+              local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
+              if reserved ~= generation then return 2 end
+              -- Reusing a current-hour reservation is free. Moving an older
+              -- one into this hour must still fit the hourly cap, and the
+              -- retry then counts in the hour it is sent.
+              if tonumber(previous_score) <= now - 3600 and hour_count >= tonumber(ARGV[2]) then
+                return 4
+              end
+              redis.call('ZADD', KEYS[1], now, ARGV[1])
+              redis.call('EXPIRE', KEYS[1], 86400)
+              redis.call('EXPIRE', KEYS[4], 86400)
+              -- The retry re-opens its window, or restarts it if it is still
+              -- open, so another wrap cannot push within the window of this
+              -- push. The owner check above leaves the key absent or ours.
+              redis.call('SET', KEYS[5], ARGV[1], 'EX', ARGV[4])
+              return 0
+            end
+            if hour_count >= tonumber(ARGV[2]) then
+              return 4
+            end
+            redis.call('ZADD', KEYS[1], now, ARGV[1])
+            redis.call('EXPIRE', KEYS[1], 86400)
+            redis.call('HSET', KEYS[4], ARGV[1], string.format('%.0f', generation))
+            redis.call('EXPIRE', KEYS[4], 86400)
+            redis.call('SET', KEYS[5], ARGV[1], 'EX', ARGV[4])
+            return 0
+        "#,
+        )
+    });
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    let code: u8 = RESERVE
+        .key(format!("{CONTACT_BUDGET_PREFIX}:{owner}"))
+        .key(format!("{}{owner}", crate::activity::STATE_PREFIX))
+        .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
+        .key(format!("{CONTACT_GENERATIONS_PREFIX}:{owner}"))
+        .key(format!("{CONTACT_WINDOW_PREFIX}:{owner}:{window}"))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
+        .arg(identity)
+        .arg(limits.hourly_cap)
+        .arg(generation.map(|g| g.to_string()).unwrap_or_default())
+        .arg(limits.window_secs)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    let decision = match code {
+        0 => ContactDecision::Allowed,
+        1 => ContactDecision::Active,
+        2 => ContactDecision::StaleVisit,
+        3 => ContactDecision::Coalesced,
+        4 => ContactDecision::Capped,
+        _ => ContactDecision::Disabled,
+    };
+    match decision {
+        ContactDecision::Allowed => {}
+        ContactDecision::Coalesced => outcome("dm_coalesced"),
+        ContactDecision::Active => outcome("active"),
+        ContactDecision::StaleVisit => outcome("stale_visit"),
+        ContactDecision::Capped => outcome("dm_contact_capped"),
+        ContactDecision::Disabled => outcome("dm_ticket_rejected"),
+    }
+    Ok(decision)
+}
+
+/// Recheck a contact reservation, and that `ticket_hash` is still registered
+/// and not revoked, just before sending starts. The per-device
+/// [`validate_contact_dispatch`] after OAuth is the final check. Never charges
+/// the budget or opens a window.
+pub async fn validate_contact_reservation(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    ticket_hash: &str,
+) -> Result<bool> {
+    validate_contact_check(
+        pool,
+        recipient,
+        identity,
+        window,
+        generation,
+        ticket_hash,
+        None,
+    )
+    .await
+}
+
+/// Validate current per-device consent and ownership at the provider boundary.
+pub async fn validate_contact_dispatch(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    ticket_hash: &str,
+    device: &str,
+) -> Result<bool> {
+    validate_contact_check(
+        pool,
+        recipient,
+        identity,
+        window,
+        generation,
+        ticket_hash,
+        Some(device),
+    )
+    .await
+}
+
+async fn validate_contact_check(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    window: &str,
+    generation: Option<u64>,
+    ticket_hash: &str,
+    device: Option<&str>,
+) -> Result<bool> {
+    static VALIDATE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            local prefs = false
+            if redis.call('EXISTS', KEYS[8]) == 1 then return {0, false} end
+            if redis.call('SCARD', KEYS[7]) >= tonumber(ARGV[4]) then
+                redis.call('SET', KEYS[8], 1)
+                return {0, false}
+            end
+            local now = tonumber(redis.call('TIME')[1])
+            -- A revocation applied since the preflight ticket check stops
+            -- the push.
+            if redis.call('SISMEMBER', KEYS[6], ARGV[3]) == 0 then return {0, false} end
+            if redis.call('SISMEMBER', KEYS[7], ARGV[3]) == 1 then return {0, false} end
+            if ARGV[7] == '1' then
+                if redis.call('HGET', KEYS[10], ARGV[5]) ~= ARGV[6] then return {0, false} end
+                if redis.call('HGET', KEYS[11], ARGV[5]) ~= ARGV[6] then return {0, false} end
+                prefs = redis.call('GET', KEYS[9]) or false
+            end
+            redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+            if redis.call('ZCARD', KEYS[3]) > 0 then return {0, false} end
+            local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
+            if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= generation then return {0, false} end
+            local owner = redis.call('GET', KEYS[5])
+            if owner and owner ~= ARGV[1] then return {0, false} end
+            local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+            if not score or tonumber(score) <= now - 86400 then return {0, false} end
+            local reserved = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
+            if reserved ~= generation then return {0, false} end
+            return {1, prefs}
+        "#,
+        )
+    });
+    let owner = recipient.to_hex();
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    let (allowed, prefs): (bool, Option<String>) = VALIDATE
+        .key(format!("{CONTACT_BUDGET_PREFIX}:{owner}"))
+        .key(format!("{}{owner}", crate::activity::STATE_PREFIX))
+        .key(format!("{}{owner}", crate::activity::ACTIVE_PREFIX))
+        .key(format!("{CONTACT_GENERATIONS_PREFIX}:{owner}"))
+        .key(format!("{CONTACT_WINDOW_PREFIX}:{owner}:{window}"))
+        .key(crate::preferences::build_dm_ticket_hashes_key(&owner))
+        .key(crate::preferences::build_dm_ticket_revoked_hashes_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_dm_ticket_limit_reached_key(
+            &owner,
+        ))
+        .key(crate::preferences::build_preferences_key(&owner))
+        .key(crate::redis_store::TOKEN_DM_ROUTING_OWNERS_HASH)
+        .key(crate::redis_store::TOKEN_TO_PUBKEY_HASH)
+        .arg(identity)
+        .arg(generation.map(|g| g.to_string()).unwrap_or_default())
+        .arg(ticket_hash)
+        .arg(crate::dm_ticket::MAX_REVOKED_TICKET_HASHES)
+        .arg(device.unwrap_or_default())
+        .arg(&owner)
+        .arg(u8::from(device.is_some()))
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(allowed && (device.is_none() || crate::preferences::explicit_dm_consent(prefs.as_deref())))
+}
+
 /// Deletes an account's reserved delivery identities and visit generations for
-/// both delivery classes, ending its interruption-policy history.
+/// every delivery class, ending its interruption-policy history.
 ///
 /// Part of the account-deletion purge. Returns the number of keys removed.
+/// The contact class's guardrails are separate from the shared ones, but its
+/// reservations still name the account as the recipient, so they go with the
+/// rest: the budget and generations pair through their O(1) keys, and the
+/// per-ticket decision windows through a pattern sweep — they are keyed by
+/// each ticket's HMAC pseudonym, so no single key names them, and the
+/// fixed-length hex owner segment keeps the pattern from reaching another
+/// account's windows.
 pub async fn delete_delivery_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
     let owner = recipient.to_hex();
-    // The nonurgent class's prefixes already name both classes: its own budget
-    // and generations plus the direct-message class's, so deleting all four
-    // keys clears both delivery classes' state.
+    // The nonurgent class's prefixes already name both shared classes: its own
+    // budget and generations plus the direct-message class's, so deleting the
+    // four shared keys clears both. The contact class owns its own pair.
     let (budget, generations, other_budget, other_generations) =
-        DeliveryClass::Nonurgent.budget_prefixes();
-    let keys: Vec<String> = [budget, generations, other_budget, other_generations]
-        .into_iter()
-        .map(|prefix| format!("{prefix}:{owner}"))
-        .collect();
+        shared_budget_prefixes(DeliveryClass::Nonurgent)?;
+    let mut keys: Vec<String> = [
+        budget,
+        generations,
+        other_budget,
+        other_generations,
+        CONTACT_BUDGET_PREFIX,
+        CONTACT_GENERATIONS_PREFIX,
+    ]
+    .into_iter()
+    .map(|prefix| format!("{prefix}:{owner}"))
+    .collect();
+    keys.extend(
+        crate::redis_store::scan_keys_matching(pool, &format!("{CONTACT_WINDOW_PREFIX}:{owner}:*"))
+            .await?,
+    );
+
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?;
 
-    // One `DEL` over all four keys is already atomic, so this is a plain
-    // command rather than a pipeline: redis answers an atomic pipeline with
-    // the `EXEC` array even for a single command, which does not convert to a
+    // One `DEL` over every key is already atomic, so this is a plain command
+    // rather than a pipeline: redis answers an atomic pipeline with the
+    // `EXEC` array even for a single command, which does not convert to a
     // numeric count.
     let deleted: i64 = redis::cmd("DEL")
         .arg(&keys)
@@ -205,7 +500,7 @@ pub async fn reserve_budget_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<BudgetDecision> {
-    let (budget, generations, other_budget, other_generations) = class.budget_prefixes();
+    let (budget, generations, other_budget, other_generations) = shared_budget_prefixes(class)?;
     let mut conn = pool
         .get()
         .await
@@ -325,7 +620,7 @@ pub async fn validate_reservation_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<bool> {
-    let (budget, generations, other_budget, _) = class.budget_prefixes();
+    let (budget, generations, other_budget, _) = shared_budget_prefixes(class)?;
     let mut conn = pool
         .get()
         .await

@@ -15,6 +15,7 @@ use crate::{
     models::FcmPayload,
     preferences::{self, NotificationType, UserPreferences},
     redis_store,
+    series::{self, SeriesCoordinate},
     state::AppState,
 };
 use futures_util::{stream, StreamExt};
@@ -33,6 +34,8 @@ use tracing::{debug, error, info, instrument, trace, warn};
 pub enum EventContext {
     /// Historical event being replayed (e.g., during startup or reconnection)
     Historical,
+    /// Durable preference replay, acknowledged after its Redis application.
+    PreferenceReplay(u64),
     /// Live event received in real-time
     Live,
 }
@@ -48,7 +51,8 @@ const KIND_ACCOUNT_DELETE: u16 = 62;
 const KIND_VIDEO: u16 = 34236;
 const MAX_FANOUT_ATTEMPTS: u16 = 12;
 
-/// NIP-51 people list carrying new-post ("bell") subscriptions.
+/// NIP-51 people list carrying new-post ("bell") subscriptions: creators as
+/// `p` tags and, as a Divine extension, series as `a` tags.
 const KIND_NOTIFY_LIST: u16 = 30000;
 
 /// Reserved `d` tag identifying a notify list among the user's kind 30000 lists.
@@ -92,11 +96,14 @@ pub fn is_account_delete(event: &Event) -> bool {
 ///
 /// Extracted from `run()` so the exemptions are covered by a test. Getting this
 /// composition wrong is silent: bells set more than `REPLAY_HORIZON_DAYS` ago
-/// simply never rebuild, and a vanish published during a long outage never
-/// purges, and nothing logs an error.
+/// simply never rebuild, a preference snapshot arriving late never lands, and
+/// a vanish published during a long outage never purges, and nothing logs an
+/// error.
 ///
 /// Notify lists are exempt because they are replaceable state that never goes
-/// stale. Vanish requests are exempt because they are one-shot deletion
+/// stale. Preference updates are exempt because a snapshot orders against its
+/// stored version and the contact-alert replay depends on landing every one.
+/// Vanish requests are exempt because they are one-shot deletion
 /// signals: the account is gone whatever the event's age, the purge is
 /// idempotent, and aging the event out would permanently strand whatever the
 /// service still holds for the signer. The listener gives kind 62 its own,
@@ -104,7 +111,10 @@ pub fn is_account_delete(event: &Event) -> bool {
 /// every reconnect, so the exemption is paired with a path that can actually
 /// deliver old events.
 pub fn is_beyond_replay_horizon(event: &Event) -> bool {
-    is_event_too_old(event) && !is_notify_list(event) && !is_account_delete(event)
+    is_event_too_old(event)
+        && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
+        && !is_account_delete(event)
 }
 
 /// Whether the handler loop should claim this event before routing it.
@@ -220,6 +230,10 @@ pub async fn run(
                 // Route the event based on its type
                 let handler_result = route_event(&state, &event, context, token.clone()).await;
 
+                if let EventContext::PreferenceReplay(generation) = context {
+                    state.fcm_client.contact_readiness().applied(generation, handler_result.is_ok());
+                }
+
                 match handler_result {
                     Ok(_) => {
                         trace!(event_id = %event_id, kind = %event_kind, "Handler finished successfully");
@@ -304,7 +318,10 @@ async fn route_event(
     }
 
     // Skip notification processing for historical events
-    if matches!(context, EventContext::Historical) {
+    if matches!(
+        context,
+        EventContext::Historical | EventContext::PreferenceReplay(_)
+    ) {
         debug!(event_id = %event_id, "Skipping notification processing for historical event");
         return Ok(());
     }
@@ -746,44 +763,118 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PreferencesPayload {
-        kinds: Vec<u16>,
+        #[serde(default)]
+        kinds: Option<Vec<u16>>,
         #[serde(default)]
         campaigns_enabled: bool,
+        // Read leniently so malformed ticket entries cannot discard valid
+        // entries or ordinary preference changes in the same snapshot.
+        // `None` (omitted, null or not a list) leaves the stored set unchanged.
+        #[serde(
+            default,
+            deserialize_with = "crate::dm_ticket::lenient_optional_hash_list"
+        )]
+        dm_ticket_hashes: Option<Vec<String>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::dm_ticket::lenient_optional_hash_list"
+        )]
+        dm_ticket_revoked_hashes: Option<Vec<String>>,
     }
 
     let payload: PreferencesPayload = match serde_json::from_str(&decrypted) {
         Ok(p) => p,
         Err(e) => {
             error!(
-                event_id = %event.id, pubkey = %event.pubkey, error = %e,
+                event_id = %event.id, pubkey = %event.pubkey,
+                error_kind = ?e.classify(), line = e.line(), column = e.column(),
                 "Failed to parse preferences JSON"
             );
             return Ok(());
         }
     };
-    let prefs = UserPreferences {
-        kinds: payload.kinds,
-    };
+    let prefs = payload.kinds.map(|kinds| UserPreferences { kinds });
+    // Keep enough candidates to fill the active cap after subtracting all
+    // retained revocations atomically in Redis. Incoming lists are validated
+    // and deduplicated here; the final active cap is applied in that script.
+    let registered = payload.dm_ticket_hashes.as_deref().map(|hashes| {
+        crate::dm_ticket::registered_hashes(
+            hashes,
+            payload
+                .dm_ticket_revoked_hashes
+                .as_deref()
+                .unwrap_or_default(),
+            crate::dm_ticket::MAX_TICKET_HASHES + crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
+        )
+    });
+    let revoked = payload.dm_ticket_revoked_hashes.as_deref().map(|hashes| {
+        crate::dm_ticket::registered_hashes(
+            hashes,
+            &[],
+            crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
+        )
+    });
 
     // As with other device controls, a far-future timestamp cannot pin the
-    // version forever and prevent the owner from withdrawing consent.
-    if event.created_at.as_secs()
+    // version forever and prevent the owner from withdrawing consent, so such
+    // an event's ordered groups (the kind list and the active list) are
+    // ignored. Revocations are an order-independent union that can only stop
+    // delivery, so they still apply.
+    let far_future = event.created_at.as_secs()
         > Timestamp::now()
             .as_secs()
-            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS)
-    {
+            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS);
+    if far_future && revoked.is_none() {
         return Ok(());
     }
 
-    if preferences::apply_preference_event(
+    let written = preferences::apply_preference_event(
         &state.redis_pool,
         event,
-        &prefs,
+        prefs.as_ref().filter(|_| !far_future),
         payload.campaigns_enabled,
+        registered
+            .as_ref()
+            .filter(|_| !far_future)
+            .map(|set| set.hashes.as_slice()),
+        revoked.as_ref().map(|set| set.hashes.as_slice()),
     )
-    .await?
+    .await?;
+    if let Some(registered) = registered.as_ref().filter(|_| written.dm_ticket_hashes) {
+        let overflow = registered.overflow as u64 + written.dm_ticket_hashes_overflow;
+        if overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("overflow", overflow);
+        }
+        if registered.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
+        }
+    }
+    if let Some(revoked) = revoked
+        .as_ref()
+        .filter(|_| written.dm_ticket_revoked_hashes)
     {
-        info!(event_id = %event.id, pubkey = %event.pubkey, "Updated user preferences");
+        if revoked.overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_overflow", revoked.overflow as u64);
+        }
+        if revoked.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
+        }
+    }
+    if written.any() {
+        info!(
+            event_id = %event.id,
+            pubkey = %event.pubkey,
+            preferences_applied = written.preferences,
+            dm_ticket_count = ?registered
+                .as_ref()
+                .filter(|_| written.dm_ticket_hashes)
+                .map(|_| written.dm_ticket_hashes_count),
+            dm_ticket_revoked_count = ?revoked
+                .as_ref()
+                .filter(|_| written.dm_ticket_revoked_hashes)
+                .map(|_| written.dm_ticket_revoked_hashes_count),
+            "Updated user preferences"
+        );
     }
 
     Ok(())
@@ -794,7 +885,7 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
 /// Drops self-references (belling yourself is meaningless) and unparseable `p`
 /// tags, preserving the client's tag order otherwise.
 ///
-/// Bounded at `max_creators`. `replace_notify_subscriptions` applies the whole
+/// Bounded at `max_creators`. `replace_notify_list` applies the whole
 /// diff in a single Lua script and Redis is single-threaded, so an unbounded
 /// list would let one user with an absurd number of bells stall the instance for
 /// everyone. Truncating rather than rejecting degrades gracefully: the excess
@@ -829,79 +920,12 @@ fn collect_notify_creators(event: &Event, max_creators: usize) -> Vec<PublicKey>
     creators
 }
 
-/// Extract the belled series coordinates from a notify list, deduplicated.
-///
-/// Series bells ride the same public kind 30000 `d=notify` list as the
-/// creator bells, one `a` tag per series holding its canonical
-/// `30005:<creator>:<d-tag>` coordinate. Anything else the tag may carry —
-/// other addressable kinds, malformed coordinates, unparseable creators,
-/// empty d-tags — is dropped rather than indexed: the coordinate becomes a
-/// Redis key, and only the canonical shape can be matched back to the
-/// episode fan-out. A series authored by the list signer itself is dropped
-/// like a self-referencing `p` tag: episode delivery never notifies the
-/// author, so the membership would be dead weight the purge then has to
-/// date.
-///
-/// Bounded at `max_series` for the same reason as the creators: the apply
-/// is one blocking Lua script on single-threaded Redis, and truncating
-/// rather than rejecting degrades gracefully — the excess bells simply do
-/// not deliver.
-fn collect_notify_series(event: &Event, max_series: usize) -> Vec<String> {
-    let mut series: Vec<String> = Vec::new();
-
-    for tag in event.tags.iter().filter(|t| t.kind() == TagKind::a()) {
-        let Some(coordinate) = canonical_series_coordinate(tag.content(), &event.pubkey) else {
-            continue;
-        };
-        if series.contains(&coordinate) {
-            continue;
-        }
-        if series.len() == max_series {
-            warn!(
-                event_id = %event.id,
-                pubkey = %event.pubkey,
-                max_series,
-                "Notify list exceeds the series cap; ignoring the remainder"
-            );
-            break;
-        }
-        series.push(coordinate);
-    }
-
-    series
-}
-
-/// Parse one notify-list `a` tag into the canonical
-/// `30005:<creator>:<d-tag>` series coordinate.
-///
-/// NIP-33 addresses are `<kind>:<pubkey>:<d-tag>`; only kind 30005 series
-/// are indexed, the d-tag may itself contain colons (the coordinate is
-/// split at most twice), and the creator hex is normalized through a
-/// `PublicKey` round-trip so the coordinate always matches the form the
-/// purge and the fan-out key off.
-fn canonical_series_coordinate(content: Option<&str>, signer: &PublicKey) -> Option<String> {
-    let content = content?;
-    let mut parts = content.splitn(3, ':');
-    if parts.next()? != "30005" {
-        return None;
-    }
-    let creator = PublicKey::from_hex(parts.next()?).ok()?;
-    if creator == *signer {
-        return None;
-    }
-    let d_tag = parts.next()?;
-    if d_tag.is_empty() {
-        return None;
-    }
-    Some(format!("30005:{}:{d_tag}", creator.to_hex()))
-}
-
 /// Handle a notify-list update (kind 30000, `d=notify`).
 ///
-/// Rebuilds this subscriber's slice of the reverse index from the replacement
-/// list. The list is public and unencrypted by design — the service has to be
-/// able to read it — so there is no decryption step here, unlike the control
-/// events above.
+/// Rebuilds this subscriber's slice of both reverse indexes, creators from `p`
+/// tags and series from `a` tags, from the replacement list. The list is public
+/// and unencrypted by design — the service has to be able to read it — so there
+/// is no decryption step here, unlike the control events above.
 async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()> {
     assert!(event.kind.as_u16() == KIND_NOTIFY_LIST);
 
@@ -921,11 +945,13 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
     }
 
     let creators = collect_notify_creators(event, state.settings.service.notify_list_max_creators);
-    let series = collect_notify_series(event, state.settings.service.notify_list_max_series);
+    let series =
+        series::collect_notify_series(event, state.settings.service.notify_list_max_series);
 
     // An empty list is legitimate: the user unbelled everyone. It must clear
-    // the index rather than be treated as malformed and skipped — the
-    // creators and the series alike, since one event carries both halves.
+    // the index rather than be treated as malformed and skipped. The same holds
+    // for each half: a list with `p` tags and no `a` tags clears every series
+    // bell, and the other way round.
     let applied = redis_store::replace_notify_list(
         &state.redis_pool,
         &event.pubkey,
@@ -1242,6 +1268,7 @@ async fn handle_video_content_event(
         expires_at: Timestamp::now()
             .as_secs()
             .saturating_add(state.settings.service.processed_event_ttl_secs),
+        series: None,
     };
     let job_json = serde_json::to_string(&job)?;
     let enqueued = redis_store::enqueue_initial_fanout_job(
@@ -1256,6 +1283,22 @@ async fn handle_video_content_event(
     mention_result
 }
 
+/// One durable page of new-post fan-out.
+///
+/// A video's fan-out walks the creator's watchers first and then, when the
+/// video is an episode, the series' watchers, as one chain of pages. `series`
+/// names the set this page reads; `None` is the creator's. It is omitted from
+/// creator pages so they serialize exactly as before this stage existed.
+/// Series pages are not readable that way: a replica built before this field
+/// ignores it, walks a series page as a creator page, and never queues the
+/// series stage itself. While old and new replicas share the queue, during a
+/// rolling deploy or a rollback, an episode's series watchers can be skipped;
+/// nobody is pushed twice.
+///
+/// A subscriber in both sets is pushed at most once: the second walk finds the
+/// per-event recipient claim the first one took, whether or not that walk
+/// delivered. Both sets also share the per-recipient video claim and the
+/// per-(subscriber, creator) rate limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NewPostFanoutJob {
     event_json: String,
@@ -1263,6 +1306,8 @@ struct NewPostFanoutJob {
     sender_name: Option<String>,
     attempt: u16,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    series: Option<String>,
 }
 
 /// Runs durable cursor-paged new-post fan-out outside the event-handler loop.
@@ -1363,7 +1408,7 @@ async fn process_fanout_job(
     };
 
     if fanout_job_expired(&job, Timestamp::now().as_secs()) {
-        warn!(event_id = %event.id, cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
+        warn!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
         redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         crate::metrics::new_post_fanout_retry("lifetime", "expired");
         return Ok(());
@@ -1388,18 +1433,49 @@ async fn process_fanout_job(
         return Ok(());
     }
 
-    let page = match redis_store::get_notify_watchers_page(
-        &state.redis_pool,
-        &event.pubkey,
-        job.cursor,
-        state.settings.service.new_post_fanout_page_size,
-    )
-    .await
-    {
+    // Recomputed from the event rather than trusted from the job, so the
+    // author check in `episode_series` governs every series page.
+    let episode = series::episode_series(&event);
+    let page_size = state.settings.service.new_post_fanout_page_size;
+    let page_result = match (&job.series, &episode) {
+        (None, _) => {
+            redis_store::get_notify_watchers_page(
+                &state.redis_pool,
+                &event.pubkey,
+                job.cursor,
+                page_size,
+            )
+            .await
+        }
+        (Some(stage), Some(episode)) if stage == episode.as_str() => {
+            redis_store::get_series_watchers_page(&state.redis_pool, episode, job.cursor, page_size)
+                .await
+        }
+        (Some(stage), _) => {
+            error!(event_id = %event.id, series = stage.as_str(), "Discarding series fan-out page the video does not claim");
+            redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
+            return Ok(());
+        }
+    };
+    let page = match page_result {
         Ok(page) => page,
         Err(e) => {
-            error!(event_id = %event.id, cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
-            schedule_fanout_retry(state, job_json, &job, 0, "watcher_page_read", None).await?;
+            error!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, error = %e, "Failed to read durable watcher page; scheduling retry");
+            // The rest of an unreadable set is unknown, but the next set is
+            // not: if this page exhausts its retries, an episode still moves on
+            // to its series' watchers instead of silencing them too.
+            let next_stage =
+                fanout_successor_job(&job, 0, episode.as_ref(), &LazyEventCopy::for_targets(&[]))?;
+            schedule_fanout_retry(
+                state,
+                job_json,
+                &job,
+                &event.id,
+                0,
+                "watcher_page_read",
+                next_stage.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -1420,6 +1496,7 @@ async fn process_fanout_job(
     if !targets.is_empty() {
         info!(
             event_id = %event.id,
+            series = job.series.as_deref(),
             recipient_count = targets.len(),
             cursor = job.cursor,
             next_cursor = page.next_cursor,
@@ -1442,12 +1519,14 @@ async fn process_fanout_job(
                 crate::error::ServiceError::RetryableDelivery(delay) => delay.as_secs(),
                 _ => 0,
             };
-            let exhausted_next_job = fanout_successor_job(&job, page.next_cursor, &copy)?;
-            error!(event_id = %event.id, cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
+            let exhausted_next_job =
+                fanout_successor_job(&job, page.next_cursor, episode.as_ref(), &copy)?;
+            error!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, error = %e, "Durable watcher page was incomplete; scheduling retry");
             schedule_fanout_retry(
                 state,
                 job_json,
                 &job,
+                &event.id,
                 provider_delay,
                 "delivery",
                 exhausted_next_job.as_deref(),
@@ -1457,28 +1536,37 @@ async fn process_fanout_job(
         }
     }
 
-    let next_job = fanout_successor_job(&job, page.next_cursor, &copy)?;
+    let next_job = fanout_successor_job(&job, page.next_cursor, episode.as_ref(), &copy)?;
     redis_store::complete_fanout_job(&state.redis_pool, job_json, next_job.as_deref()).await
 }
 
+/// The page that follows `job`, if any.
+///
+/// Continues the current set while SSCAN has more, then moves from the
+/// creator's watchers to the episode's series watchers, starting that set at
+/// cursor 0. A series page that finishes ends the chain.
 fn fanout_successor_job(
     job: &NewPostFanoutJob,
     next_cursor: u64,
+    episode: Option<&SeriesCoordinate>,
     copy: &LazyEventCopy,
 ) -> Result<Option<String>> {
-    if next_cursor == 0 {
-        return Ok(None);
-    }
+    let (series, cursor) = match (next_cursor, &job.series, episode) {
+        (0, None, Some(episode)) => (Some(episode.as_str().to_string()), 0),
+        (0, _, _) => return Ok(None),
+        (cursor, stage, _) => (stage.clone(), cursor),
+    };
 
     let next = NewPostFanoutJob {
         event_json: job.event_json.clone(),
-        cursor: next_cursor,
+        cursor,
         sender_name: job
             .sender_name
             .clone()
             .or_else(|| copy.cell.get().map(|resolved| resolved.sender_name.clone())),
         attempt: 0,
         expires_at: job.expires_at,
+        series,
     };
     Ok(Some(serde_json::to_string(&next)?))
 }
@@ -1487,6 +1575,7 @@ async fn schedule_fanout_retry(
     state: &AppState,
     current_job: &str,
     job: &NewPostFanoutJob,
+    event_id: &EventId,
     minimum_delay_secs: u64,
     reason: &'static str,
     exhausted_next_job: Option<&str>,
@@ -1510,6 +1599,8 @@ async fn schedule_fanout_retry(
         }
         crate::metrics::new_post_fanout_retry(reason, "exhausted");
         error!(
+            event_id = %event_id,
+            series = job.series.as_deref(),
             cursor = job.cursor,
             attempts = MAX_FANOUT_ATTEMPTS,
             reason,
@@ -1556,6 +1647,42 @@ fn fanout_retry_delay(base_secs: u64, attempt: u16, minimum_delay_secs: u64) -> 
 
 fn fanout_job_expired(job: &NewPostFanoutJob, now: u64) -> bool {
     now >= job.expires_at
+}
+
+/// Whether `subscriber` would receive this video's new-post push: they bell its
+/// author, or the video is an episode of a series they bell.
+///
+/// Only the muted-mention fallback asks, and there a lookup that fails counts
+/// as no bell. A bell confirmed by the other index still counts. Each failure
+/// is logged with the index it read, so the log points at the key that failed.
+async fn is_video_watcher(state: &AppState, event: &Event, subscriber: &PublicKey) -> bool {
+    match redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, subscriber).await {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(e) => error!(
+            event_id = %event.id,
+            target_pubkey = %subscriber,
+            creator = %event.pubkey,
+            error = %e,
+            "Failed to check bell fallback for muted video mention"
+        ),
+    }
+    let Some(episode) = series::episode_series(event) else {
+        return false;
+    };
+    match redis_store::is_series_watcher(&state.redis_pool, &episode, subscriber).await {
+        Ok(is_watcher) => is_watcher,
+        Err(e) => {
+            error!(
+                event_id = %event.id,
+                target_pubkey = %subscriber,
+                series = episode.as_str(),
+                error = %e,
+                "Failed to check bell fallback for muted video mention"
+            );
+            false
+        }
+    }
 }
 
 /// Find recipients for a reaction event (kind 7)
@@ -1611,29 +1738,57 @@ struct NotificationTarget {
 enum DeliveryTrigger<'a> {
     Nostr(&'a Event),
     DirectMessage(EventId),
+    /// A contact's `direct_message`, authorized by a registered push ticket.
+    ContactMessage(EventId, &'a ContactContext),
 }
 
 impl DeliveryTrigger<'_> {
     fn event_id(&self) -> EventId {
         match self {
             Self::Nostr(event) => event.id,
-            Self::DirectMessage(event_id) => *event_id,
+            Self::DirectMessage(event_id) | Self::ContactMessage(event_id, _) => *event_id,
         }
     }
 
     fn kind(&self) -> Kind {
         match self {
             Self::Nostr(event) => event.kind,
-            Self::DirectMessage(_) => Kind::from(1059),
+            Self::DirectMessage(_) | Self::ContactMessage(..) => Kind::from(1059),
         }
     }
 
     fn nostr_event(&self) -> Option<&Event> {
         match self {
             Self::Nostr(event) => Some(event),
-            Self::DirectMessage(_) => None,
+            Self::DirectMessage(_) | Self::ContactMessage(..) => None,
         }
     }
+
+    fn contact(&self) -> Option<&ContactContext> {
+        match self {
+            Self::ContactMessage(_, contact) => Some(contact),
+            Self::Nostr(_) | Self::DirectMessage(_) => None,
+        }
+    }
+}
+
+/// Classification of a trusted internal direct-message request.
+#[derive(Debug)]
+pub enum DirectMessageKind {
+    ModerationNotice,
+    ReportOutcome,
+    /// A contact's message, carrying the push ticket the recipient issued them.
+    Contact(crate::dm_ticket::PushTicket),
+}
+
+/// The derived, log-unsafe identifiers of one contact message. Deliberately
+/// not `Debug`: neither value may reach a log or trace.
+struct ContactContext {
+    /// Registered form of the presented ticket, checked against the set.
+    ticket_hash: String,
+    /// Keyed pseudonym of recipient and ticket: the collapse identity and the
+    /// decision-window key.
+    pseudonym: String,
 }
 
 /// Drop targets that are the event's own author.
@@ -1846,7 +2001,7 @@ fn video_mention_targets(event: &Event) -> Vec<NotificationTarget> {
 
 /// Turn one page of bell watchers into new-post targets.
 ///
-/// Mention wins on overlap: someone who both watches `author` and is mentioned
+/// Mention wins on overlap: someone reached by a bell who is also mentioned
 /// in the video gets exactly one push, typed `Mention`, because that is the more
 /// specific signal. The mention pass runs first and hands its recipients here as
 /// `mentioned`, so watchers it already covered are dropped rather than belled.
@@ -2080,13 +2235,59 @@ enum SendOutcome {
     /// failures.
     FailedAndPrune,
     Failed,
+    Suppressed,
+    /// The per-device contact check could not read Redis. Nothing reached the
+    /// provider, so it is neither an FCM failure nor a refusal; it is retried.
+    CheckFailed,
 }
 
 fn classify_send_outcome(result: &std::result::Result<(), fcm_sender::FcmError>) -> SendOutcome {
     match result {
         Ok(()) => SendOutcome::Delivered,
         Err(fcm_sender::FcmError::TokenNotRegistered) => SendOutcome::FailedAndPrune,
+        Err(fcm_sender::FcmError::Suppressed) => SendOutcome::Suppressed,
+        Err(fcm_sender::FcmError::DispatchCheckFailed) => SendOutcome::CheckFailed,
         Err(_) => SendOutcome::Failed,
+    }
+}
+
+struct ContactDispatchGuard {
+    pool: redis_store::RedisPool,
+    recipient: PublicKey,
+    identity: String,
+    window: String,
+    generation: u64,
+    hash: String,
+    readiness: Arc<crate::contact_readiness::ContactReadiness>,
+}
+
+#[async_trait::async_trait]
+impl fcm_sender::FcmDispatchGuard for ContactDispatchGuard {
+    async fn eligible(&self, device: &str) -> std::result::Result<bool, fcm_sender::FcmError> {
+        self.readiness
+            .check_dispatch(async {
+                crate::notification_delivery::validate_contact_dispatch(
+                    &self.pool,
+                    &self.recipient,
+                    &self.identity,
+                    &self.window,
+                    Some(self.generation),
+                    &self.hash,
+                    device,
+                )
+                .await
+                .map_err(|error| {
+                    // The token stays out of the log; the Redis error carries
+                    // no ticket, hash or token.
+                    error!(
+                        target_pubkey = %self.recipient,
+                        error = %error,
+                        "Contact dispatch check could not read Redis; nothing was sent to this device"
+                    );
+                    fcm_sender::FcmError::DispatchCheckFailed
+                })
+            })
+            .await
     }
 }
 
@@ -2115,19 +2316,62 @@ async fn send_notification_to_user(
 ///
 /// The caller supplies the published gift-wrap id for replay deduplication. No
 /// wrapped content or sender metadata enters the push payload.
+///
+/// A contact message delivers only while the rollout switch is on, the
+/// collapse secret is configured, and the ticket's hash is registered in the
+/// recipient's preferences. Every refusal returns `Ok`, the same result as a
+/// delivered push, with a coarse outcome counter. Only a registered ticket goes
+/// on to delivery, which takes longer and can fail retryably, so the caller
+/// must not pass the result or its timing back to the sender.
 pub async fn send_direct_message_notification(
     state: &AppState,
     event_id: EventId,
     target_pubkey: &PublicKey,
+    kind: DirectMessageKind,
     token: CancellationToken,
 ) -> Result<()> {
     let copy = LazyEventCopy::resolved(EventScopedCopy {
         sender_name: String::new(),
         formatted_content: None,
     });
+    let contact = match kind {
+        DirectMessageKind::ModerationNotice | DirectMessageKind::ReportOutcome => None,
+        DirectMessageKind::Contact(ticket) => {
+            if !state.settings.dm.contact_enabled {
+                crate::notification_delivery::outcome("dm_contact_disabled");
+                return Ok(());
+            }
+            if !state.fcm_client.contact_readiness().is_ready() {
+                crate::notification_delivery::outcome("dm_contact_not_ready");
+                return Ok(());
+            }
+            let Some(secret) = state.settings.dm.collapse_secret.as_deref() else {
+                crate::notification_delivery::outcome("dm_contact_unconfigured");
+                return Ok(());
+            };
+            let hash = ticket.hash();
+            let ticket_hash = hash.encoded();
+            // Checked before any delivery state (work generation, claim or
+            // budget) is written, so a made-up ticket leaves nothing behind.
+            if !redis_store::contact_ticket_allowed(&state.redis_pool, target_pubkey, &ticket_hash)
+                .await?
+            {
+                crate::notification_delivery::outcome("dm_ticket_rejected");
+                return Ok(());
+            }
+            Some(ContactContext {
+                ticket_hash,
+                pseudonym: crate::dm_ticket::collapse_id(secret.as_bytes(), target_pubkey, &hash),
+            })
+        }
+    };
+    let trigger = match &contact {
+        Some(contact) => DeliveryTrigger::ContactMessage(event_id, contact),
+        None => DeliveryTrigger::DirectMessage(event_id),
+    };
     send_notification_trigger_to_user(
         state,
-        DeliveryTrigger::DirectMessage(event_id),
+        trigger,
         target_pubkey,
         NotificationType::DirectMessage,
         &copy,
@@ -2140,6 +2384,7 @@ async fn delivery_tokens(
     state: &AppState,
     recipient: &PublicKey,
     notification_type: NotificationType,
+    ticket_hash: Option<&str>,
 ) -> Result<Vec<String>> {
     let awake = crate::notification_delivery::social_tokens(
         &state.redis_pool,
@@ -2148,7 +2393,7 @@ async fn delivery_tokens(
     )
     .await?;
     if notification_type == NotificationType::DirectMessage {
-        redis_store::direct_message_tokens(&state.redis_pool, recipient, awake).await
+        redis_store::direct_message_tokens(&state.redis_pool, recipient, awake, ticket_hash).await
     } else {
         Ok(awake)
     }
@@ -2221,7 +2466,12 @@ async fn send_notification_trigger_to_user(
             info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled while fetching tokens.");
             return Err(crate::error::ServiceError::Cancelled);
         }
-        res = delivery_tokens(state, target_pubkey, notification_type) => {
+        res = delivery_tokens(
+            state,
+            target_pubkey,
+            notification_type,
+            trigger.contact().map(|contact| contact.ticket_hash.as_str()),
+        ) => {
             res?
         }
     };
@@ -2259,21 +2509,7 @@ async fn send_notification_trigger_to_user(
             let event = trigger
                 .nostr_event()
                 .expect("video notifications always originate from a Nostr event");
-            match redis_store::is_notify_watcher(&state.redis_pool, &event.pubkey, target_pubkey)
-                .await
-            {
-                Ok(is_watcher) => is_watcher,
-                Err(e) => {
-                    error!(
-                        event_id = %event_id,
-                        target_pubkey = %target_pubkey,
-                        creator = %event.pubkey,
-                        error = %e,
-                        "Failed to check bell fallback for muted video mention"
-                    );
-                    false
-                }
-            }
+            is_video_watcher(state, event, target_pubkey).await
         } else {
             false
         };
@@ -2494,22 +2730,70 @@ async fn send_notification_trigger_to_user(
             copy,
             collapse_key.as_deref(),
         ),
-        None => create_direct_message_payload(event_id, target_pubkey),
+        None => {
+            let mut payload = create_direct_message_payload(event_id, target_pubkey);
+            // Only a contact message carries a collapse identity, and only the
+            // keyed pseudonym, never the registered hash.
+            payload.collapse_key = trigger.contact().map(|contact| contact.pseudonym.clone());
+            payload
+        }
     };
 
-    let delivery_class = if notification_type == NotificationType::DirectMessage {
+    let delivery_class = if trigger.contact().is_some() {
+        crate::notification_delivery::DeliveryClass::ContactMessage
+    } else if notification_type == NotificationType::DirectMessage {
         crate::notification_delivery::DeliveryClass::DirectMessage
     } else {
         crate::notification_delivery::DeliveryClass::Nonurgent
     };
     let preflight = async {
-        let awake = delivery_tokens(state, target_pubkey, delivery_type).await?;
+        let awake = delivery_tokens(
+            state,
+            target_pubkey,
+            delivery_type,
+            trigger
+                .contact()
+                .map(|contact| contact.ticket_hash.as_str()),
+        )
+        .await?;
         let eligible: Vec<String> = tokens
             .into_iter()
             .filter(|token| awake.contains(token))
             .collect();
         if eligible.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(contact) = trigger.contact() {
+            let limits = crate::notification_delivery::ContactLimits {
+                hourly_cap: state.settings.dm.contact_hourly_cap,
+                window_secs: state.settings.dm.contact_window_secs,
+            };
+            if crate::notification_delivery::reserve_contact_message(
+                &state.redis_pool,
+                target_pubkey,
+                &work_identity,
+                &contact.pseudonym,
+                Some(visit_generation),
+                limits,
+            )
+            .await?
+                != crate::notification_delivery::ContactDecision::Allowed
+            {
+                return Ok(Vec::new());
+            }
+            if !crate::notification_delivery::validate_contact_reservation(
+                &state.redis_pool,
+                target_pubkey,
+                &work_identity,
+                &contact.pseudonym,
+                Some(visit_generation),
+                &contact.ticket_hash,
+            )
+            .await?
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(eligible);
         }
         if crate::notification_delivery::reserve_budget_for_class(
             &state.redis_pool,
@@ -2568,15 +2852,29 @@ async fn send_notification_trigger_to_user(
         "Sending FCM notification"
     );
 
+    let dispatch_guard = trigger.contact().map(|contact| {
+        Arc::new(ContactDispatchGuard {
+            pool: state.redis_pool.clone(),
+            recipient: *target_pubkey,
+            identity: work_identity.clone(),
+            window: contact.pseudonym.clone(),
+            generation: visit_generation,
+            hash: contact.ticket_hash.clone(),
+            readiness: state.fcm_client.contact_readiness(),
+        }) as Arc<dyn fcm_sender::FcmDispatchGuard>
+    });
     let results = tokio::select! {
         biased;
         _ = token.cancelled() => {
             info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled during FCM send.");
             return Err(crate::error::ServiceError::Cancelled);
         }
-        send_result = state.fcm_client.send_batch(&tokens, payload) => {
-            send_result
-        }
+        send_result = async {
+            match dispatch_guard {
+                Some(guard) => state.fcm_client.send_batch_guarded(&tokens, payload, guard).await,
+                None => state.fcm_client.send_batch(&tokens, payload).await,
+            }
+        } => { send_result }
     };
 
     // Process results
@@ -2602,6 +2900,18 @@ async fn send_notification_trigger_to_user(
         let truncated_token = fcm_sender::token_prefix(&fcm_token);
 
         match classify_send_outcome(&result) {
+            // Refused by the per-device check after OAuth: nothing reached
+            // the provider, so count it here or it leaves no trace at all.
+            SendOutcome::Suppressed => {
+                crate::notification_delivery::outcome("dm_dispatch_suppressed");
+            }
+            // The guard already logged the Redis error. Not an FCM failure,
+            // so it is neither logged nor summarized as one; it is retried
+            // like a retryable provider failure.
+            SendOutcome::CheckFailed => {
+                crate::notification_delivery::outcome("dm_dispatch_check_failed");
+                retryable_failure = Some(std::time::Duration::from_secs(1));
+            }
             SendOutcome::Delivered => {
                 trace!(target_pubkey = %target_pubkey, token_prefix = %truncated_token, "Successfully sent notification");
                 delivered_tokens.push(fcm_token);
@@ -2872,7 +3182,12 @@ fn create_fcm_payload(
     }
 }
 
-fn create_direct_message_payload(event_id: EventId, target_pubkey: &PublicKey) -> FcmPayload {
+/// The generic direct-message push: fixed copy, the wrap's event id and the
+/// recipient, with no sender, content, ticket or hash.
+pub(crate) fn create_direct_message_payload(
+    event_id: EventId,
+    target_pubkey: &PublicKey,
+) -> FcmPayload {
     let mut data = std::collections::HashMap::new();
     data.insert(
         "type".to_string(),
@@ -3147,6 +3462,7 @@ mod tests {
         // tests must not race each other for it. The budget itself has its
         // own integration test.
         settings.service.account_purge_max_per_hour = 100_000;
+        fcm_client.contact_readiness().complete(0);
         AppState {
             settings,
             redis_pool,
@@ -3508,7 +3824,7 @@ mod tests {
             &pool,
             &user.public_key(),
             &[creator.public_key()],
-            &[format!("30005:{}:d-story", creator.public_key().to_hex())],
+            std::slice::from_ref(&test_series(&creator, "d-story")),
             Timestamp::now().as_secs(),
             &unique_event_id(&format!("vanish-subs-{user_hex}")),
         )
@@ -5225,6 +5541,7 @@ mod tests {
             sender_name: Some("Author".to_string()),
             attempt: 0,
             expires_at: now + 3600,
+            series: None,
         })
         .unwrap();
         process_fanout_job(&state, &pre_job, CancellationToken::new())
@@ -5249,6 +5566,7 @@ mod tests {
             sender_name: Some("Author".to_string()),
             attempt: 0,
             expires_at: now + 3600,
+            series: None,
         })
         .unwrap();
         process_fanout_job(&state, &post_job, CancellationToken::new())
@@ -5639,9 +5957,17 @@ mod tests {
             .unwrap();
         let prefs = crate::preferences::UserPreferences { kinds: vec![7] };
         assert!(
-            !crate::preferences::apply_preference_event(&pool, &raced, &prefs, false)
-                .await
-                .unwrap(),
+            !crate::preferences::apply_preference_event(
+                &pool,
+                &raced,
+                Some(&prefs),
+                false,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+            .any(),
             "the preference script must refuse a write its early gate missed"
         );
         assert!(
@@ -5654,9 +5980,17 @@ mod tests {
             .sign_with_keys(&user)
             .unwrap();
         assert!(
-            crate::preferences::apply_preference_event(&pool, &restored, &prefs, false)
-                .await
-                .unwrap(),
+            crate::preferences::apply_preference_event(
+                &pool,
+                &restored,
+                Some(&prefs),
+                false,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+            .any(),
             "a snapshot published after the record applies"
         );
         assert!(
@@ -7383,153 +7717,6 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_notify_series_reads_a_tags_in_order() {
-        let author = Keys::generate();
-        let first = Keys::generate().public_key();
-        let second = Keys::generate().public_key();
-        let first_coordinate = format!("30005:{}:d-story", first.to_hex());
-        let second_coordinate = format!("30005:{}:d-clip", second.to_hex());
-
-        let event = notify_list_event_with_series_at(
-            &author,
-            &[],
-            &[first_coordinate.clone(), second_coordinate.clone()],
-            Timestamp::now(),
-        );
-
-        assert_eq!(
-            collect_notify_series(&event, 1000),
-            vec![first_coordinate, second_coordinate]
-        );
-    }
-
-    #[test]
-    fn test_collect_notify_series_deduplicates() {
-        let author = Keys::generate();
-        let creator = Keys::generate().public_key();
-        let coordinate = format!("30005:{}:d-story", creator.to_hex());
-
-        let event = notify_list_event_with_series_at(
-            &author,
-            &[],
-            &[coordinate.clone(), coordinate.clone(), coordinate.clone()],
-            Timestamp::now(),
-        );
-
-        assert_eq!(collect_notify_series(&event, 1000), vec![coordinate]);
-    }
-
-    #[test]
-    fn test_collect_notify_series_drops_non_series_addresses() {
-        let author = Keys::generate();
-        let creator = Keys::generate().public_key();
-        let creator_hex = creator.to_hex();
-
-        // Other addressable kinds, malformed coordinates, unparseable creators
-        // and empty d-tags are all dropped: the coordinate becomes a Redis
-        // key, and only the canonical shape can be matched back.
-        let event = notify_list_event_with_series_at(
-            &author,
-            &[],
-            &[
-                format!("30023:{creator_hex}:d-article"),
-                format!("30005:{}", author.public_key().to_hex()),
-                "30005:not-a-key:d-story".to_string(),
-                format!("30005:{creator_hex}:"),
-            ],
-            Timestamp::now(),
-        );
-
-        assert!(
-            collect_notify_series(&event, 1000).is_empty(),
-            "nothing here is a canonical series address"
-        );
-    }
-
-    #[test]
-    fn test_collect_notify_series_drops_self_reference() {
-        let author = Keys::generate();
-        let other = Keys::generate().public_key();
-        let own = format!("30005:{}:d-mine", author.public_key().to_hex());
-        let theirs = format!("30005:{}:d-story", other.to_hex());
-
-        let event = notify_list_event_with_series_at(
-            &author,
-            &[],
-            &[own, theirs.clone()],
-            Timestamp::now(),
-        );
-
-        assert_eq!(
-            collect_notify_series(&event, 1000),
-            vec![theirs],
-            "belling your own series is as meaningless as belling yourself"
-        );
-    }
-
-    #[test]
-    fn test_collect_notify_series_truncates_at_the_cap() {
-        let author = Keys::generate();
-        let creators: Vec<PublicKey> = (0..5).map(|_| Keys::generate().public_key()).collect();
-        let coordinates: Vec<String> = creators
-            .iter()
-            .map(|c| format!("30005:{}:d-story", c.to_hex()))
-            .collect();
-
-        let event = notify_list_event_with_series_at(&author, &[], &coordinates, Timestamp::now());
-        let collected = collect_notify_series(&event, 3);
-
-        // The apply is one blocking Lua script on single-threaded Redis, so
-        // the list half needs the same bound the creators have.
-        assert_eq!(collected.len(), 3);
-        assert_eq!(
-            collected,
-            coordinates[..3].to_vec(),
-            "tag order is preserved"
-        );
-    }
-
-    #[test]
-    fn test_collect_notify_series_counts_unique_against_the_cap() {
-        let author = Keys::generate();
-        let a = Keys::generate().public_key();
-        let b = Keys::generate().public_key();
-        let a_coordinate = format!("30005:{}:d-story", a.to_hex());
-        let b_coordinate = format!("30005:{}:d-clip", b.to_hex());
-
-        // Duplicates must not consume cap budget, or a list padded with repeats
-        // would starve the real entries behind it.
-        let event = notify_list_event_with_series_at(
-            &author,
-            &[],
-            &[
-                a_coordinate.clone(),
-                a_coordinate.clone(),
-                a_coordinate.clone(),
-                b_coordinate.clone(),
-            ],
-            Timestamp::now(),
-        );
-
-        assert_eq!(
-            collect_notify_series(&event, 2),
-            vec![a_coordinate, b_coordinate]
-        );
-    }
-
-    #[test]
-    fn test_collect_notify_series_handles_empty_list() {
-        let author = Keys::generate();
-
-        let event = notify_list_event_with_series_at(&author, &[], &[], Timestamp::now());
-
-        assert!(
-            collect_notify_series(&event, 1000).is_empty(),
-            "an empty series list is legitimate, not malformed"
-        );
-    }
-
-    #[test]
     fn test_new_post_copy_has_required_non_empty_body() {
         let (title, body) = new_post_copy("Alice");
 
@@ -8126,6 +8313,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_preference_write_during_replay_keeps_contact_alerts_closed() {
+        let fixture = PreferenceIngress::new().await;
+        let readiness = fixture.state.fcm_client.contact_readiness();
+        let owner = fixture.owner.public_key().to_hex();
+        let preference = fixture.preference(Timestamp::now().as_secs(), true);
+        let version = format!("user_preference_version:{owner}");
+        let mut conn = fixture.state.redis_pool.get().await.unwrap();
+        // Wrong-type version state makes the atomic Redis write fail.
+        let _: () = redis::cmd("LPUSH")
+            .arg(&version)
+            .arg("invalid")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let wait = |generation| {
+            let readiness = readiness.clone();
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    readiness.wait_batch(generation, &cancel),
+                )
+                .await
+                .expect("the replayed event is acknowledged")
+            }
+        };
+
+        let generation = readiness.invalidate();
+        assert!(readiness.begin_batch(generation, 1));
+        fixture
+            .ingest(vec![(
+                preference.clone(),
+                EventContext::PreferenceReplay(generation),
+            )])
+            .await;
+        assert!(
+            !wait(generation).await,
+            "the failed write is acknowledged as failed"
+        );
+        assert!(!readiness.complete(generation));
+        assert!(!readiness.is_ready());
+
+        // Once storage recovers, the same event applies and readiness opens.
+        let _: () = redis::cmd("DEL")
+            .arg(&version)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(readiness.begin_batch(generation, 1));
+        fixture
+            .ingest(vec![(
+                preference,
+                EventContext::PreferenceReplay(generation),
+            )])
+            .await;
+        assert!(wait(generation).await);
+        assert!(readiness.complete(generation));
+    }
+
+    #[tokio::test]
     async fn direct_message_requires_current_account_consent_and_capable_registration() {
         let pool = test_redis_pool().await.expect("Redis required");
         let user = Keys::generate();
@@ -8156,6 +8404,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -8191,6 +8440,7 @@ mod tests {
             &override_state,
             test_event_id(event),
             &owner,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await
@@ -8377,9 +8627,10 @@ mod tests {
             register_dm_test_device(&pool, &user, &token, Some(awake_test_offset()))
                 .await
                 .unwrap();
-            let selected = redis_store::direct_message_tokens(&pool, &owner, vec![token.clone()])
-                .await
-                .unwrap();
+            let selected =
+                redis_store::direct_message_tokens(&pool, &owner, vec![token.clone()], None)
+                    .await
+                    .unwrap();
             assert_eq!(selected.as_slice(), std::slice::from_ref(&token));
             if remove {
                 assert!(redis_store::remove_token(&pool, &owner, &token)
@@ -8388,10 +8639,12 @@ mod tests {
             } else {
                 add_awake_test_token(&pool, &owner, &token).await.unwrap();
             }
-            assert!(redis_store::direct_message_tokens(&pool, &owner, selected)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                redis_store::direct_message_tokens(&pool, &owner, selected, None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -8415,12 +8668,24 @@ mod tests {
             FcmClient::new_with_impl(Box::new(mock_sender.clone())),
         );
 
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         let messages = mock_sender.get_sent_messages();
         assert_eq!(messages.len(), 1, "a replay must not send twice");
@@ -8511,6 +8776,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -8562,6 +8828,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -8633,6 +8900,7 @@ mod tests {
                 &state,
                 test_event_id(10601),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -8663,6 +8931,7 @@ mod tests {
                 &state,
                 test_event_id(10602),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -8701,9 +8970,15 @@ mod tests {
             pool.clone(),
             FcmClient::new_with_impl(Box::new(mock_sender.clone())),
         );
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert!(mock_sender.get_sent_messages().is_empty());
         preferences::delete_user_preferences(&pool, &recipient.to_hex())
@@ -8739,6 +9014,7 @@ mod tests {
             &state,
             test_event_id(10_594),
             &recipient,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await
@@ -8775,6 +9051,7 @@ mod tests {
             &state,
             event_id,
             &recipient,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await;
@@ -8784,9 +9061,15 @@ mod tests {
         ));
 
         mock_sender.clear();
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             mock_sender.get_sent_messages().len(),
             1,
@@ -9037,6 +9320,7 @@ mod tests {
             sender_name: Some("tester".to_string()),
             attempt: 0,
             expires_at: Timestamp::now().as_secs() + 3600,
+            series: None,
         };
         let job_json = serde_json::to_string(&job).unwrap();
         let mut conn = pool.get().await.unwrap();
@@ -9553,6 +9837,7 @@ mod tests {
             sender_name: Some("Alice".to_string()),
             attempt: 0,
             expires_at: 1_000,
+            series: None,
         };
 
         let (first, first_delay) = next_fanout_retry(&initial, 5, 0, 0).unwrap();
@@ -9576,6 +9861,7 @@ mod tests {
             sender_name: None,
             attempt: 0,
             expires_at: 1_000,
+            series: None,
         };
 
         for expected_attempt in 1..MAX_FANOUT_ATTEMPTS {
@@ -9595,6 +9881,7 @@ mod tests {
             sender_name: None,
             attempt: 0,
             expires_at: 10_000,
+            series: None,
         };
 
         let (_, provider_delay) = next_fanout_retry(&job, 5, 3_600, 100).unwrap();
@@ -9621,6 +9908,7 @@ mod tests {
             sender_name: None,
             attempt: MAX_FANOUT_ATTEMPTS - 1,
             expires_at: Timestamp::now().as_secs().saturating_add(3_600),
+            series: None,
         };
         let successor = NewPostFanoutJob {
             cursor: 23,
@@ -9643,6 +9931,7 @@ mod tests {
             &state,
             &current_json,
             &current,
+            &test_event_id(17),
             0,
             "delivery",
             Some(&successor_json),
@@ -9685,6 +9974,7 @@ mod tests {
             sender_name: None,
             attempt: 9,
             expires_at: 100,
+            series: None,
         };
 
         assert!(!fanout_job_expired(&job, 99));
@@ -11299,5 +11589,3044 @@ mod tests {
         redis_store::remove_token(&pool, &owner, &token)
             .await
             .unwrap();
+    }
+
+    // =========================================================================
+    // Series (episode) subscriptions
+    // =========================================================================
+
+    fn test_series(creator: &Keys, d_tag: &str) -> SeriesCoordinate {
+        SeriesCoordinate::parse(&format!(
+            "30005:{}:{}",
+            creator.public_key().to_hex(),
+            d_tag
+        ))
+        .expect("canonical series coordinate")
+    }
+
+    /// A kind 34236 video that names `series` as the series it belongs to.
+    fn episode_event(author: &Keys, d_tag: &str, series: &str, content: &str) -> Event {
+        EventBuilder::new(Kind::from(KIND_VIDEO), content)
+            .tag(Tag::identifier(d_tag))
+            .tag(Tag::parse(["a", series, "", series::SERIES_TAG_MARKER]).unwrap())
+            .sign_with_keys(author)
+            .unwrap()
+    }
+
+    /// Runs every queued fan-out page to completion. Callers hold
+    /// `fanout_test_lock`, so the queue holds only their own pages.
+    async fn drain_fanout_jobs(state: &AppState) {
+        for _ in 0..100 {
+            let Some(job_json) = redis_store::claim_fanout_job(
+                &state.redis_pool,
+                state.settings.service.new_post_fanout_lease_secs,
+            )
+            .await
+            .expect("claim durable page") else {
+                return;
+            };
+            process_fanout_job(state, &job_json, CancellationToken::new())
+                .await
+                .expect("process durable page");
+        }
+        panic!("fan-out did not drain within 100 pages");
+    }
+
+    /// Removes everything a series fan-out test can leave in Redis.
+    async fn cleanup_series_fanout(
+        pool: &redis_store::RedisPool,
+        creator: &PublicKey,
+        series: &SeriesCoordinate,
+        subscribers: &[(PublicKey, String)],
+        events: &[&Event],
+    ) {
+        for (subscriber, token) in subscribers {
+            let _ = redis_store::remove_token(pool, subscriber, token).await;
+            let _ = preferences::delete_user_preferences(pool, &subscriber.to_hex()).await;
+        }
+        let mut conn = pool.get().await.unwrap();
+        let mut del = redis::cmd("DEL");
+        del.arg(format!("notify_watchers:{}", creator.to_hex()))
+            .arg(format!("notify_series_watchers:{}", series.as_str()))
+            .arg("new_post_fanout_jobs");
+        for (subscriber, _) in subscribers {
+            del.arg(format!("notify_subs:{}", subscriber.to_hex()))
+                .arg(format!("notify_subs_ts:{}", subscriber.to_hex()))
+                .arg(format!("notify_series_subs:{}", subscriber.to_hex()))
+                .arg(redis_store::build_notify_rate_key(subscriber, creator));
+            for event in events {
+                del.arg(format!(
+                    "dedup:{}:{}",
+                    event.id.to_hex(),
+                    subscriber.to_hex()
+                ));
+                if let Some(claim) =
+                    video_recipient_claim_key(event, subscriber, NotificationType::NewPost)
+                {
+                    del.arg(format!("dedup:{claim}"));
+                }
+            }
+        }
+        for event in events {
+            del.arg(format!("fanout:enqueued:{}", event.id.to_hex()));
+        }
+        del.query_async::<()>(&mut *conn).await.unwrap();
+    }
+
+    /// A subscriber with an awake device and the given bells.
+    async fn series_test_subscriber(
+        pool: &redis_store::RedisPool,
+        creators: &[PublicKey],
+        series: &[SeriesCoordinate],
+    ) -> (PublicKey, String) {
+        let subscriber = Keys::generate().public_key();
+        let token = format!("series-token-{}", subscriber.to_hex());
+        add_awake_test_token(pool, &subscriber, &token)
+            .await
+            .expect("register token");
+        redis_store::replace_notify_list(
+            pool,
+            &subscriber,
+            creators,
+            series,
+            1_000,
+            &test_event_id(1_000),
+        )
+        .await
+        .expect("apply notify list");
+        (subscriber, token)
+    }
+
+    fn sent_tokens(mock: &MockFcmSender) -> Vec<String> {
+        let mut tokens: Vec<String> = mock
+            .get_sent_messages()
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect();
+        tokens.sort();
+        tokens
+    }
+
+    fn series_test_state(pool: &redis_store::RedisPool, mock: &MockFcmSender) -> AppState {
+        test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_a_series_subscriber_is_notified_of_a_new_episode() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "episode-push");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "episode-push-1", series.as_str(), "episode one");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert_eq!(sent.len(), 1, "the series subscriber gets the episode");
+        assert_eq!(sent[0].0, subscriber.1);
+        assert_eq!(
+            sent[0].1.data.as_ref().and_then(|data| data.get("type")),
+            Some(&"newPost".to_string()),
+            "episodes reuse the new-post payload the app already routes to the video"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_episode_claiming_another_creators_series_notifies_no_one() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let impostor = Keys::generate();
+        let series = test_series(&creator, "hijacked");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        // Anyone can tag their own video with any coordinate.
+        let video = episode_event(&impostor, "not-an-episode", series.as_str(), "spam");
+        handle_video_content_event(&state, &video, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&video],
+        )
+        .await;
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!(
+                "notify_watchers:{}",
+                impostor.public_key().to_hex()
+            ))
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+
+        assert!(
+            sent.is_empty(),
+            "a video by someone else must not reach the series' subscribers"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_series_subscriber_with_new_posts_disabled_is_not_notified() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "muted-series");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        preferences::set_user_preferences(
+            &pool,
+            &subscriber.0.to_hex(),
+            &UserPreferences { kinds: vec![7] },
+        )
+        .await
+        .unwrap();
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "muted-series-1", series.as_str(), "episode");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert!(
+            sent.is_empty(),
+            "kind 34236 missing from the subscriber's preferences turns episode pushes off too"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_subscriber_belling_creator_and_series_gets_one_push() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "both-bells");
+        let both = series_test_subscriber(
+            &pool,
+            &[creator.public_key()],
+            std::slice::from_ref(&series),
+        )
+        .await;
+        let creator_only = series_test_subscriber(&pool, &[creator.public_key()], &[]).await;
+        let series_only = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "both-bells-1", series.as_str(), "episode");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        // Close each rate window as soon as it opens, so only the delivery
+        // claims (per event and recipient, and per video coordinate) can stop
+        // the series walk from pushing `both` a second time.
+        for _ in 0..100 {
+            let Some(job_json) = redis_store::claim_fanout_job(
+                &pool,
+                state.settings.service.new_post_fanout_lease_secs,
+            )
+            .await
+            .expect("claim durable page") else {
+                break;
+            };
+            process_fanout_job(&state, &job_json, CancellationToken::new())
+                .await
+                .expect("process durable page");
+            let mut conn = pool.get().await.unwrap();
+            let mut del = redis::cmd("DEL");
+            for (subscriber, _) in [&both, &creator_only, &series_only] {
+                del.arg(redis_store::build_notify_rate_key(
+                    subscriber,
+                    &creator.public_key(),
+                ));
+            }
+            del.query_async::<()>(&mut *conn).await.unwrap();
+        }
+
+        let tokens = sent_tokens(&mock);
+        let subscribers = [both.clone(), creator_only.clone(), series_only.clone()];
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            &subscribers,
+            &[&episode],
+        )
+        .await;
+
+        let mut expected = vec![both.1, creator_only.1, series_only.1];
+        expected.sort();
+        assert_eq!(
+            tokens, expected,
+            "each subscriber is pushed exactly once, however many bells reach them"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_the_event_claim_stops_the_series_walk_when_the_creator_walk_sent_nothing() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "claim-only");
+        let both = series_test_subscriber(
+            &pool,
+            &[creator.public_key()],
+            std::slice::from_ref(&series),
+        )
+        .await;
+        // Pushed only by the series walk, which proves that walk ran.
+        let series_only = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        // A permanent FCM failure delivers nothing, so the creator walk writes
+        // no video-coordinate record and opens no rate window. Only its
+        // per-event recipient claim is left to stop the series walk.
+        mock.set_error_for_token(
+            &both.1,
+            fcm_sender::FcmError::InvalidRequest("rejected".to_string()),
+        );
+        let state = series_test_state(&pool, &mock);
+
+        let episode = episode_event(&creator, "claim-only-1", series.as_str(), "episode");
+        handle_video_content_event(&state, &episode, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        let creator_page =
+            redis_store::claim_fanout_job(&pool, state.settings.service.new_post_fanout_lease_secs)
+                .await
+                .expect("claim durable page")
+                .expect("the creator page is queued first");
+        process_fanout_job(&state, &creator_page, CancellationToken::new())
+            .await
+            .expect("process the creator page");
+        // FCM accepts the token again before the series page runs.
+        mock.clear();
+        drain_fanout_jobs(&state).await;
+
+        let tokens = sent_tokens(&mock);
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            &[both.clone(), series_only.clone()],
+            &[&episode],
+        )
+        .await;
+
+        assert_eq!(
+            tokens,
+            vec![series_only.1],
+            "the series walk ran and pushed only the subscriber the creator walk had not claimed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_episode_edit_does_not_renotify_series_subscribers() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "edited-episode");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let published = episode_event(&creator, "edited-episode-1", series.as_str(), "first cut");
+        handle_video_content_event(&state, &published, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+        let after_publish = sent_tokens(&mock);
+
+        // Only the coordinate claim should stop the edit.
+        let rate_key = redis_store::build_notify_rate_key(&subscriber.0, &creator.public_key());
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(&rate_key)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let edited = episode_event(&creator, "edited-episode-1", series.as_str(), "final cut");
+        assert_ne!(published.id, edited.id);
+        handle_video_content_event(&state, &edited, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let after_edit = sent_tokens(&mock);
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&published, &edited],
+        )
+        .await;
+
+        assert_eq!(after_publish, vec![subscriber.1]);
+        assert_eq!(after_edit, after_publish, "the edit does not push again");
+    }
+
+    #[tokio::test]
+    async fn test_series_pushes_share_the_creators_rate_limit() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "rate-limited-series");
+        let other_series = test_series(&creator, "rate-limited-other-series");
+        let subscriber =
+            series_test_subscriber(&pool, &[], &[series.clone(), other_series.clone()]).await;
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let first = episode_event(&creator, "rate-limited-1", series.as_str(), "episode one");
+        handle_video_content_event(&state, &first, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+        let after_first = sent_tokens(&mock);
+
+        // An episode of the creator's other series inside the window: a
+        // different video in a different series, so no claim stops it, only
+        // the per-(subscriber, creator) rate limit.
+        let second = episode_event(
+            &creator,
+            "rate-limited-2",
+            other_series.as_str(),
+            "other series, episode one",
+        );
+        handle_video_content_event(&state, &second, CancellationToken::new())
+            .await
+            .expect("queue fan-out");
+        drain_fanout_jobs(&state).await;
+
+        let after_second = sent_tokens(&mock);
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&first, &second],
+        )
+        .await;
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(format!("notify_series_watchers:{}", other_series.as_str()))
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+
+        assert_eq!(after_first, vec![subscriber.1]);
+        assert_eq!(
+            after_second, after_first,
+            "the window is per creator, so another series of theirs is held back too"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_muted_video_mention_falls_back_to_a_series_bell() {
+        assert_muted_mention_falls_back_to_series_bell(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_muted_video_mention_uses_series_bell_when_creator_index_is_unreadable() {
+        assert_muted_mention_falls_back_to_series_bell(true).await;
+    }
+
+    async fn assert_muted_mention_falls_back_to_series_bell(creator_index_unreadable: bool) {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "mention-fallback-series");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        if creator_index_unreadable {
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(format!("notify_watchers:{}", creator.public_key().to_hex()))
+                .arg("not-a-set")
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+        }
+        preferences::set_user_preferences(
+            &pool,
+            &subscriber.0.to_hex(),
+            &UserPreferences { kinds: vec![34236] },
+        )
+        .await
+        .unwrap();
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let mut episode_tags = vec![Tag::public_key(subscriber.0)];
+        episode_tags
+            .push(Tag::parse(["a", series.as_str(), "", series::SERIES_TAG_MARKER]).unwrap());
+        let episode = EventBuilder::new(Kind::from(KIND_VIDEO), "mentions the subscriber")
+            .tag(Tag::identifier("mention-fallback-series-1"))
+            .tags(episode_tags)
+            .sign_with_keys(&creator)
+            .unwrap();
+
+        send_notification_to_user(
+            &state,
+            &episode,
+            &subscriber.0,
+            NotificationType::Mention,
+            &test_copy(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let sent = mock.get_sent_messages();
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1.data.as_ref().and_then(|data| data.get("type")),
+            Some(&"newPost".to_string()),
+            "a muted mention still delivers the series bell the subscriber enabled"
+        );
+    }
+
+    /// Formatted log output from this thread while a `capture` guard lives.
+    /// Tokio tests run on a single thread, so it holds only the test's own
+    /// events.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Keeps a `CapturedLogs` subscriber as this thread's default.
+    ///
+    /// It also keeps a second dispatcher registered. While only one is
+    /// registered, tracing caches a callsite's interest from the default of
+    /// whichever thread reaches the callsite first, so a parallel test with no
+    /// subscriber could switch off the very line being captured. With two or
+    /// more registered, the interest comes from all of them.
+    struct LogCapture {
+        _default: tracing::subscriber::DefaultGuard,
+        _second_dispatcher: tracing::Dispatch,
+    }
+
+    impl CapturedLogs {
+        fn capture(&self) -> LogCapture {
+            let writer = self.clone();
+            LogCapture {
+                _second_dispatcher: tracing::Dispatch::new(
+                    tracing::subscriber::NoSubscriber::default(),
+                ),
+                _default: tracing::subscriber::set_default(
+                    tracing_subscriber::fmt()
+                        .with_writer(move || writer.clone())
+                        .with_ansi(false)
+                        .finish(),
+                ),
+            }
+        }
+
+        fn lines_with(&self, message: &str) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|line| line.contains(message))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    const BELL_FALLBACK_FAILURE: &str = "Failed to check bell fallback for muted video mention";
+
+    #[tokio::test]
+    async fn test_a_failed_series_bell_lookup_is_logged_against_the_series() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let creator = Keys::generate();
+        let series = test_series(&creator, "unreadable-series-index");
+        let subscriber = Keys::generate().public_key();
+        let series_key = format!("notify_series_watchers:{}", series.as_str());
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SET")
+            .arg(&series_key)
+            .arg("not-a-set")
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let state = series_test_state(&pool, &MockFcmSender::new());
+        let episode = episode_event(
+            &creator,
+            "unreadable-series-index-1",
+            series.as_str(),
+            "episode",
+        );
+
+        let logs = CapturedLogs::default();
+        let is_watcher = {
+            let _capture = logs.capture();
+            is_video_watcher(&state, &episode, &subscriber).await
+        };
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("DEL")
+            .arg(&series_key)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+
+        assert!(!is_watcher, "an unreadable series index confirms no bell");
+        let failures = logs.lines_with(BELL_FALLBACK_FAILURE);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains(&format!("series={:?}", series.as_str())),
+            "the log names the series index that failed: {failures:?}"
+        );
+        assert!(
+            !failures[0].contains("creator="),
+            "the creator index was read without error: {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_creator_bell_lookup_is_logged_when_a_series_bell_matches() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "unreadable-creator-index");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SET")
+            .arg(format!("notify_watchers:{}", creator.public_key().to_hex()))
+            .arg("not-a-set")
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let state = series_test_state(&pool, &MockFcmSender::new());
+        let episode = episode_event(
+            &creator,
+            "unreadable-creator-index-1",
+            series.as_str(),
+            "episode",
+        );
+
+        let logs = CapturedLogs::default();
+        let is_watcher = {
+            let _capture = logs.capture();
+            is_video_watcher(&state, &episode, &subscriber.0).await
+        };
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        assert!(is_watcher, "the series bell still counts");
+        let failures = logs.lines_with(BELL_FALLBACK_FAILURE);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains(&format!("creator={}", creator.public_key().to_hex())),
+            "the creator index failure is logged even though the series bell matched: {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fan_out_page_logs_name_the_series_stage() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        let series = test_series(&creator, "logged-stage");
+        let unclaimed = test_series(&creator, "logged-stage-other");
+        let episode = episode_event(&creator, "logged-stage-1", series.as_str(), "episode");
+        // Unreadable sets make each stage's first page log a read failure.
+        let mut conn = pool.get().await.unwrap();
+        for key in [
+            format!("notify_watchers:{}", creator.public_key().to_hex()),
+            format!("notify_series_watchers:{}", series.as_str()),
+        ] {
+            redis::cmd("SET")
+                .arg(key)
+                .arg("not-a-set")
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        let state = series_test_state(&pool, &MockFcmSender::new());
+        let live = Timestamp::now().as_secs() + 3_600;
+        let page = |series: Option<&SeriesCoordinate>, attempt: u16, expires_at: u64| {
+            serde_json::to_string(&NewPostFanoutJob {
+                event_json: serde_json::to_string(&episode).unwrap(),
+                cursor: 0,
+                sender_name: Some("tester".to_string()),
+                attempt,
+                expires_at,
+                series: series.map(|series| series.as_str().to_string()),
+            })
+            .unwrap()
+        };
+
+        let logs = CapturedLogs::default();
+        {
+            let _capture = logs.capture();
+            for job_json in [
+                page(None, 0, live),
+                page(Some(&series), 0, live),
+                // On its last attempt, the read failure uses up the retry budget.
+                page(Some(&series), MAX_FANOUT_ATTEMPTS - 1, live),
+                // Past its lifetime, the page is discarded before any read.
+                page(Some(&series), 0, 1),
+                // A series the video does not name is discarded unread.
+                page(Some(&unclaimed), 0, live),
+            ] {
+                process_fanout_job(&state, &job_json, CancellationToken::new())
+                    .await
+                    .expect("each page is retried or discarded");
+            }
+        }
+        cleanup_series_fanout(&pool, &creator.public_key(), &series, &[], &[&episode]).await;
+
+        let series_field = format!("series={:?}", series.as_str());
+        let failures = logs.lines_with("Failed to read durable watcher page");
+        assert_eq!(failures.len(), 3, "{failures:?}");
+        assert!(
+            !failures[0].contains("series="),
+            "a creator page logs no series: {failures:?}"
+        );
+        assert!(
+            failures[1..]
+                .iter()
+                .all(|line| line.contains(&series_field)),
+            "a series page names its series: {failures:?}"
+        );
+        let exhausted = logs.lines_with("retry budget was exhausted");
+        assert_eq!(exhausted.len(), 1, "{exhausted:?}");
+        assert!(
+            exhausted[0].contains(&format!("event_id={}", episode.id))
+                && exhausted[0].contains(&series_field),
+            "the exhausted page names its event and series: {exhausted:?}"
+        );
+        let expired = logs.lines_with("Discarding expired durable fan-out page");
+        assert_eq!(expired.len(), 1, "{expired:?}");
+        assert!(
+            expired[0].contains(&series_field),
+            "the expired page names its series: {expired:?}"
+        );
+        let unclaimed_lines = logs.lines_with("the video does not claim");
+        assert_eq!(unclaimed_lines.len(), 1, "{unclaimed_lines:?}");
+        assert!(
+            unclaimed_lines[0].contains(&format!("series={:?}", unclaimed.as_str())),
+            "the discarded page names the series it was for: {unclaimed_lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fan_out_logs_escape_a_line_break_in_the_series_coordinate() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let creator = Keys::generate();
+        // The d-tag comes from the event, and the coordinate grammar accepts
+        // any character in it.
+        let series = test_series(&creator, "line\nbreak");
+        let subscriber = series_test_subscriber(&pool, &[], std::slice::from_ref(&series)).await;
+        // A member that is not a pubkey, as only a foreign write could leave,
+        // is skipped with a log naming its set.
+        let series_key = format!("notify_series_watchers:{}", series.as_str());
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SADD")
+            .arg(&series_key)
+            .arg("not\na pubkey")
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let mock = MockFcmSender::new();
+        // A retryable failure makes the page log both its processing line and
+        // its retry.
+        mock.set_error_for_token(
+            &subscriber.1,
+            fcm_sender::FcmError::RetryableInternal(Duration::from_secs(1)),
+        );
+        let state = series_test_state(&pool, &mock);
+        let episode = episode_event(&creator, "line-break-1", series.as_str(), "episode");
+        let job_json = serde_json::to_string(&NewPostFanoutJob {
+            event_json: serde_json::to_string(&episode).unwrap(),
+            cursor: 0,
+            sender_name: Some("tester".to_string()),
+            attempt: 0,
+            expires_at: Timestamp::now().as_secs() + 3_600,
+            series: Some(series.as_str().to_string()),
+        })
+        .unwrap();
+
+        let logs = CapturedLogs::default();
+        {
+            let _capture = logs.capture();
+            process_fanout_job(&state, &job_json, CancellationToken::new())
+                .await
+                .expect("an incomplete page schedules a retry");
+        }
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            std::slice::from_ref(&subscriber),
+            &[&episode],
+        )
+        .await;
+
+        let escaped = format!("series={:?}", series.as_str());
+        for message in [
+            "Processing durable new-post notification page",
+            "Durable watcher page was incomplete",
+        ] {
+            let lines = logs.lines_with(message);
+            assert_eq!(lines.len(), 1, "{message}: {lines:?}");
+            assert!(
+                lines[0].contains(&escaped),
+                "the coordinate is quoted, with its line break escaped: {lines:?}"
+            );
+        }
+        let skipped = logs.lines_with("Skipping unparseable notify watcher");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].contains(&format!("key={series_key:?}"))
+                && skipped[0].contains(&format!("member={:?}", "not\na pubkey")),
+            "the set key and member are quoted, with line breaks escaped: {skipped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notify_list_events_index_and_clear_series() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // `cleanup_series_fanout` clears the shared fan-out queue.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let subscriber = Keys::generate();
+        let creator = Keys::generate();
+        let series = test_series(&creator, "indexed-series");
+        let mock = MockFcmSender::new();
+        let state = series_test_state(&pool, &mock);
+
+        let list_at = |created_at: u64, tags: Vec<Tag>| {
+            EventBuilder::new(Kind::from(KIND_NOTIFY_LIST), "")
+                .tag(Tag::identifier(NOTIFY_LIST_D_TAG))
+                .tags(tags)
+                .custom_created_at(Timestamp::from(created_at))
+                .sign_with_keys(&subscriber)
+                .unwrap()
+        };
+        let series_tag = Tag::parse(["a", series.as_str()]).unwrap();
+        let creator_tag = Tag::public_key(creator.public_key());
+
+        handle_notify_list_update(&state, &list_at(1_000, vec![series_tag.clone()]))
+            .await
+            .unwrap();
+        let indexed = redis_store::is_series_watcher(&pool, &series, &subscriber.public_key())
+            .await
+            .unwrap();
+
+        // A newer revision that keeps the creator bell but drops the series.
+        handle_notify_list_update(&state, &list_at(2_000, vec![creator_tag]))
+            .await
+            .unwrap();
+        let cleared = redis_store::is_series_watcher(&pool, &series, &subscriber.public_key())
+            .await
+            .unwrap();
+
+        // The older revision arriving late must not bring the series back.
+        handle_notify_list_update(&state, &list_at(1_500, vec![series_tag]))
+            .await
+            .unwrap();
+        let after_stale = redis_store::is_series_watcher(&pool, &series, &subscriber.public_key())
+            .await
+            .unwrap();
+        let creator_kept =
+            redis_store::is_notify_watcher(&pool, &creator.public_key(), &subscriber.public_key())
+                .await
+                .unwrap();
+
+        cleanup_series_fanout(
+            &pool,
+            &creator.public_key(),
+            &series,
+            &[(subscriber.public_key(), String::new())],
+            &[],
+        )
+        .await;
+
+        assert!(
+            indexed,
+            "an a tag in the notify list subscribes to the series"
+        );
+        assert!(!cleared, "a revision without the a tag unsubscribes");
+        assert!(!after_stale, "an out-of-order older revision is ignored");
+        assert!(creator_kept, "the newest revision's creator bell stands");
+    }
+
+    fn successor(
+        job: &NewPostFanoutJob,
+        next_cursor: u64,
+        episode: Option<&SeriesCoordinate>,
+    ) -> Option<NewPostFanoutJob> {
+        fanout_successor_job(job, next_cursor, episode, &test_copy())
+            .unwrap()
+            .map(|json| serde_json::from_str(&json).unwrap())
+    }
+
+    fn creator_stage_job(cursor: u64) -> NewPostFanoutJob {
+        NewPostFanoutJob {
+            event_json: "{}".to_string(),
+            cursor,
+            sender_name: None,
+            attempt: 3,
+            expires_at: 10_000,
+            series: None,
+        }
+    }
+
+    #[test]
+    fn test_fan_out_moves_from_creator_watchers_to_the_episode_series() {
+        let series = test_series(&Keys::generate(), "chain");
+
+        let next = successor(&creator_stage_job(42), 0, Some(&series))
+            .expect("an episode continues into its series' watchers");
+        assert_eq!(next.series.as_deref(), Some(series.as_str()));
+        assert_eq!(next.cursor, 0, "the series set starts from its first page");
+        assert_eq!(next.attempt, 0);
+        assert_eq!(next.expires_at, 10_000);
+
+        let within = successor(&next, 17, Some(&series)).expect("more series pages");
+        assert_eq!(within.series.as_deref(), Some(series.as_str()));
+        assert_eq!(within.cursor, 17);
+
+        assert!(
+            successor(&within, 0, Some(&series)).is_none(),
+            "the last series page ends the chain"
+        );
+    }
+
+    #[test]
+    fn test_fan_out_of_a_non_episode_ends_with_the_creator_watchers() {
+        let still_paging = successor(&creator_stage_job(0), 9, None).expect("more creator pages");
+        assert_eq!(still_paging.series, None);
+        assert_eq!(still_paging.cursor, 9);
+
+        assert!(successor(&creator_stage_job(9), 0, None).is_none());
+    }
+
+    #[test]
+    fn test_creator_fan_out_pages_keep_their_existing_wire_shape() {
+        let json = serde_json::to_string(&creator_stage_job(5)).unwrap();
+        assert!(
+            !json.contains("series"),
+            "creator pages serialize as before, so a replica still on the previous build reads them unchanged"
+        );
+
+        let legacy =
+            r#"{"event_json":"{}","cursor":5,"sender_name":null,"attempt":0,"expires_at":1}"#;
+        let parsed: NewPostFanoutJob = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed.series, None,
+            "a queued page from before is a creator page"
+        );
+    }
+    /// Contact direct messages gated by the recipient's push tickets.
+    mod contact_dm {
+        use super::*;
+
+        const SECRET: &str = "synthetic-collapse-secret-0123456789";
+
+        fn ticket(seed: u64) -> String {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&seed.to_be_bytes());
+            bytes[31] = 0x5a;
+            hex::encode(bytes)
+        }
+
+        fn hash_of(ticket: &str) -> String {
+            crate::dm_ticket::PushTicket::parse(ticket)
+                .unwrap()
+                .hash()
+                .encoded()
+        }
+
+        /// Runs `work` with a local metrics recorder and returns the rendering.
+        async fn rendered_metrics<F: std::future::Future<Output = ()>>(work: F) -> String {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            {
+                let _local = metrics::set_default_local_recorder(&recorder);
+                work.await;
+            }
+            handle.run_upkeep();
+            handle.render()
+        }
+
+        fn contact(ticket: &str) -> DirectMessageKind {
+            DirectMessageKind::Contact(crate::dm_ticket::PushTicket::parse(ticket).unwrap())
+        }
+
+        struct Fixture {
+            state: Arc<AppState>,
+            mock: MockFcmSender,
+            user: Keys,
+            service: Keys,
+            device: String,
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                Self::with(|_| {}).await
+            }
+
+            async fn with(configure: impl FnOnce(&mut crate::config::DmSettings)) -> Self {
+                let pool = test_redis_pool().await.expect("Redis required");
+                let user = Keys::generate();
+                let service = Keys::generate();
+                let device = format!("synthetic-contact-{}", user.public_key().to_hex());
+                register_dm_test_device(&pool, &user, &device, Some(awake_test_offset()))
+                    .await
+                    .unwrap();
+                let mock = MockFcmSender::new();
+                let mut settings = crate::config::Settings::new().unwrap();
+                settings.dm = crate::config::DmSettings {
+                    contact_enabled: true,
+                    collapse_secret: Some(SECRET.to_string()),
+                    ..Default::default()
+                };
+                settings.server.internal_api_token = Some("internal-token".to_string());
+                configure(&mut settings.dm);
+                let mut state = test_app_state(
+                    settings,
+                    pool,
+                    FcmClient::new_with_impl(Box::new(mock.clone())),
+                );
+                state.service_keys = Some(service.clone());
+                state.crypto_service = Some(CryptoService::new(service.clone()));
+                Self {
+                    state: Arc::new(state),
+                    mock,
+                    user,
+                    service,
+                    device,
+                }
+            }
+
+            fn owner(&self) -> PublicKey {
+                self.user.public_key()
+            }
+
+            fn preference_event(&self, payload: serde_json::Value) -> Event {
+                self.preference_event_at(payload, next_device_control_timestamp())
+            }
+
+            fn preference_event_at(&self, payload: serde_json::Value, at: Timestamp) -> Event {
+                let ciphertext = nostr_sdk::nips::nip44::encrypt(
+                    self.user.secret_key(),
+                    &self.service.public_key(),
+                    payload.to_string(),
+                    nostr_sdk::nips::nip44::Version::V2,
+                )
+                .unwrap();
+                EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), ciphertext)
+                    .custom_created_at(at)
+                    .tag(Tag::public_key(self.service.public_key()))
+                    .sign_with_keys(&self.user)
+                    .unwrap()
+            }
+
+            async fn publish(&self, kinds: Vec<u16>, hashes: Vec<String>, revoked: Vec<String>) {
+                let event = self.preference_event(serde_json::json!({
+                    "kinds": kinds,
+                    "dmTicketHashes": hashes,
+                    "dmTicketRevokedHashes": revoked,
+                }));
+                handle_preferences_update(&self.state, &event)
+                    .await
+                    .unwrap();
+            }
+
+            /// Apply a raw preference payload as a newer snapshot.
+            async fn apply(&self, payload: serde_json::Value) {
+                let event = self.preference_event(payload);
+                handle_preferences_update(&self.state, &event)
+                    .await
+                    .unwrap();
+            }
+
+            async fn apply_event(&self, event: &Event) {
+                handle_preferences_update(&self.state, event).await.unwrap();
+            }
+
+            fn window_key(&self, ticket: &str) -> String {
+                let pseudonym = crate::dm_ticket::collapse_id(
+                    SECRET.as_bytes(),
+                    &self.owner(),
+                    &crate::dm_ticket::PushTicket::parse(ticket).unwrap().hash(),
+                );
+                format!(
+                    "delivery_contact_window:{}:{pseudonym}",
+                    self.owner().to_hex()
+                )
+            }
+
+            /// Feed events through the real handler loop, as relays deliver them.
+            async fn ingest(&self, events: Vec<(Event, EventContext)>) {
+                let (tx, rx) = tokio::sync::mpsc::channel(events.len());
+                for (event, context) in events {
+                    tx.send((Box::new(event), context)).await.unwrap();
+                }
+                drop(tx);
+                run(self.state.clone(), rx, CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+
+            /// Every Redis key naming the owner, sorted.
+            async fn owner_keys(&self) -> Vec<String> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let mut keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!("*{}*", self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            }
+
+            async fn work_generation_keys(&self) -> usize {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!(
+                        "notification_work_generation:{}:*",
+                        self.owner().to_hex()
+                    ))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                keys.len()
+            }
+
+            async fn stored_kinds(&self) -> Vec<u16> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let stored: String = redis::cmd("GET")
+                    .arg(preferences::build_preferences_key(&self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                serde_json::from_str::<UserPreferences>(&stored)
+                    .unwrap()
+                    .kinds
+            }
+
+            async fn preference_version(&self) -> Option<String> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                redis::cmd("GET")
+                    .arg(format!("user_preference_version:{}", self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap()
+            }
+
+            async fn register(&self, tickets: &[&str]) {
+                self.publish(
+                    vec![1059],
+                    tickets.iter().map(|ticket| hash_of(ticket)).collect(),
+                    Vec::new(),
+                )
+                .await;
+            }
+
+            async fn send(&self, seed: u64, kind: DirectMessageKind) -> Result<()> {
+                send_direct_message_notification(
+                    &self.state,
+                    test_event_id(seed),
+                    &self.owner(),
+                    kind,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+
+            async fn redis_count(&self, command: &str, key: String) -> u64 {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                redis::cmd(command)
+                    .arg(key)
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap()
+            }
+
+            /// Fill the recipient's contact budget with `count` other wraps.
+            async fn seed_contact_budget(&self, count: u64) {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let (now, _): (u64, u64) =
+                    redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+                for seed in 0..count {
+                    redis::cmd("ZADD")
+                        .arg(format!("delivery_contact_budget:{}", self.owner().to_hex()))
+                        .arg(now)
+                        .arg(format!("event:seeded-{seed}"))
+                        .query_async::<()>(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            /// Move a wrap's contact reservation `secs` into the past, and
+            /// return the reservation's age afterwards.
+            async fn age_contact_reservation(&self, seed: u64, secs: u64) -> u64 {
+                let key = format!("delivery_contact_budget:{}", self.owner().to_hex());
+                let member = format!("event:{}", test_event_id(seed));
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let (now, _): (u64, u64) =
+                    redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+                if secs > 0 {
+                    let _: () = redis::cmd("ZADD")
+                        .arg(&key)
+                        .arg("XX")
+                        .arg(now - secs)
+                        .arg(&member)
+                        .query_async(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+                let score: f64 = redis::cmd("ZSCORE")
+                    .arg(&key)
+                    .arg(&member)
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                now.saturating_sub(score as u64)
+            }
+
+            async fn contact_budget(&self) -> u64 {
+                self.redis_count(
+                    "ZCARD",
+                    format!("delivery_contact_budget:{}", self.owner().to_hex()),
+                )
+                .await
+            }
+
+            async fn claimed(&self, seed: u64) -> bool {
+                self.redis_count(
+                    "EXISTS",
+                    format!("dedup:{}:{}", test_event_id(seed), self.owner().to_hex()),
+                )
+                .await
+                    == 1
+            }
+        }
+
+        #[tokio::test]
+        async fn registered_ticket_delivers_one_push() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_001, contact(&first)).await.unwrap();
+            fixture.send(20_001, contact(&first)).await.unwrap();
+
+            let messages = fixture.mock.get_sent_messages();
+            assert_eq!(
+                messages.len(),
+                1,
+                "a replay of the same wrap must not resend"
+            );
+            assert_eq!(messages[0].0, fixture.device);
+            let payload = &messages[0].1;
+            let data = payload.data.as_ref().unwrap();
+            assert_eq!(data["type"], "directMessage");
+            assert_eq!(data["title"], "New message");
+            assert_eq!(data["body"], "You have a new message");
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &fixture.owner(),
+                &crate::dm_ticket::PushTicket::parse(&first).unwrap().hash(),
+            );
+            assert_eq!(payload.collapse_key.as_deref(), Some(pseudonym.as_str()));
+            assert_ne!(
+                payload.collapse_key.as_deref(),
+                Some(hash_of(&first).as_str())
+            );
+            assert_eq!(fixture.contact_budget().await, 1);
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "ZCARD",
+                        format!("delivery_dm_budget:{}", fixture.owner().to_hex())
+                    )
+                    .await,
+                0,
+                "contact pushes must not spend the moderation budget"
+            );
+        }
+
+        #[tokio::test]
+        async fn unknown_ticket_delivers_nothing() {
+            let fixture = Fixture::new().await;
+            fixture.register(&[&ticket(1)]).await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_011, contact(&ticket(2))).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_ticket_rejected"} 1"#),
+                "{rendered}"
+            );
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(
+                !fixture.claimed(20_011).await,
+                "no claim for a refused ticket"
+            );
+            assert_eq!(
+                fixture.contact_budget().await,
+                0,
+                "no budget for a refused ticket"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_revoked_ticket_never_delivers_even_when_still_listed_as_active() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .publish(vec![1059], vec![hash_of(&first)], vec![hash_of(&first)])
+                .await;
+
+            fixture.send(20_021, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_hashes_key(&fixture.owner().to_hex())
+                    )
+                    .await,
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn a_newer_snapshot_without_a_ticket_revokes_it_and_an_older_replay_cannot_restore_it(
+        ) {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let older = fixture.preference_event(serde_json::json!({
+                "kinds": [1059],
+                "dmTicketHashes": [hash_of(&first)],
+            }));
+            handle_preferences_update(&fixture.state, &older)
+                .await
+                .unwrap();
+            fixture.publish(vec![1059], Vec::new(), Vec::new()).await;
+            handle_preferences_update(&fixture.state, &older)
+                .await
+                .unwrap();
+
+            fixture.send(20_031, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_far_future_snapshot_still_revokes_but_changes_nothing_else() {
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first]).await;
+            let revoked_stamp = || async {
+                let mut conn = fixture.state.redis_pool.get().await.unwrap();
+                redis::cmd("GET")
+                    .arg(format!(
+                        "dm_ticket_revoked_hashes_version:{}",
+                        fixture.owner().to_hex()
+                    ))
+                    .query_async::<Option<String>>(&mut *conn)
+                    .await
+                    .unwrap()
+            };
+            let stamp_before = revoked_stamp().await;
+            assert!(
+                stamp_before.is_some(),
+                "registration carries a revoked list"
+            );
+            // A device clock running an hour fast.
+            let ahead = Timestamp::from(Timestamp::now().as_secs() + 3_600);
+            let event = fixture.preference_event_at(
+                serde_json::json!({
+                    "kinds": [7],
+                    "dmTicketHashes": [hash_of(&second)],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }),
+                ahead,
+            );
+            fixture.apply_event(&event).await;
+            assert_eq!(
+                revoked_stamp().await,
+                stamp_before,
+                "the far-future stamp does not advance the revoked-list metadata"
+            );
+
+            let allowed = |ticket: &str| {
+                let hash = hash_of(ticket);
+                let pool = fixture.state.redis_pool.clone();
+                let owner = fixture.owner();
+                async move {
+                    redis_store::contact_ticket_allowed(&pool, &owner, &hash)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(!allowed(&first).await, "the revocation applies");
+            assert!(!allowed(&second).await, "the active list is ignored");
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059],
+                "the kind list is ignored"
+            );
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_preserves_choices_and_their_version() {
+            for campaigns_enabled in [false, true] {
+                let fixture = Fixture::new().await;
+                let first = ticket(1);
+                fixture
+                    .apply(serde_json::json!({
+                        "kinds": [7],
+                        "campaignsEnabled": campaigns_enabled,
+                    }))
+                    .await;
+                let before = fixture.preference_version().await.unwrap();
+
+                fixture
+                    .apply(serde_json::json!({
+                        "dmTicketHashes": [hash_of(&first)],
+                        "dmTicketRevokedHashes": [],
+                        "campaignsEnabled": !campaigns_enabled,
+                    }))
+                    .await;
+
+                assert!(redis_store::contact_ticket_allowed(
+                    &fixture.state.redis_pool,
+                    &fixture.owner(),
+                    &hash_of(&first),
+                )
+                .await
+                .unwrap());
+                assert_eq!(fixture.stored_kinds().await, vec![7]);
+                assert_eq!(
+                    preferences::campaign_consent_enabled(
+                        &fixture.state.redis_pool,
+                        &fixture.owner().to_hex(),
+                    )
+                    .await
+                    .unwrap(),
+                    campaigns_enabled,
+                );
+                assert_eq!(
+                    fixture.preference_version().await.as_deref(),
+                    Some(before.as_str())
+                );
+                fixture.send(20_160, contact(&first)).await.unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_does_not_create_preferences_or_consent() {
+            let fixture = Fixture::new().await;
+            let owner = fixture.owner().to_hex();
+            preferences::delete_user_preferences(&fixture.state.redis_pool, &owner)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", preferences::build_preferences_key(&owner))
+                    .await,
+                0,
+            );
+            let first = ticket(1);
+            fixture
+                .apply(serde_json::json!({
+                    "dmTicketHashes": [hash_of(&first)],
+                    "campaignsEnabled": true,
+                }))
+                .await;
+
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+            assert_eq!(fixture.preference_version().await, None);
+            for key in [
+                preferences::build_preferences_key(&fixture.owner().to_hex()),
+                format!("campaign_consent:{}", fixture.owner().to_hex()),
+            ] {
+                assert_eq!(fixture.redis_count("EXISTS", key).await, 0);
+            }
+            fixture.send(20_161, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_does_not_fence_a_delayed_opt_out() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let now = Timestamp::now().as_secs();
+            let initial = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "campaignsEnabled": true }),
+                Timestamp::from(now - 2),
+            );
+            fixture.apply_event(&initial).await;
+            let opt_out = fixture
+                .preference_event_at(serde_json::json!({ "kinds": [] }), Timestamp::from(now - 1));
+            let registration = fixture.preference_event_at(
+                serde_json::json!({ "dmTicketHashes": [hash_of(&first)] }),
+                Timestamp::from(now + 100),
+            );
+            fixture.apply_event(&registration).await;
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+
+            fixture.apply_event(&opt_out).await;
+
+            assert!(fixture.stored_kinds().await.is_empty());
+            assert!(!preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+            fixture.send(20_162, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_revocation_keeps_the_other_registered_ticket() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .apply(serde_json::json!({
+                    "dmTicketRevokedHashes": [hash_of(&revoked)],
+                }))
+                .await;
+
+            fixture.send(20_163, contact(&revoked)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(20_164, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn ticket_only_clear_fences_an_older_registration_and_keeps_consent() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "campaignsEnabled": true,
+                    "dmTicketHashes": [hash_of(&first)],
+                }))
+                .await;
+            let before = fixture.preference_version().await.unwrap();
+            let older = fixture.preference_event(serde_json::json!({
+                "dmTicketHashes": [hash_of(&first)],
+            }));
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": [] }))
+                .await;
+            fixture.apply_event(&older).await;
+
+            assert!(!redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+            assert_eq!(fixture.stored_kinds().await, vec![1059]);
+            assert!(preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                fixture.preference_version().await.as_deref(),
+                Some(before.as_str())
+            );
+        }
+
+        #[tokio::test]
+        async fn full_kind_update_still_defaults_omitted_campaign_consent_to_false() {
+            let fixture = Fixture::new().await;
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "campaignsEnabled": true,
+                }))
+                .await;
+            fixture.apply(serde_json::json!({ "kinds": [] })).await;
+
+            assert!(fixture.stored_kinds().await.is_empty());
+            assert!(!preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+        }
+
+        fn revocations(range: std::ops::Range<u64>) -> Vec<String> {
+            range.map(|seed| hash_of(&ticket(seed))).collect()
+        }
+
+        #[tokio::test]
+        async fn late_revocations_are_merged_without_replacing_newer_active_or_preference_state() {
+            for newest_first in [false, true] {
+                let fixture = Fixture::new().await;
+                let (kept, revoked) = (ticket(1), ticket(2));
+                fixture.register(&[&kept, &revoked]).await;
+                let older = fixture.preference_event(serde_json::json!({
+                    "kinds": [], "dmTicketHashes": [],
+                    "dmTicketRevokedHashes": [hash_of(&revoked)],
+                }));
+                let newer = fixture.preference_event(serde_json::json!({
+                    "kinds": [7, 1059],
+                    "dmTicketHashes": [hash_of(&kept), hash_of(&revoked)],
+                    "dmTicketRevokedHashes": [],
+                }));
+                let events = if newest_first {
+                    [&newer, &older]
+                } else {
+                    [&older, &newer]
+                };
+                for event in events {
+                    fixture.apply_event(event).await;
+                }
+                assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+                assert_eq!(
+                    fixture
+                        .redis_count(
+                            "SCARD",
+                            format!("dm_ticket_hashes:{}", fixture.owner().to_hex())
+                        )
+                        .await,
+                    1
+                );
+                fixture.send(30_001, contact(&revoked)).await.unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty());
+                fixture.send(30_002, contact(&kept)).await.unwrap();
+                assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn concurrent_revocations_keep_every_hash_and_remove_stored_active_members() {
+            let fixture = Fixture::new().await;
+            let tickets: Vec<String> = (0..32).map(ticket).collect();
+            fixture
+                .register(&tickets.iter().map(String::as_str).collect::<Vec<_>>())
+                .await;
+            let events: Vec<Event> = tickets
+                .iter()
+                .map(|value| {
+                    fixture.preference_event(serde_json::json!({
+                        "dmTicketRevokedHashes": [hash_of(value)],
+                    }))
+                })
+                .collect();
+            futures::future::join_all(events.iter().map(|event| fixture.apply_event(event))).await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                32
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_hashes:{owner}"))
+                    .await,
+                0
+            );
+            fixture.send(30_003, contact(&tickets[0])).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn malformed_or_empty_lists_keep_prior_revocations_and_merge_valid_entries() {
+            let fixture = Fixture::new().await;
+            let (kept, first, second) = (ticket(1), ticket(2), ticket(3));
+            fixture.register(&[&kept, &first, &second]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&first)] }))
+                .await;
+            fixture.apply(serde_json::json!({ "dmTicketRevokedHashes": ["invalid", 42, hash_of(&second)] })).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [] }))
+                .await;
+            fixture.send(30_004, contact(&first)).await.unwrap();
+            fixture.send(30_005, contact(&second)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(30_006, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn retained_revocations_are_filtered_before_the_active_registration_cap() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            let revoked = revocations(1_000..3_399);
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revoked }))
+                .await;
+            let mut active = revocations(1_000..3_399);
+            active.push(hash_of(&kept));
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": active }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        format!("dm_ticket_hashes:{}", fixture.owner().to_hex())
+                    )
+                    .await,
+                1
+            );
+            fixture.send(30_007, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn mobile_wire_projection_preserves_revocations_and_exact_saturation() {
+            // Compact canonical mobile contract: 2000 issued tickets, then
+            // revocation-first projection into a combined 2400-entry publish cap.
+            let mut generated = serde_json::Map::new();
+            for count in [401u64, 2399, 2400, 2401] {
+                let revoked = count.min(2400);
+                let active = if revoked >= 2400 {
+                    0
+                } else {
+                    2000.min(2400 - revoked)
+                };
+                generated.insert(count.to_string(), serde_json::json!({
+                    "dmTicketHashes": (0..active).map(|seed| hash_of(&ticket(seed))).collect::<Vec<_>>(),
+                    "dmTicketRevokedHashes": (2000..2000 + revoked).map(|seed| hash_of(&ticket(seed))).collect::<Vec<_>>(),
+                }));
+            }
+            let generated = serde_json::Value::Object(generated);
+            // Local cross-language verification can consume the actual Dart
+            // projection without committing a large redundant fixture to CI.
+            let wire = match std::env::var("DM_TICKET_MOBILE_WIRE_FIXTURE") {
+                Ok(path) => {
+                    let wire: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    assert_eq!(wire, generated);
+                    wire
+                }
+                Err(_) => generated,
+            };
+            for count in [401u64, 2399, 2400, 2401] {
+                let fixture = Fixture::new().await;
+                let (kept, revoked) = (ticket(0), ticket(2400));
+                fixture.register(&[&kept, &revoked]).await;
+                fixture.apply(wire[count.to_string()].clone()).await;
+                // Newer stale device snapshots cannot restore the formerly
+                // omitted 401st revocation or reset a saturated account.
+                fixture
+                    .apply(serde_json::json!({
+                        "dmTicketHashes": [hash_of(&revoked), hash_of(&kept)],
+                        "dmTicketRevokedHashes": [],
+                    }))
+                    .await;
+                fixture
+                    .send(40_000 + count, contact(&revoked))
+                    .await
+                    .unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty(), "{count}");
+                fixture.send(50_000 + count, contact(&kept)).await.unwrap();
+                assert_eq!(
+                    fixture.mock.get_sent_messages().len(),
+                    usize::from(count < 2400),
+                    "{count}"
+                );
+                let owner = fixture.owner().to_hex();
+                assert_eq!(
+                    fixture
+                        .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                        .await,
+                    count.min(2400)
+                );
+                assert_eq!(
+                    fixture
+                        .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                        .await,
+                    u64::from(count >= 2400)
+                );
+                assert_eq!(fixture.stored_kinds().await, vec![1059]);
+            }
+        }
+
+        #[tokio::test]
+        async fn exactly_2400_unique_revocations_stop_only_contact_alerts_without_expiry_or_reset()
+        {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(1_000..3_399) }))
+                .await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2399
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                0
+            );
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            fixture.apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&ticket(1_000)), "invalid", null] })).await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2399
+            );
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&ticket(3_399))] }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let ttls: (i64, i64) = redis::pipe()
+                .cmd("TTL")
+                .arg(format!("dm_ticket_revoked_hashes:{owner}"))
+                .cmd("TTL")
+                .arg(format!("dm_ticket_limit_reached:{owner}"))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(ttls, (-1, -1));
+            drop(conn);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [7, 1059], "campaignsEnabled": true,
+                    "dmTicketHashes": [hash_of(&kept)], "dmTicketRevokedHashes": [],
+                }))
+                .await;
+            assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+            assert!(
+                preferences::campaign_consent_enabled(&fixture.state.redis_pool, &owner)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            fixture.send(30_008, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(fixture.contact_budget().await, 0);
+            fixture
+                .send(30_009, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn concurrent_threshold_updates_never_store_more_than_2400_revocations() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let events: Vec<Event> = (0..9)
+                .map(|batch| {
+                    fixture.preference_event(serde_json::json!({
+                        "dmTicketRevokedHashes": revocations(batch * 300..(batch + 1) * 300),
+                    }))
+                })
+                .collect();
+            futures::future::join_all(events.iter().map(|event| fixture.apply_event(event))).await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(10_000..12_400) }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            fixture.send(30_010, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn legacy_full_revocation_sets_are_denied_before_a_new_preference_write() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let owner = fixture.owner().to_hex();
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            redis::cmd("SADD")
+                .arg(format!("dm_ticket_revoked_hashes:{owner}"))
+                .arg(revocations(0..2_400))
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(!redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1,
+            );
+            fixture.send(30_011, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn persistent_contact_limit_is_checked_at_every_contact_decision_boundary() {
+            use crate::notification_delivery::{
+                reserve_contact_message, validate_contact_reservation, ContactDecision,
+                ContactLimits,
+            };
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let owner = fixture.owner();
+            let pool = &fixture.state.redis_pool;
+            let limits = ContactLimits {
+                hourly_cap: 60,
+                window_secs: 30,
+            };
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &owner,
+                &crate::dm_ticket::PushTicket::parse(&kept).unwrap().hash(),
+            );
+            let identity = format!("event:{}", test_event_id(30_012));
+            assert_eq!(
+                reserve_contact_message(pool, &owner, &identity, &pseudonym, None, limits)
+                    .await
+                    .unwrap(),
+                ContactDecision::Allowed
+            );
+            assert!(validate_contact_reservation(
+                pool,
+                &owner,
+                &identity,
+                &pseudonym,
+                None,
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(format!("dm_ticket_limit_reached:{}", owner.to_hex()))
+                .arg(1)
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(
+                !redis_store::contact_ticket_allowed(pool, &owner, &hash_of(&kept))
+                    .await
+                    .unwrap()
+            );
+            assert!(redis_store::direct_message_tokens(
+                pool,
+                &owner,
+                vec![fixture.device.clone()],
+                Some(&hash_of(&kept))
+            )
+            .await
+            .unwrap()
+            .is_empty());
+            assert_eq!(
+                redis_store::direct_message_tokens(
+                    pool,
+                    &owner,
+                    vec![fixture.device.clone()],
+                    None
+                )
+                .await
+                .unwrap(),
+                vec![fixture.device.clone()]
+            );
+            assert!(!validate_contact_reservation(
+                pool,
+                &owner,
+                &identity,
+                &pseudonym,
+                None,
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            assert_ne!(
+                reserve_contact_message(
+                    pool,
+                    &owner,
+                    "event:another",
+                    "another-window",
+                    None,
+                    limits
+                )
+                .await
+                .unwrap(),
+                ContactDecision::Allowed
+            );
+            assert_eq!(fixture.contact_budget().await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_new_service_instance_keeps_the_contact_limit() {
+            let mut fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(0..2_400) }))
+                .await;
+            let mock = MockFcmSender::new();
+            let mut state = test_app_state(
+                fixture.state.settings.clone(),
+                test_redis_pool().await.expect("Redis required"),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            state.service_keys = Some(fixture.service.clone());
+            state.crypto_service = Some(CryptoService::new(fixture.service.clone()));
+            fixture.state = Arc::new(state);
+            fixture.mock = mock;
+            fixture.apply(serde_json::json!({ "dmTicketHashes": [hash_of(&kept)], "dmTicketRevokedHashes": [] })).await;
+            fixture.send(30_013, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture
+                .send(30_014, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn old_preference_revocations_are_applied_through_real_ingress() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .apply(serde_json::json!({ "kinds": [7, 1059] }))
+                .await;
+            let old = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [], "dmTicketRevokedHashes": [hash_of(&revoked)] }),
+                Timestamp::from(Timestamp::now().as_secs() - 30 * 86400),
+            );
+            fixture.ingest(vec![(old, EventContext::Historical)]).await;
+            assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+            fixture.send(30_015, contact(&revoked)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(30_016, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_likes_toggle_without_ticket_keys_keeps_a_registered_ticket_deliverable() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059, 7] }))
+                .await;
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059, 7],
+                "the newer snapshot must have been applied"
+            );
+
+            fixture.send(20_032, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_explicit_empty_hash_list_clears_the_registration() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059], "dmTicketHashes": [] }))
+                .await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_033, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_ticket_rejected"} 1"#),
+                "{rendered}"
+            );
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_newer_device_snapshot_preserves_registered_revocations() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .publish(vec![1059], vec![hash_of(&kept)], vec![hash_of(&revoked)])
+                .await;
+
+            fixture
+                .publish(
+                    vec![1059, 7],
+                    vec![hash_of(&kept), hash_of(&revoked)],
+                    Vec::new(),
+                )
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_150, contact(&revoked)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "a newer device snapshot must preserve registered revocations"
+            );
+            assert!(!fixture.claimed(20_150).await);
+            assert_eq!(fixture.contact_budget().await, 0);
+            fixture.send(20_151, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_omitted_revoked_key_keeps_prior_tombstones() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture
+                .publish(vec![1059], vec![hash_of(&kept)], vec![hash_of(&revoked)])
+                .await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059, 7],
+                    "dmTicketHashes": [hash_of(&kept), hash_of(&revoked)],
+                }))
+                .await;
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+
+            fixture.send(20_034, contact(&revoked)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "a stored tombstone must veto a re-listed hash"
+            );
+            fixture.send(20_035, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_revocation_without_a_hash_list_vetoes_the_stored_registration() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+
+            fixture.send(20_036, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_newer_keyless_snapshot_cannot_swallow_an_older_tombstone() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let tombstone = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketRevokedHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&tombstone).await;
+
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059, 7],
+                "the older snapshot must lose on the kind list"
+            );
+            fixture.send(20_037, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ingress_keeps_an_older_tombstone_behind_a_newer_keyless_snapshot() {
+            use EventContext::{Historical, Live};
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let tombstone = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketRevokedHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture
+                .ingest(vec![(keyless, Live), (tombstone, Historical)])
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_048, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_same_second_keyless_snapshot_with_a_lower_id_cannot_swallow_a_tombstone() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let at = next_device_control_timestamp();
+            // NIP-44 nonces make every event id random; retry until the keyless
+            // snapshot wins the same-second tie on the kind list.
+            let (keyless, tombstone) = loop {
+                let keyless =
+                    fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), at);
+                let tombstone = fixture.preference_event_at(
+                    serde_json::json!({
+                        "kinds": [1059],
+                        "dmTicketRevokedHashes": [hash_of(&first)],
+                    }),
+                    at,
+                );
+                if keyless.id.to_hex() < tombstone.id.to_hex() {
+                    break (keyless, tombstone);
+                }
+            };
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&tombstone).await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_038, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_tombstone_followed_by_a_keyless_snapshot_still_vetoes() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059, 7] }))
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_039, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_older_keyed_replay_cannot_restore_a_revoked_ticket() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let older = fixture.preference_event(serde_json::json!({
+                "kinds": [1059],
+                "dmTicketHashes": [hash_of(&first)],
+                "dmTicketRevokedHashes": [],
+            }));
+            fixture.apply_event(&older).await;
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketHashes": [],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+
+            fixture.apply_event(&older).await;
+
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", preferences::build_dm_ticket_hashes_key(&owner))
+                    .await,
+                0,
+                "the cleared list stays cleared"
+            );
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_revoked_hashes_key(&owner)
+                    )
+                    .await,
+                1,
+                "the tombstone stays"
+            );
+            fixture.send(20_040, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_keyed_list_older_than_a_keyless_snapshot_still_applies() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let keyed = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&keyed).await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_043, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_made_up_ticket_leaves_no_work_generation() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let before = fixture.owner_keys().await;
+            fixture.send(20_044, contact(&ticket(2))).await.unwrap();
+            assert_eq!(fixture.owner_keys().await, before, "no key was written");
+            assert_eq!(fixture.work_generation_keys().await, 0);
+
+            fixture.send(20_045, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.work_generation_keys().await,
+                1,
+                "a registered ticket does record its work generation"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_replay_of_a_delivered_wrap_does_not_reopen_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.send(20_049, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let removed: u64 = redis::cmd("DEL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(removed, 1);
+
+            fixture.send(20_049, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the replay is stopped by its claim"
+            );
+            fixture.send(20_050, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                2,
+                "a new wrap after the window lapsed still delivers"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owners_retry_after_its_window_expired_holds_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_046, contact(&first)).await.is_err());
+            // The owner's window lapses before it retries.
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let removed: u64 = redis::cmd("DEL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(removed, 1, "the failed attempt opened the window");
+            fixture.mock.clear();
+
+            fixture.send(20_046, contact(&first)).await.unwrap();
+            fixture.send(20_047, contact(&first)).await.unwrap();
+
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "another wrap must not push again within 30 s of the retry"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owners_retry_inside_its_window_restarts_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_201, contact(&first)).await.is_err());
+            // The retry arrives near the end of the failed attempt's window.
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let _: () = redis::cmd("EXPIRE")
+                .arg(fixture.window_key(&first))
+                .arg(2)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            fixture.mock.clear();
+
+            fixture.send(20_201, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let ttl: i64 = redis::cmd("TTL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert!(
+                ttl > 2,
+                "the retry's push restarts the 30 s window, ttl {ttl}"
+            );
+        }
+
+        #[tokio::test]
+        async fn two_messages_within_30_s_from_one_ticket_deliver_one_push() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_041, contact(&first)).await.unwrap();
+            fixture.send(20_042, contact(&first)).await.unwrap();
+
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            assert_eq!(
+                fixture.contact_budget().await,
+                1,
+                "the coalesced wrap is not charged"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owning_wrap_retries_after_a_confirmed_transient_failure_without_a_second_budget_slot(
+        ) {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            // The failing wrap takes the last slot of the hour, so a retry that
+            // were charged again would be capped.
+            fixture.seed_contact_budget(59).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+
+            let failed = fixture.send(20_051, contact(&first)).await;
+            assert!(matches!(
+                failed,
+                Err(crate::error::ServiceError::RetryableDelivery(_))
+            ));
+            assert!(
+                !fixture.claimed(20_051).await,
+                "a confirmed failure releases the claim"
+            );
+            assert_eq!(fixture.contact_budget().await, 60);
+
+            fixture.mock.clear();
+            fixture.send(20_052, contact(&first)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "another wrap on the same ticket is coalesced"
+            );
+
+            fixture.send(20_051, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            assert_eq!(
+                fixture.contact_budget().await,
+                60,
+                "the retry resumes the decision without recharging"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_moved_into_a_full_hour_is_capped() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_211, contact(&first)).await.is_err());
+            // The failed reservation is 90 minutes old, and the current hour
+            // already holds the cap.
+            fixture.age_contact_reservation(20_211, 5_400).await;
+            fixture.seed_contact_budget(60).await;
+            fixture.mock.clear();
+
+            fixture.send(20_211, contact(&first)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "the retry would be the 61st contact push this hour"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_counts_in_the_hour_it_is_sent() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_212, contact(&first)).await.is_err());
+            fixture.age_contact_reservation(20_212, 3_000).await;
+            fixture.mock.clear();
+
+            fixture.send(20_212, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let age = fixture.age_contact_reservation(20_212, 0).await;
+            assert!(age < 60, "the retried push is counted from now, age {age}");
+            assert_eq!(
+                fixture.contact_budget().await,
+                1,
+                "and is not charged twice"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_ticket_change_after_the_reservation_stops_the_push() {
+            use crate::notification_delivery::{
+                reserve_contact_message, validate_contact_reservation, ContactDecision,
+                ContactLimits,
+            };
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first, &second]).await;
+            let pool = &fixture.state.redis_pool;
+            let owner = fixture.owner();
+            let limits = ContactLimits {
+                hourly_cap: 60,
+                window_secs: 30,
+            };
+            let reserve = |seed: u64, ticket: &str| {
+                let pseudonym = crate::dm_ticket::collapse_id(
+                    SECRET.as_bytes(),
+                    &owner,
+                    &crate::dm_ticket::PushTicket::parse(ticket).unwrap().hash(),
+                );
+                let identity = format!("event:{}", test_event_id(seed));
+                async move {
+                    let decision =
+                        reserve_contact_message(pool, &owner, &identity, &pseudonym, None, limits)
+                            .await
+                            .unwrap();
+                    assert_eq!(decision, ContactDecision::Allowed);
+                    (identity, pseudonym)
+                }
+            };
+            let validate = |(identity, pseudonym): &(String, String), ticket: &str| {
+                let hash = hash_of(ticket);
+                let (identity, pseudonym) = (identity.clone(), pseudonym.clone());
+                async move {
+                    validate_contact_reservation(pool, &owner, &identity, &pseudonym, None, &hash)
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let first_reservation = reserve(20_221, &first).await;
+            let second_reservation = reserve(20_222, &second).await;
+            assert!(validate(&first_reservation, &first).await);
+            assert!(validate(&second_reservation, &second).await);
+
+            // A tombstone vetoes the still-registered first ticket, and a new
+            // list drops the second ticket's registration.
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+            assert!(!validate(&first_reservation, &first).await);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketHashes": [hash_of(&first)],
+                }))
+                .await;
+            assert!(!validate(&second_reservation, &second).await);
+        }
+
+        #[tokio::test]
+        async fn two_tickets_within_30_s_deliver_two_pushes() {
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first, &second]).await;
+
+            fixture.send(20_061, contact(&first)).await.unwrap();
+            fixture.send(20_062, contact(&second)).await.unwrap();
+
+            let messages = fixture.mock.get_sent_messages();
+            assert_eq!(messages.len(), 2);
+            assert_ne!(messages[0].1.collapse_key, messages[1].1.collapse_key);
+        }
+
+        #[tokio::test]
+        async fn sixty_first_contact_push_in_an_hour_is_capped() {
+            let fixture = Fixture::new().await;
+            let (sixtieth, sixty_first) = (ticket(1), ticket(2));
+            fixture.register(&[&sixtieth, &sixty_first]).await;
+            fixture.seed_contact_budget(59).await;
+
+            fixture.send(20_071, contact(&sixtieth)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the 60th delivers"
+            );
+            fixture.send(20_072, contact(&sixty_first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the 61st is capped"
+            );
+            assert_eq!(fixture.contact_budget().await, 60);
+
+            fixture
+                .send(20_073, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                2,
+                "a moderation notice keeps its own guardrail"
+            );
+        }
+
+        #[tokio::test]
+        async fn switch_off_delivers_nothing() {
+            let fixture = Fixture::with(|dm| dm.contact_enabled = false).await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_081, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_contact_disabled"} 1"#),
+                "{rendered}"
+            );
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(!fixture.claimed(20_081).await);
+            fixture
+                .send(20_082, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the switch leaves moderation notices alone"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unset_collapse_secret_delivers_nothing() {
+            let fixture = Fixture::with(|dm| dm.collapse_secret = None).await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_091, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered
+                    .contains(r#"push_delivery_policy_total{outcome="dm_contact_unconfigured"} 1"#),
+                "{rendered}"
+            );
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(!fixture.claimed(20_091).await);
+        }
+
+        #[tokio::test]
+        async fn recipient_with_1059_disabled_receives_nothing() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .publish(vec![7], vec![hash_of(&first)], Vec::new())
+                .await;
+
+            fixture.send(20_101, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(fixture.contact_budget().await, 0);
+        }
+
+        #[tokio::test]
+        async fn hashes_2001_keep_2000_in_the_registered_set() {
+            let fixture = Fixture::new().await;
+            let tickets: Vec<String> = (0..2001).map(ticket).collect();
+            let rendered = rendered_metrics(async {
+                fixture
+                    .publish(
+                        vec![1059],
+                        tickets
+                            .iter()
+                            .map(|ticket| hash_of(ticket))
+                            .chain(["malformed".to_string()])
+                            .collect(),
+                        Vec::new(),
+                    )
+                    .await;
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="overflow"} 1"#),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="invalid"} 1"#),
+                "{rendered}"
+            );
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_hashes_key(&fixture.owner().to_hex())
+                    )
+                    .await,
+                2000
+            );
+
+            fixture.send(20_111, contact(&tickets[2000])).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "the overflow entry is dropped"
+            );
+            fixture.send(20_112, contact(&tickets[1999])).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[derive(Clone, Default)]
+        struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn no_ticket_or_hash_in_captured_logs() {
+            use tower::ServiceExt;
+
+            // With exactly one registered dispatcher, tracing-core computes a
+            // new callsite's interest from whichever thread hits it first. A
+            // parallel test thread has no subscriber, so the callsite would be
+            // cached as disabled here too. A second live dispatcher makes
+            // tracing combine the interest of every registered dispatcher.
+            let _second_dispatcher =
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let logs = CapturedLogs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let fixture = Fixture::new().await;
+            let (registered, unknown, revoked) = (ticket(1), ticket(2), ticket(3));
+            fixture
+                .publish(
+                    vec![1059],
+                    vec![hash_of(&registered), hash_of(&revoked), "malformed".into()],
+                    vec![hash_of(&revoked)],
+                )
+                .await;
+            // A malformed hash list must not be quoted by the parse-error log.
+            handle_preferences_update(
+                &fixture.state,
+                &fixture.preference_event(serde_json::json!({
+                    "kinds": "not-a-list",
+                    "dmTicketHashes": hash_of(&unknown),
+                })),
+            )
+            .await
+            .unwrap();
+
+            for payload in [
+                serde_json::json!({ "kinds": registered }),
+                serde_json::json!({ "kinds": [1059], "campaignsEnabled": hash_of(&unknown) }),
+            ] {
+                fixture.apply(payload).await;
+            }
+
+            let router = crate::server::router(crate::server::ServerState::new(
+                fixture.state.clone(),
+                Arc::new(crate::health::TaskHealth::new()),
+                metrics_exporter_prometheus::PrometheusBuilder::new()
+                    .build_recorder()
+                    .handle(),
+                CancellationToken::new(),
+            ));
+            let mut statuses = Vec::new();
+            for (seed, message_type, ticket) in [
+                (20_121, "direct_message", Some(registered.clone())),
+                (20_122, "direct_message", Some(registered.clone())),
+                (20_123, "direct_message", Some(unknown.clone())),
+                (20_124, "direct_message", Some(revoked.clone())),
+                (20_125, "direct_message", Some(registered.to_uppercase())),
+                (20_126, "moderation_notice", Some(registered.clone())),
+            ] {
+                let mut body = serde_json::json!({
+                    "eventId": test_event_id(seed).to_hex(),
+                    "recipientPubkey": fixture.owner().to_hex(),
+                    "messageType": message_type,
+                });
+                if let Some(ticket) = ticket {
+                    body["ticket"] = ticket.into();
+                }
+                let response = router
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/internal/v1/direct-message")
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .header(axum::http::header::AUTHORIZATION, "Bearer internal-token")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert!(!body.to_lowercase().contains(&registered), "{body}");
+                statuses.push(status);
+            }
+            assert_eq!(statuses, [204, 204, 204, 204, 400, 400]);
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+
+            let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                captured.contains("Processing trusted direct-message push request"),
+                "the capture must see the delivery path"
+            );
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &fixture.owner(),
+                &crate::dm_ticket::PushTicket::parse(&registered)
+                    .unwrap()
+                    .hash(),
+            );
+            let lowered = captured.to_lowercase();
+            for ticket in [&registered, &unknown, &revoked] {
+                assert!(
+                    !lowered.contains(&ticket[..16]),
+                    "a ticket reached the logs"
+                );
+                let hash = hash_of(ticket);
+                assert!(
+                    !captured.contains(&hash[..12]),
+                    "a ticket hash reached the logs"
+                );
+            }
+            assert!(
+                !captured.contains(&pseudonym[..12]),
+                "the pseudonym reached the logs"
+            );
+        }
     }
 }
