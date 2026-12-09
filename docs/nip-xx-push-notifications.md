@@ -240,7 +240,8 @@ list with a reserved `d` identifier:
     ["d", "notify"],
     ["title", "Notify"],
     ["p", "<author-pubkey-hex>"],
-    ["p", "<author-pubkey-hex>"]
+    ["p", "<author-pubkey-hex>"],
+    ["a", "30005:<author-pubkey-hex>:<series-d-tag>"]
   ],
   "content": ""
 }
@@ -254,6 +255,12 @@ Requirements:
 - `content` MUST be empty. Encrypting it would make the list unreadable to the
   service and defeat the mechanism.
 - `p` tags MUST carry full-length hex pubkeys.
+- The list MAY also carry `a` tags holding canonical
+  `30005:<author-pubkey-hex>:<d-tag>` series addresses. Services MAY index them
+  as series subscriptions beside the `p`-tag author subscriptions; anything
+  that is not a canonical series address MUST be ignored rather than indexed,
+  and services SHOULD bound the number of tags honored from one list the way
+  they bound the `p` tags.
 - An empty `p` set is **valid** and means "no subscriptions". Services MUST treat
   it as a clearing update, not as a malformed event.
 - Services MUST ignore kind 30000 events whose `d` tag is not exactly `notify`.
@@ -272,7 +279,10 @@ Requirements:
   when applying lists, or the replay undoes the purge: history holds every list
   ever published, so a deleted subscriber's list would rebuild its
   subscriptions on every replay and a deleted author's entry would rebuild the
-  reverse index. See [Account deletion](#account-deletion-nip-62-request-to-vanish).
+  reverse index — and a series address naming a deleted author would rebuild
+  the series' subscriber index, so the record check applies to both tag kinds
+  with the address standing in for the author it names. See
+  [Account deletion](#account-deletion-nip-62-request-to-vanish).
 
 Because the list is public, **who a user subscribes to is public**. Clients
 SHOULD surface that rather than implying the subscription is private.

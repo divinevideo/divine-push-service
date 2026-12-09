@@ -472,7 +472,15 @@ every account-scoped key the service holds for the signer:
   `dedup:*` while preserving post-vanish claims (`> vanish_created_at`) even
   when a restored author holds no push tokens or watchers; a legacy
   `SCAN dedup:*` fallback runs only for un-restored accounts that held direct
-  state in Redis, never for sweep-only fresh keys. Content-event notification
+  state in Redis, never for sweep-only fresh keys. The fallback streams its
+  pages — filter and delete per `SCAN` page, never a collected vector of the
+  keyspace's matches — and carries two accepted residuals, both pinned by
+  tests: it never runs for probe-empty accounts, so unindexed claims naming
+  them survive until the coordinate TTL; and because an unindexed key carries
+  no `created_at`, the walk cannot date what it finds and takes the matching
+  unindexed claims wholesale — an unindexed post-vanish straggler from an
+  older replica included, with one duplicate new-post push per affected video
+  as the bounded re-spam surface. Content-event notification
   fanout (including durable new-post fanout pages) checks the author's
   `account_purge:vanish_at:{blake3(pubkey)}` horizon (falling back to
   `account_purge:tombstone:{blake3(pubkey)}` when absent) and drops events with
@@ -569,7 +577,12 @@ it bills the sweep budget instead of the real-deletion budget. Every direct acco
 bell list with its ordering stamp (an applied empty list writes the stamp
 too) and its reverse index, the series bell set, Live Activities, the visit
 and activity keys,
-the delivery budgets and generations, and `author_video_claims:{pubkey}` — so an account that re-registered
+the delivery budgets and generations, and `author_video_claims:{pubkey}` —
+with one shape deliberately outside the probe: the watcher sets of series
+the account authored are keyed by series coordinate, so an author holding
+nothing else has no O(1) key to read and is classified probe-empty — the
+sweep budget, the documented probe-empty tradeoff, and an admitted purge
+whose scan still removes those sets — so an account that re-registered
 without a device token — a Live Activity card, a preference snapshot, a bell
 list, a recent visit — or an author with indexed video claims still bills the real-deletion budget, while a flood of
 vanish events minted from fresh keys is capped at the sweep window and can
@@ -651,7 +664,15 @@ live on reconnects, so the notify-list replacement consults it and drops any
 list published at or before the recorded deletion instant, and skips any
 creator whose recorded deletion predates the list — removing a stale
 `notify_watchers:{deleted-pubkey}` membership rather than merely declining to
-re-add it — so no replay can rebuild or keep that set. A list published
+re-add it — so no replay can rebuild or keep that set. A belled series gets
+the identical treatment through its creator: the list's `a` tags hold
+canonical `30005:<creator>:<d-tag>` coordinates, the apply indexes them into
+`notify_series_subs:{subscriber}` and
+`notify_series_watchers:{coordinate}` beside the p-tag sets, and a series
+whose creator's record stands and predates the list is skipped and stripped
+reverse-index first — so a replayed pre-deletion list cannot rebuild the
+series bells of a deleted creator any more than it can rebuild
+`notify_watchers` for one. A list published
 after the recorded instant can only be signed by a live signer, so it applies
 and the account's bells work again: a same-key account that re-registers
 after deleting is restored, through its own new list, without its pre-deletion
@@ -800,10 +821,12 @@ is also applied as an idempotent repair path, so startup replay can reassert
 guard survived.
 
 Because the script runs as one blocking unit and Redis is single-threaded, the
-creator list is bounded by `notify_list_max_creators` before it reaches Redis —
+creator list is bounded by `notify_list_max_creators` and the series list by
+`notify_list_max_series` before either reaches Redis —
 otherwise one user with an absurd number of bells stalls the instance for
-everyone. Excess creators are dropped with a warning rather than the whole list
-being rejected, so the user keeps the bells that fit instead of losing all of
+everyone. Excess creators and series are dropped with a warning rather than
+the whole list being rejected, so the user keeps the bells that fit instead
+of losing all of
 them.
 
 Atomicity here is not theoretical: production runs more than one replica, and the
@@ -949,7 +972,7 @@ The canonical registration and removal rules live in the push specification's
 | `dedup:{event_id}:{recipient}` | String | Per-recipient content-delivery claim with TTL. Acquired before FCM, retained after any successful or ambiguous delivery, and released after confirmed retryable failure |
 | `dedup:34236:{type}:{owner}:{d-tag}:{recipient}` | String | Per-recipient video delivery decision, retained for the configured coordinate TTL (one year by default). `{type}` is the notification type (`newPost`, `mention`), so a bell and a mention for the same video coordinate keep independent records. A delivered mention writes both records, since naming the video already tells the recipient it exists; a delivered or rate-limited bell writes its own |
 | `account_purge:inprogress:{pubkey}` | String | Short-lived lock held while one replica purges a vanished account; the value is the vanish event id. Expires on its own if the replica dies mid-purge, so a replay retries. Serializes concurrent purges of one account |
-| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written before the budget check when the family probe finds direct account state — so a rate-denied deferral of a real account's purge still fences its history — and at admission for a probe-empty account, so a flood of vanish events from fresh keys that is rate-denied writes no durable key at all; stamped with the vanish's publication instant clamped to the current Redis time, minus a second so the event's own retry after a failed purge is not subsumed, never lowered when a record already stands, and raised to the Redis-time completion when the purge finishes. The vanish gate claims and skips vanish events older than the record (a distinct stale event can never purge re-registered data, even after a restore); the family probe decides only which hourly budget the purge bills, with every direct account-scoped family probed — tokens, preferences, consent, the bell list and its stamp, the reverse index, Live Activities, visit and activity state, delivery budgets and generations. The notify-list replacement drops lists published before it and filters creators whose recorded deletion predates the list, the device-control, preference, and Live Activity write scripts drop writes published before it inside the same atomic script as the write, and the recipient delivery claim refuses a recipient with no tokens; a write published after it applies because it postdates the deletion — that is the restore |
+| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written before the budget check when the family probe finds direct account state — so a rate-denied deferral of a real account's purge still fences its history — and at admission for a probe-empty account, so a flood of vanish events from fresh keys that is rate-denied writes no durable key at all; stamped with the vanish's publication instant clamped to the current Redis time, minus a second so the event's own retry after a failed purge is not subsumed, never lowered when a record already stands, and raised to the Redis-time completion when the purge finishes. The vanish gate claims and skips vanish events older than the record (a distinct stale event can never purge re-registered data, even after a restore); the family probe decides only which hourly budget the purge bills, with every direct account-scoped family probed — tokens, preferences, consent, the bell list and its stamp, the reverse index, the series bell set, Live Activities, visit and activity state, delivery budgets and generations — except the coordinate-keyed watcher sets of series the account authored, whose holder-of-nothing-else is classified probe-empty and relies on the admitted purge's scan. The notify-list replacement drops lists published before it and filters creators — and series coordinates naming them — whose recorded deletion predates the list, the device-control, preference, and Live Activity write scripts drop writes published before it inside the same atomic script as the write, and the recipient delivery claim refuses a recipient with no tokens; a write published after it applies because it postdates the deletion — that is the restore |
 | `account_purge:rate` | String | Global fixed-window counter of purges admitted this hour for accounts with direct state, TTL one hour; the limit is `service.account_purge_max_per_hour`. Only admitted purges consume budget, so a flood of denials cannot saturate the window, and denied vanish events stay unclaimed and retry on the next fetch |
 | `account_purge:sweep_rate` | String | The same window and limit for purges of accounts the family probe found empty of direct state: a probe-empty account still runs the full purge — the scan-swept families (delivery claims, coalescing groups) are reachable only through its keyspace scans — but bills this counter, so a flood of vanish events from fresh keys cannot consume the budget real deletions need |
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
@@ -959,6 +982,8 @@ The canonical registration and removal rules live in the push specification's
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
 | `notify_subs_ts:{subscriber}` | String | `created_at:event_id` of the last applied notify list. Guards against out-of-order relay delivery of a replaceable event, and carries the id so a `created_at` tie resolves by NIP-01's lowest-id rule. Exact-id replays apply idempotently for repair. A bare integer written by an earlier build is read as a timestamp with no known id, which only makes the guard more conservative. |
 | `notify_watchers:{creator}` | Set | Subscribers watching this creator. The hot read path walks this set with paged `SSCAN` reads. |
+| `notify_series_subs:{subscriber}` | Set | Canonical `30005:<creator>:<d-tag>` series coordinates this user has belled, from the notify list's `a` tags. Diffed against each incoming replacement list, bounded by `notify_list_max_series`, and removed with the bell list by the account purge under the same ordering-stamp restore guard. |
+| `notify_series_watchers:{30005:<creator>:<d-tag>}` | Set | Subscribers watching one series. The apply indexes it with the same deletion-record checks as the creator sets — a series whose creator's record stands and predates the list is skip-and-strip — and the account purge removes the deleted account's memberships and sweeps the watcher sets of series it authored, keeping subscribers whose bell lists postdate the vanish. |
 | `notify_rate:{subscriber}:{creator}` | String | New-post rate-limit window marker, TTL `new_post_rate_limit_secs` (one hour by default). |
 | `coalesce:g:{type}:{owner}:{target}:{bucket}` | Hash | One bucket's like/repost group: deadline, pending and immediate counts, first buffered actor/event, latest timestamp, routing reference fields, and the current flush lease token. TTL `coalesce_window_secs + coalesce_logical_expiry_grace_secs` |
 | `coalesce:g:activity:{owner}:{generation}:{bucket}` | Hash | One account digest: deadline, `generation`, `likes`/`reposts` counts and their `_lower_bound` flags, up to 1024 hashed action identities per category, first event, latest timestamp, and the flush lease token. Its dispositions live as long as the group, because a cooldown can hold it past its bucket |

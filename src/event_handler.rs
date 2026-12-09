@@ -574,7 +574,8 @@ const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
 /// The record is never cleared: older vanish events — a different id fetched
 /// after the account re-registered — are claimed and skipped instead of
 /// purging the re-registered data, the notify-list replacement consults it so
-/// relay replays cannot rebuild the deleted account's bells, and a same-key
+/// relay replays cannot rebuild the deleted account's bells — creator or
+/// series — and a same-key
 /// account that re-registers works again through any write published after
 /// the record. The purge runs for every admitted vanish — empty accounts on
 /// the sweep budget, accounts with state on the real-deletion budget — and
@@ -828,6 +829,73 @@ fn collect_notify_creators(event: &Event, max_creators: usize) -> Vec<PublicKey>
     creators
 }
 
+/// Extract the belled series coordinates from a notify list, deduplicated.
+///
+/// Series bells ride the same public kind 30000 `d=notify` list as the
+/// creator bells, one `a` tag per series holding its canonical
+/// `30005:<creator>:<d-tag>` coordinate. Anything else the tag may carry —
+/// other addressable kinds, malformed coordinates, unparseable creators,
+/// empty d-tags — is dropped rather than indexed: the coordinate becomes a
+/// Redis key, and only the canonical shape can be matched back to the
+/// episode fan-out. A series authored by the list signer itself is dropped
+/// like a self-referencing `p` tag: episode delivery never notifies the
+/// author, so the membership would be dead weight the purge then has to
+/// date.
+///
+/// Bounded at `max_series` for the same reason as the creators: the apply
+/// is one blocking Lua script on single-threaded Redis, and truncating
+/// rather than rejecting degrades gracefully — the excess bells simply do
+/// not deliver.
+fn collect_notify_series(event: &Event, max_series: usize) -> Vec<String> {
+    let mut series: Vec<String> = Vec::new();
+
+    for tag in event.tags.iter().filter(|t| t.kind() == TagKind::a()) {
+        let Some(coordinate) = canonical_series_coordinate(tag.content(), &event.pubkey) else {
+            continue;
+        };
+        if series.contains(&coordinate) {
+            continue;
+        }
+        if series.len() == max_series {
+            warn!(
+                event_id = %event.id,
+                pubkey = %event.pubkey,
+                max_series,
+                "Notify list exceeds the series cap; ignoring the remainder"
+            );
+            break;
+        }
+        series.push(coordinate);
+    }
+
+    series
+}
+
+/// Parse one notify-list `a` tag into the canonical
+/// `30005:<creator>:<d-tag>` series coordinate.
+///
+/// NIP-33 addresses are `<kind>:<pubkey>:<d-tag>`; only kind 30005 series
+/// are indexed, the d-tag may itself contain colons (the coordinate is
+/// split at most twice), and the creator hex is normalized through a
+/// `PublicKey` round-trip so the coordinate always matches the form the
+/// purge and the fan-out key off.
+fn canonical_series_coordinate(content: Option<&str>, signer: &PublicKey) -> Option<String> {
+    let content = content?;
+    let mut parts = content.splitn(3, ':');
+    if parts.next()? != "30005" {
+        return None;
+    }
+    let creator = PublicKey::from_hex(parts.next()?).ok()?;
+    if creator == *signer {
+        return None;
+    }
+    let d_tag = parts.next()?;
+    if d_tag.is_empty() {
+        return None;
+    }
+    Some(format!("30005:{}:{d_tag}", creator.to_hex()))
+}
+
 /// Handle a notify-list update (kind 30000, `d=notify`).
 ///
 /// Rebuilds this subscriber's slice of the reverse index from the replacement
@@ -853,13 +921,16 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
     }
 
     let creators = collect_notify_creators(event, state.settings.service.notify_list_max_creators);
+    let series = collect_notify_series(event, state.settings.service.notify_list_max_series);
 
     // An empty list is legitimate: the user unbelled everyone. It must clear
-    // the index rather than be treated as malformed and skipped.
-    let applied = redis_store::replace_notify_subscriptions(
+    // the index rather than be treated as malformed and skipped — the
+    // creators and the series alike, since one event carries both halves.
+    let applied = redis_store::replace_notify_list(
         &state.redis_pool,
         &event.pubkey,
         &creators,
+        &series,
         event.created_at.as_secs(),
         &event.id,
     )
@@ -870,6 +941,7 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
             event_id = %event.id,
             pubkey = %event.pubkey,
             creator_count = creators.len(),
+            series_count = series.len(),
             "Applied notify list update"
         );
     } else {
@@ -3430,10 +3502,13 @@ mod tests {
         )
         .await
         .unwrap();
-        redis_store::replace_notify_subscriptions(
+        // The user's bells, creator and series alike, applied through the
+        // real list path rather than seeded raw.
+        redis_store::replace_notify_list(
             &pool,
             &user.public_key(),
             &[creator.public_key()],
+            &[format!("30005:{}:d-story", creator.public_key().to_hex())],
             Timestamp::now().as_secs(),
             &unique_event_id(&format!("vanish-subs-{user_hex}")),
         )
@@ -3467,17 +3542,6 @@ mod tests {
                 "claimed",
             )
             .set(format!("dedup:{}", control_claim.to_hex()), "1")
-            .sadd(
-                format!("notify_series_subs:{user_hex}"),
-                format!("30005:{}:d-story", creator.public_key().to_hex()),
-            )
-            .sadd(
-                format!(
-                    "notify_series_watchers:30005:{}:d-story",
-                    creator.public_key().to_hex()
-                ),
-                &user_hex,
-            )
             .sadd(
                 format!(
                     "notify_series_watchers:30005:{}:d-story",
@@ -3628,6 +3692,175 @@ mod tests {
                 "notify_series_watchers:30005:{}:d-story",
                 creator.public_key().to_hex()
             ))
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+    }
+
+    /// The replay scenario end to end, through the live routing: the account's
+    /// own list built its series bells, the vanish purged them, and the
+    /// relay's replay — of the deleted account's own list, and of a
+    /// follower's list naming the deleted account's series — rebuilds
+    /// nothing.
+    #[tokio::test]
+    async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // The routed vanish runs the gate, so the shared budget counters move;
+        // every test that touches them holds the same lock.
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let creator = Keys::generate();
+        let fan = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let fan_hex = fan.public_key().to_hex();
+        let creator_hex = creator.public_key().to_hex();
+        let settings = crate::config::Settings::new().unwrap();
+        let list_at = Timestamp::from(Timestamp::now().as_secs() - 600);
+        let creator_coordinate = format!("30005:{creator_hex}:d-story");
+        let user_coordinate = format!("30005:{user_hex}:d-own");
+
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The user belled one of the creator's series; a fan belled one of
+        // the user's. Both lists go through the real handler path.
+        let user_list = notify_list_event_with_series_at(
+            &user,
+            &[creator.public_key()],
+            &[creator_coordinate.clone()],
+            list_at,
+        );
+        route_event(
+            &state,
+            &user_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let fan_list =
+            notify_list_event_with_series_at(&fan, &[], &[user_coordinate.clone()], list_at);
+        route_event(
+            &state,
+            &fan_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        {
+            let mut conn = pool.get().await.unwrap();
+            let (user_forward, user_in_creators, fan_in_users): (i64, i64, i64) = redis::pipe()
+                .atomic()
+                .sismember(
+                    format!("notify_series_subs:{user_hex}"),
+                    &creator_coordinate,
+                )
+                .sismember(
+                    format!("notify_series_watchers:{creator_coordinate}"),
+                    &user_hex,
+                )
+                .sismember(
+                    format!("notify_series_watchers:{user_coordinate}"),
+                    &fan_hex,
+                )
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert_eq!(user_forward, 1, "the apply indexed the user's series bell");
+            assert_eq!(
+                user_in_creators, 1,
+                "the apply indexed the reverse membership"
+            );
+            assert_eq!(
+                fan_in_users, 1,
+                "the apply indexed the fan's bell of the user's series"
+            );
+        }
+
+        let vanish = vanish_event(&user, true);
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        for key in [
+            format!("notify_series_subs:{user_hex}"),
+            format!("notify_series_watchers:{creator_coordinate}"),
+            format!("notify_series_watchers:{user_coordinate}"),
+        ] {
+            assert!(!key_exists(&pool, &key).await, "{key} should be purged");
+        }
+
+        // The relays replay both pre-deletion lists. The user's own list is
+        // dropped whole by the user's deletion record; the fan's list is
+        // stripped of the coordinate naming the deleted user's series, which
+        // also drops it from the fan's forward set.
+        route_event(
+            &state,
+            &user_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        route_event(
+            &state,
+            &fan_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        for key in [
+            format!("notify_series_subs:{user_hex}"),
+            format!("notify_series_watchers:{creator_coordinate}"),
+            format!("notify_series_watchers:{user_coordinate}"),
+        ] {
+            assert!(
+                !key_exists(&pool, &key).await,
+                "{key} must not be rebuilt by the replayed pre-deletion lists"
+            );
+        }
+        {
+            let mut conn = pool.get().await.unwrap();
+            let fan_forwards_dead_series: i64 = redis::cmd("SISMEMBER")
+                .arg(format!("notify_series_subs:{fan_hex}"))
+                .arg(&user_coordinate)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert_eq!(
+                fan_forwards_dead_series, 0,
+                "the strip drops the dead creator's coordinate from the fan's forward set"
+            );
+        }
+
+        // Leave Redis as we found it.
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(format!("notify_subs:{fan_hex}"))
+            .del(format!("notify_subs_ts:{fan_hex}"))
+            .del(format!("notify_series_subs:{fan_hex}"))
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(redis_store::account_purge_vanish_at_key(&user.public_key()))
+            .del(format!("dedup:{}", vanish.id.to_hex()))
+            .del("account_purge:rate")
+            .del("account_purge:sweep_rate")
             .query_async(&mut *conn)
             .await;
         drop(conn);
@@ -7121,6 +7354,175 @@ mod tests {
         let event = notify_list_event(&author, &[a, a, a, b]);
 
         assert_eq!(collect_notify_creators(&event, 2), vec![a, b]);
+    }
+
+    /// Build a `d=notify` list event tagging `creators` and `series`, with an
+    /// explicit `created_at`, for tests that need both halves of the list.
+    fn notify_list_event_with_series_at(
+        author: &Keys,
+        creators: &[PublicKey],
+        series: &[String],
+        created_at: Timestamp,
+    ) -> Event {
+        let mut builder =
+            EventBuilder::new(Kind::from(30000), "").tag(Tag::identifier(NOTIFY_LIST_D_TAG));
+        for creator in creators {
+            builder = builder.tag(Tag::public_key(*creator));
+        }
+        for coordinate in series {
+            builder = builder.tag(Tag::custom(TagKind::a(), [coordinate]));
+        }
+        builder
+            .custom_created_at(created_at)
+            .sign_with_keys(author)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_collect_notify_series_reads_a_tags_in_order() {
+        let author = Keys::generate();
+        let first = Keys::generate().public_key();
+        let second = Keys::generate().public_key();
+        let first_coordinate = format!("30005:{}:d-story", first.to_hex());
+        let second_coordinate = format!("30005:{}:d-clip", second.to_hex());
+
+        let event = notify_list_event_with_series_at(
+            &author,
+            &[],
+            &[first_coordinate.clone(), second_coordinate.clone()],
+            Timestamp::now(),
+        );
+
+        assert_eq!(
+            collect_notify_series(&event, 1000),
+            vec![first_coordinate, second_coordinate]
+        );
+    }
+
+    #[test]
+    fn test_collect_notify_series_deduplicates() {
+        let author = Keys::generate();
+        let creator = Keys::generate().public_key();
+        let coordinate = format!("30005:{}:d-story", creator.to_hex());
+
+        let event = notify_list_event_with_series_at(
+            &author,
+            &[],
+            &[coordinate.clone(), coordinate.clone(), coordinate.clone()],
+            Timestamp::now(),
+        );
+
+        assert_eq!(collect_notify_series(&event, 1000), vec![coordinate]);
+    }
+
+    #[test]
+    fn test_collect_notify_series_drops_non_series_addresses() {
+        let author = Keys::generate();
+        let creator = Keys::generate().public_key();
+        let creator_hex = creator.to_hex();
+
+        // Other addressable kinds, malformed coordinates, unparseable creators
+        // and empty d-tags are all dropped: the coordinate becomes a Redis
+        // key, and only the canonical shape can be matched back.
+        let event = notify_list_event_with_series_at(
+            &author,
+            &[],
+            &[
+                format!("30023:{creator_hex}:d-article"),
+                format!("30005:{}", author.public_key().to_hex()),
+                format!("30005:not-a-key:d-story"),
+                format!("30005:{creator_hex}:"),
+            ],
+            Timestamp::now(),
+        );
+
+        assert!(
+            collect_notify_series(&event, 1000).is_empty(),
+            "nothing here is a canonical series address"
+        );
+    }
+
+    #[test]
+    fn test_collect_notify_series_drops_self_reference() {
+        let author = Keys::generate();
+        let other = Keys::generate().public_key();
+        let own = format!("30005:{}:d-mine", author.public_key().to_hex());
+        let theirs = format!("30005:{}:d-story", other.to_hex());
+
+        let event = notify_list_event_with_series_at(
+            &author,
+            &[],
+            &[own, theirs.clone()],
+            Timestamp::now(),
+        );
+
+        assert_eq!(
+            collect_notify_series(&event, 1000),
+            vec![theirs],
+            "belling your own series is as meaningless as belling yourself"
+        );
+    }
+
+    #[test]
+    fn test_collect_notify_series_truncates_at_the_cap() {
+        let author = Keys::generate();
+        let creators: Vec<PublicKey> = (0..5).map(|_| Keys::generate().public_key()).collect();
+        let coordinates: Vec<String> = creators
+            .iter()
+            .map(|c| format!("30005:{}:d-story", c.to_hex()))
+            .collect();
+
+        let event = notify_list_event_with_series_at(&author, &[], &coordinates, Timestamp::now());
+        let collected = collect_notify_series(&event, 3);
+
+        // The apply is one blocking Lua script on single-threaded Redis, so
+        // the list half needs the same bound the creators have.
+        assert_eq!(collected.len(), 3);
+        assert_eq!(
+            collected,
+            coordinates[..3].to_vec(),
+            "tag order is preserved"
+        );
+    }
+
+    #[test]
+    fn test_collect_notify_series_counts_unique_against_the_cap() {
+        let author = Keys::generate();
+        let a = Keys::generate().public_key();
+        let b = Keys::generate().public_key();
+        let a_coordinate = format!("30005:{}:d-story", a.to_hex());
+        let b_coordinate = format!("30005:{}:d-clip", b.to_hex());
+
+        // Duplicates must not consume cap budget, or a list padded with repeats
+        // would starve the real entries behind it.
+        let event = notify_list_event_with_series_at(
+            &author,
+            &[],
+            &[
+                a_coordinate.clone(),
+                a_coordinate.clone(),
+                a_coordinate.clone(),
+                b_coordinate.clone(),
+            ],
+            Timestamp::now(),
+        );
+
+        assert_eq!(
+            collect_notify_series(&event, 2),
+            vec![a_coordinate, b_coordinate]
+        );
+    }
+
+    #[test]
+    fn test_collect_notify_series_handles_empty_list() {
+        let author = Keys::generate();
+
+        let event = notify_list_event_with_series_at(&author, &[], &[], Timestamp::now());
+
+        assert!(
+            collect_notify_series(&event, 1000).is_empty(),
+            "an empty series list is legitimate, not malformed"
+        );
     }
 
     #[test]

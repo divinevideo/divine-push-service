@@ -98,6 +98,17 @@ async fn set_exists(pool: &RedisPool, key: &str) {
         .await;
 }
 
+/// Seed a key with a specific value, for records whose value is read back —
+/// the deletion record's recorded instant above all.
+async fn set_value(pool: &RedisPool, key: &str, value: &str) {
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(key)
+        .arg(value)
+        .query_async(&mut *conn)
+        .await;
+}
+
 async fn hget(pool: &RedisPool, hash: &str, field: &str) -> Option<String> {
     let mut conn = pool.get().await.expect("redis connection");
     redis::cmd("HGET")
@@ -2401,6 +2412,559 @@ async fn a_series_only_account_bills_the_real_deletion_budget() {
             redis_store::account_purge_vanish_at_key(&account),
             "account_purge:rate".to_string(),
             "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+}
+
+/// One notify list carries both halves of the bell relation, and the apply
+/// must move the series views exactly like the creator views: index both
+/// from a list, clear the dropped coordinates reverse-index first, and
+/// refuse an older revision — a tie or older stamp never wins.
+#[tokio::test]
+async fn series_bells_ride_the_notify_list_apply() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let subscriber = Keys::generate().public_key();
+    let hex = subscriber.to_hex();
+    let creator_a = Keys::generate().public_key();
+    let creator_b = Keys::generate().public_key();
+    let coordinate_a = format!("30005:{}:d-story", creator_a.to_hex());
+    let coordinate_b = format!("30005:{}:d-clip", creator_b.to_hex());
+
+    assert!(
+        redis_store::replace_notify_list(
+            &pool,
+            &subscriber,
+            &[],
+            &[coordinate_a.clone(), coordinate_b.clone()],
+            now_secs(),
+            &test_event_id(101),
+        )
+        .await
+        .unwrap(),
+        "the first list must apply while nothing newer stands"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (forward, in_a, in_b): (i64, i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_subs:{hex}"), &coordinate_a)
+        .sismember(format!("notify_series_watchers:{coordinate_a}"), &hex)
+        .sismember(format!("notify_series_watchers:{coordinate_b}"), &hex)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(forward, 1, "the forward set holds the first coordinate");
+    assert_eq!(in_a, 1, "the first reverse index gains the subscriber");
+    assert_eq!(in_b, 1, "the second reverse index gains the subscriber");
+
+    // A newer list that drops the second coordinate clears exactly that
+    // half of the relation, reverse index first.
+    assert!(redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        &[coordinate_a.clone()],
+        now_secs() + 10,
+        &test_event_id(102),
+    )
+    .await
+    .unwrap());
+    let mut conn = pool.get().await.expect("redis connection");
+    let (in_a, in_b, forward_has_b): (i64, i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_watchers:{coordinate_a}"), &hex)
+        .sismember(format!("notify_series_watchers:{coordinate_b}"), &hex)
+        .sismember(format!("notify_series_subs:{hex}"), &coordinate_b)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(in_a, 1, "the kept coordinate keeps its reverse entry");
+    assert_eq!(in_b, 0, "the dropped coordinate loses its reverse entry");
+    assert_eq!(
+        forward_has_b, 0,
+        "the dropped coordinate leaves the forward set"
+    );
+
+    // An older revision — or an equal stamp with a higher id — never wins.
+    assert!(
+        !redis_store::replace_notify_list(
+            &pool,
+            &subscriber,
+            &[],
+            &[coordinate_b.clone()],
+            now_secs(),
+            &test_event_id(103),
+        )
+        .await
+        .unwrap(),
+        "an older revision must be rejected"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (in_a, in_b): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_watchers:{coordinate_a}"), &hex)
+        .sismember(format!("notify_series_watchers:{coordinate_b}"), &hex)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(in_a, 1, "the rejected revision changed nothing");
+    assert_eq!(in_b, 0, "the rejected revision changed nothing");
+
+    del(
+        &pool,
+        &[
+            format!("notify_series_subs:{hex}"),
+            format!("notify_subs_ts:{hex}"),
+            format!("notify_series_watchers:{coordinate_a}"),
+        ],
+    )
+    .await;
+}
+
+/// The reviewer's scenario, end to end at the storage layer: the account
+/// vanishes, and a relay replay of its own pre-deletion notify list must not
+/// rebuild any series bell — not the forward set, and not the memberships.
+#[tokio::test]
+async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let user = Keys::generate().public_key();
+    let hex = user.to_hex();
+    let creator = Keys::generate().public_key();
+    let coordinate = format!("30005:{}:d-story", creator.to_hex());
+    let vanish_at = now_secs() - 100;
+    let list_at = vanish_at - 100;
+
+    assert!(
+        redis_store::replace_notify_list(
+            &pool,
+            &user,
+            &[],
+            &[coordinate.clone()],
+            list_at,
+            &test_event_id(104),
+        )
+        .await
+        .unwrap(),
+        "the pre-deletion list must apply while no deletion record stands"
+    );
+
+    // The deletion record the vanish gate would have written, stamped past
+    // the list: replays of pre-deletion lists are dropped at the apply.
+    set_value(
+        &pool,
+        &redis_store::account_purge_tombstone_key(&user),
+        &vanish_at.to_string(),
+    )
+    .await;
+
+    account_purge::purge_account(&pool, &user, vanish_at)
+        .await
+        .unwrap();
+    assert!(
+        !exists(&pool, &format!("notify_series_subs:{hex}")).await,
+        "the purge removes the series forward set"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_series_watchers:{coordinate}")).await,
+        "the purge removes the series watcher membership"
+    );
+
+    // The relay replays the same pre-deletion list: the subscriber's record
+    // drops the whole list, series entries included.
+    assert!(
+        !redis_store::replace_notify_list(
+            &pool,
+            &user,
+            &[],
+            &[coordinate.clone()],
+            list_at,
+            &test_event_id(104),
+        )
+        .await
+        .unwrap(),
+        "a replayed pre-deletion list must be dropped by the record"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_series_subs:{hex}")).await,
+        "the replay rebuilt no forward set"
+    );
+    assert!(
+        !exists(&pool, &format!("notify_series_watchers:{coordinate}")).await,
+        "the replay rebuilt no membership"
+    );
+
+    del(&pool, &[redis_store::account_purge_tombstone_key(&user)]).await;
+}
+
+/// A series coordinate naming a *deleted creator* gets the same
+/// skip-and-strip the p tags get: a pre-record list can neither create nor
+/// keep the membership, while a post-record list — from a live lister
+/// naming a creator they want bells from — applies as an ordinary
+/// addition.
+#[tokio::test]
+async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let subscriber = Keys::generate().public_key();
+    let hex = subscriber.to_hex();
+    let author = Keys::generate().public_key();
+    let coordinate = format!("30005:{}:d-story", author.to_hex());
+    let record_at = now_secs();
+    let pre_record_at = record_at - 100;
+    let post_record_at = record_at + 100;
+
+    // The membership exists from before the author's deletion.
+    assert!(redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        &[coordinate.clone()],
+        pre_record_at,
+        &test_event_id(105),
+    )
+    .await
+    .unwrap());
+    // The author's deletion record, stamped after the list that belled it.
+    set_value(
+        &pool,
+        &redis_store::account_purge_tombstone_key(&author),
+        &record_at.to_string(),
+    )
+    .await;
+
+    // A list replayed at the same instant — same stamp, same id, so the
+    // ordering guard lets it through as the repair path — is stripped by
+    // the series-creator record check.
+    assert!(
+        redis_store::replace_notify_list(
+            &pool,
+            &subscriber,
+            &[],
+            &[coordinate.clone()],
+            pre_record_at,
+            &test_event_id(105),
+        )
+        .await
+        .unwrap(),
+        "the exact replay applies (idempotent repair path) but strips the coordinate"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (forward, membership): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_subs:{hex}"), &coordinate)
+        .sismember(format!("notify_series_watchers:{coordinate}"), &hex)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        forward, 0,
+        "a coordinate naming a deleted creator leaves the forward set"
+    );
+    assert_eq!(
+        membership, 0,
+        "a coordinate naming a deleted creator loses its reverse membership"
+    );
+
+    // A list published after the author's recorded deletion can only come
+    // from a live lister, so the same coordinate applies as an ordinary
+    // addition — the restored-creator rule the p tags follow.
+    assert!(redis_store::replace_notify_list(
+        &pool,
+        &subscriber,
+        &[],
+        &[coordinate.clone()],
+        post_record_at,
+        &test_event_id(106),
+    )
+    .await
+    .unwrap());
+    let mut conn = pool.get().await.expect("redis connection");
+    let (forward, membership): (i64, i64) = redis::pipe()
+        .atomic()
+        .sismember(format!("notify_series_subs:{hex}"), &coordinate)
+        .sismember(format!("notify_series_watchers:{coordinate}"), &hex)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        forward, 1,
+        "a post-record list names a creator the lister wants bells from"
+    );
+    assert_eq!(
+        membership, 1,
+        "a post-record list re-establishes the membership"
+    );
+
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&author),
+            format!("notify_series_subs:{hex}"),
+            format!("notify_subs_ts:{hex}"),
+            format!("notify_series_watchers:{coordinate}"),
+        ],
+    )
+    .await;
+}
+
+/// An author whose only direct state is the watcher sets of the series it
+/// created is probe-empty by shape — those sets are keyed by series
+/// coordinate, so the O(1) gate has no account key to read — and the
+/// documented probe-empty tradeoff applies: the sweep budget is billed, the
+/// record is still written at admission, and the admitted purge's scan
+/// removes the sets.
+#[tokio::test]
+async fn an_author_whose_only_state_is_series_watchers_bills_the_sweep_budget() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    let author = Keys::generate().public_key();
+    let author_hex = author.to_hex();
+    let fan = Keys::generate().public_key();
+    let coordinate = format!("30005:{author_hex}:d-story");
+    let list_at = now_secs() - 100;
+
+    // A real series bell: the fan's list applies through the same script
+    // production uses, so the watcher set below is exactly what it writes.
+    assert!(redis_store::replace_notify_list(
+        &pool,
+        &fan,
+        &[],
+        &[coordinate.clone()],
+        list_at,
+        &test_event_id(107),
+    )
+    .await
+    .unwrap());
+    assert!(exists(&pool, &format!("notify_series_watchers:{coordinate}")).await);
+
+    del(
+        &pool,
+        &[
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+    let event = test_event_id(108);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &author,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let (real_budget, sweep_budget, record): (Option<i64>, Option<i64>, Option<String>) =
+        redis::pipe()
+            .atomic()
+            .get("account_purge:rate")
+            .get("account_purge:sweep_rate")
+            .get(redis_store::account_purge_tombstone_key(&author))
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+    drop(conn);
+    assert_eq!(
+        real_budget, None,
+        "an author with no account-keyed state bills no real-deletion budget"
+    );
+    assert_eq!(
+        sweep_budget,
+        Some(1),
+        "the authored-series watcher sets are coordinate-keyed, so the author is probe-empty"
+    );
+    assert!(
+        record.is_some(),
+        "a probe-empty admission still writes the deletion record at admission"
+    );
+
+    account_purge::purge_account(&pool, &author, now_secs())
+        .await
+        .unwrap();
+    assert!(
+        !exists(&pool, &format!("notify_series_watchers:{coordinate}")).await,
+        "the admitted purge's scan still removes the authored series watcher set"
+    );
+    redis_store::abandon_account_purge(&pool, &event, &author)
+        .await
+        .unwrap();
+
+    del(
+        &pool,
+        &[
+            format!("notify_subs:{}", fan.to_hex()),
+            format!("notify_subs_ts:{}", fan.to_hex()),
+            redis_store::account_purge_tombstone_key(&author),
+            redis_store::account_purge_vanish_at_key(&author),
+            "account_purge:rate".to_string(),
+            "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+}
+
+/// The legacy author-claim fallback cannot date what it finds — an
+/// unindexed claim key carries no created_at — so when the scan runs it
+/// takes the matching unindexed keys wholesale, whatever replica wrote
+/// them and whenever. That is the documented residual; this test pins it.
+#[tokio::test]
+async fn the_legacy_claim_scan_takes_undatable_keys_wholesale() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let author = Keys::generate().public_key();
+    let author_hex = author.to_hex();
+    let reader = Keys::generate().public_key();
+    let vanish_at = now_secs();
+
+    // Direct state so the purge runs the legacy scan — a pre-vanish bell
+    // list the purge's creator walk removes — plus an indexed pre-vanish
+    // claim and two unindexed keys that no created_at can tell apart: one
+    // "pre-vanish", one a post-restore straggler from an older replica. The
+    // sweep cannot distinguish them, and takes both.
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::pipe()
+        .atomic()
+        .sadd(format!("notify_subs:{author_hex}"), reader.to_hex())
+        .set(format!("notify_subs_ts:{author_hex}"), "1:abc")
+        .sadd(format!("notify_watchers:{}", reader.to_hex()), &author_hex)
+        .query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed direct state");
+    drop(conn);
+    let indexed_claim = format!("dedup:34236:newPost:{author_hex}:d-old:{}", reader.to_hex());
+    redis_store::record_video_coordinate_claim(
+        &pool,
+        &author,
+        &indexed_claim,
+        vanish_at - 10,
+        3600,
+    )
+    .await
+    .unwrap();
+    let unindexed_pre = format!("dedup:34236:newPost:{author_hex}:d-pre:{}", reader.to_hex());
+    let unindexed_post = format!(
+        "dedup:34236:newPost:{author_hex}:d-post:{}",
+        reader.to_hex()
+    );
+    set_exists(&pool, &unindexed_pre).await;
+    set_exists(&pool, &unindexed_post).await;
+
+    let summary = account_purge::purge_account(&pool, &author, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.author_claims, 3,
+        "the indexed claim and both undatable unindexed keys are swept together"
+    );
+    assert!(!exists(&pool, &unindexed_pre).await);
+    assert!(
+        !exists(&pool, &unindexed_post).await,
+        "the undatable post-vanish straggler goes with them: the accepted residual"
+    );
+
+    del(
+        &pool,
+        &[redis_store::build_author_video_claims_key(&author)],
+    )
+    .await;
+}
+
+/// The token removal batches its script calls, and the batches must lose
+/// nothing: an account with more devices than one batch holds has every
+/// un-fenced token removed while a token registered after the vanish
+/// survives in whichever batch it lands.
+#[tokio::test]
+async fn the_purge_removes_every_registered_token_across_batches() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let owner = Keys::generate().public_key();
+    let owner_hex = owner.to_hex();
+    let vanish_at = now_secs();
+    let kept_token = unique_token("kept");
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let mut pipe = redis::pipe();
+    for i in 0..200 {
+        let token = format!("batch-token-{owner_hex}-{i}");
+        pipe.sadd(format!("user_tokens:{owner_hex}"), &token)
+            .hset("token_to_pubkey", &token, &owner_hex)
+            .zadd("stale_tokens", &token, vanish_at - 60);
+    }
+    pipe.sadd(format!("user_tokens:{owner_hex}"), &kept_token)
+        .hset("token_to_pubkey", &kept_token, &owner_hex)
+        .set(
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(kept_token.as_bytes()).to_hex()
+            ),
+            format!(
+                r#"{{"operation":"register","owner":"owned","at":{},"id":"aa"}}"#,
+                vanish_at + 100
+            ),
+        );
+    pipe.query_async::<redis::Value>(&mut *conn)
+        .await
+        .expect("seed a fleet spanning several removal batches");
+    drop(conn);
+
+    let summary = account_purge::purge_account(&pool, &owner, vanish_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.tokens, 200,
+        "every un-fenced token is removed across the batches"
+    );
+    let tokens = redis_store::get_tokens_for_pubkey(&pool, &owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokens,
+        vec![kept_token.clone()],
+        "the post-vanish registration survives its batch"
+    );
+    let mut conn = pool.get().await.expect("redis connection");
+    let kept_owner: Option<String> = redis::cmd("HGET")
+        .arg("token_to_pubkey")
+        .arg(&kept_token)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        kept_owner,
+        Some(owner_hex.clone()),
+        "the kept token keeps its shared mapping"
+    );
+
+    del(
+        &pool,
+        &[
+            format!("user_tokens:{owner_hex}"),
+            format!(
+                "device_registration_order:{}",
+                blake3::hash(kept_token.as_bytes()).to_hex()
+            ),
         ],
     )
     .await;

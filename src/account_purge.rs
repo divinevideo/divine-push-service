@@ -115,7 +115,7 @@
 //! a fresh-key flood that is rate-denied writes no durable key at all; the
 //! record is stamped with the purge's completion when it finishes, and it is
 //! never cleared: the notify-list replacement consults it so relay replays cannot
-//! rebuild the deleted account's bells, the vanish gate consults it so a
+//! rebuild the deleted account's bells — creator or series — the vanish gate consults it so a
 //! stale distinct vanish cannot purge a re-registered account, the write
 //! scripts consult it to drop late pre-deletion writes, the recipient claim
 //! consults it so content arriving after a purge accumulates no delivery

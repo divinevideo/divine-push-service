@@ -618,6 +618,26 @@ pub async fn remove_token(pool: &RedisPool, pubkey: &PublicKey, token: &str) -> 
 /// Orphaned shared entries — a `token_to_pubkey` field for this account with
 /// no matching set membership — are removed by
 /// [`remove_orphan_device_state`] instead, which walks the shared hashes.
+///
+/// The removal runs one script per bounded batch of tokens — the same 64 the
+/// orphan walk uses — rather than one script for the whole account: no
+/// registration path caps an account's device count, the script blocks
+/// single-threaded Redis for its whole run, and the global hourly purge
+/// budget bounds how many purges run, not how long one runs. A token's
+/// keep-or-remove decision and its removal stay inside the same atomic
+/// script call, which is the atomicity the re-registration races above need;
+/// the batch boundary is safe because the purge is idempotent and the
+/// per-account in-progress lock keeps a second purge out while batches run.
+/// A registration landing between batches re-adds its own state after its
+/// batch has passed (a post-vanish fence keeps it) or is dropped by the
+/// device script's deletion-record check (a pre-vanish one), so no batch can
+/// delete a token that should survive.
+/// Tokens removed per purge script call, batching the account purge the same
+/// way [`remove_orphan_device_state`] batches its walks: no registration path
+/// caps an account's device count, and one unbatched script would block
+/// single-threaded Redis for as long as the account has tokens.
+const TOKEN_REMOVAL_BATCH: usize = 64;
+
 pub async fn remove_account_tokens(
     pool: &RedisPool,
     pubkey: &PublicKey,
@@ -689,42 +709,49 @@ pub async fn remove_account_tokens(
         return Ok(0);
     }
 
-    let mut conn = pool
-        .get()
-        .await
-        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+    let mut removed_total: usize = 0;
+    let mut kept_total: usize = 0;
+    for batch in tokens.chunks(TOKEN_REMOVAL_BATCH) {
+        let mut conn = pool.get().await.map_err(|e| {
+            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+        })?;
 
-    let mut invocation = REMOVE_ACCOUNT_TOKENS_SCRIPT.prepare_invoke();
-    invocation
-        .key(build_user_tokens_key(pubkey))
-        .key(TOKEN_TO_PUBKEY_HASH)
-        .key(STALE_TOKENS_ZSET)
-        .key(TOKEN_TIMEZONE_OFFSETS_HASH)
-        .key(TOKEN_TIMEZONE_NAMES_HASH)
-        .key(TOKEN_CAMPAIGN_TARGET_TYPES_HASH)
-        .key(TOKEN_RELEASE_METADATA_HASH)
-        .key(TOKEN_DM_ROUTING_OWNERS_HASH)
-        .arg(pubkey.to_hex())
-        .arg(vanish_created_at);
-    for token in &tokens {
-        invocation.arg(token).arg(format!(
-            "device_registration_order:{}",
-            blake3::hash(token.as_bytes()).to_hex()
-        ));
+        let mut invocation = REMOVE_ACCOUNT_TOKENS_SCRIPT.prepare_invoke();
+        invocation
+            .key(build_user_tokens_key(pubkey))
+            .key(TOKEN_TO_PUBKEY_HASH)
+            .key(STALE_TOKENS_ZSET)
+            .key(TOKEN_TIMEZONE_OFFSETS_HASH)
+            .key(TOKEN_TIMEZONE_NAMES_HASH)
+            .key(TOKEN_CAMPAIGN_TARGET_TYPES_HASH)
+            .key(TOKEN_RELEASE_METADATA_HASH)
+            .key(TOKEN_DM_ROUTING_OWNERS_HASH)
+            .arg(pubkey.to_hex())
+            .arg(vanish_created_at);
+        for token in batch {
+            invocation.arg(token).arg(format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ));
+        }
+
+        let (removed, kept): (i64, i64) = invocation
+            .invoke_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        drop(conn);
+        removed_total += removed.max(0) as usize;
+        kept_total += kept.max(0) as usize;
     }
 
-    let (removed, kept): (i64, i64) = invocation
-        .invoke_async(&mut *conn)
-        .await
-        .map_err(ServiceError::Redis)?;
-    if kept > 0 {
+    if kept_total > 0 {
         tracing::debug!(
-            kept,
+            kept = kept_total,
             "Keeping devices registered after the vanish; they are newer state"
         );
     }
 
-    Ok(removed.max(0) as usize)
+    Ok(removed_total)
 }
 
 /// Records that a push reached these tokens, so the sweep below measures
@@ -1472,7 +1499,15 @@ fn account_purge_gate_outcome(code: i64) -> Result<AccountPurgeGate> {
 ///   included — tokens, preferences, campaign consent, the bell list and
 ///   its ordering stamp, the reverse watcher index, the series bell set,
 ///   Live Activities, the visit/activity keys, and the delivery budgets
-///   and generations.
+///   and generations — with one shape the gate cannot see: the watcher
+///   sets of series the account *authored* are keyed by series coordinate,
+///   so an author holding nothing else has no O(1) key to probe and a
+///   pattern scan has no place in the gate's atomic script. Such an
+///   author is classified probe-empty, bills the sweep budget, and leans
+///   on the documented probe-empty tradeoff: the admitted purge's scan
+///   still reaches and removes those sets, and any series watchers a
+///   replayed pre-deletion list rebuilds during a rate-denied deferral go
+///   with the same sweep.
 /// - `account_purge:rate` and `account_purge:sweep_rate` are two global
 ///   fixed-window counters, one budget for purges of accounts with direct
 ///   state and one for the probe-empty purges, because the per-account
@@ -1845,6 +1880,20 @@ pub async fn delete_recipient_delivery_claims(
 /// `dedup:{kind}:{owner}:{d-tag}:{recipient}` shapes. Sweep-only fresh keys
 /// with zero direct state pass `scan_legacy = false`, eliminating full-keyspace
 /// `SCAN dedup:*` amplification from `account_purge:sweep_rate`.
+///
+/// The fallback carries two accepted residuals, both tested:
+///
+/// - A probe-empty account never runs it, so unindexed claims naming it as
+///   author survive the purge and ride out the coordinate TTL. The skip is
+///   what keeps a flood of vanish events from fresh keys off the keyspace
+///   walk, and unindexed claims are pre-index-deployment data by
+///   construction — the index is new, so a fresh key cannot have any.
+/// - An unindexed claim key carries no created_at — the index member is
+///   what carries the stamp — so the walk cannot date what it finds and
+///   deletes the matching unindexed claims wholesale. An unindexed
+///   post-vanish claim (an older replica writing a claim without the index
+///   after the account restored) goes with them; the re-spam surface is one
+///   new-post push per affected video, bounded by the claim TTL.
 pub async fn delete_author_delivery_claims(
     pool: &RedisPool,
     author: &PublicKey,
@@ -1928,27 +1977,16 @@ pub async fn delete_author_delivery_claims(
         return Ok(total_deleted);
     }
 
+    // The legacy fallback is the only keyspace-wide `dedup:*` walk, and it
+    // streams: each SCAN page is filtered to this author and deleted before
+    // the next page is fetched, so a large keyspace never accumulates in
+    // memory. An unindexed claim carries no created_at in its key — the
+    // index member is what carries the stamp — so the sweep cannot date
+    // what it finds and takes the unindexed claims wholesale; the residual
+    // that leaves is spelled out in the function doc.
     drop(conn);
-    let keys = scan_keys_matching(pool, "dedup:*").await?;
-    let matching: Vec<&String> = keys
-        .iter()
-        .filter(|key| is_author_video_claim(key, &hex))
-        .collect();
-    if matching.is_empty() {
-        return Ok(total_deleted);
-    }
-    let mut conn = pool
-        .get()
-        .await
-        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-    for chunk in matching.chunks(DELETE_BATCH_SIZE) {
-        let deleted: i64 = redis::cmd("DEL")
-            .arg(chunk)
-            .query_async(&mut *conn)
-            .await
-            .map_err(ServiceError::Redis)?;
-        total_deleted += deleted.max(0) as u64;
-    }
+    total_deleted +=
+        delete_keys_matching_if(pool, "dedup:*", |key| is_author_video_claim(key, &hex)).await?;
     Ok(total_deleted)
 }
 
@@ -2326,6 +2364,58 @@ pub async fn delete_keys_matching(pool: &RedisPool, pattern: &str) -> Result<u64
     Ok(deleted)
 }
 
+/// Deletes the keys matching `pattern` that `doomed` accepts, streaming
+/// `SCAN` pages like [`delete_keys_matching`].
+///
+/// The legacy author-claim fallback walks every `dedup:*` key but may only
+/// delete the ones naming one author, so the filter rides inside the walk.
+/// Collecting the matches first — as [`scan_keys_matching`] would — would
+/// hold an unbounded slice of a large keyspace in memory before anything is
+/// deleted, and any account whose purge reaches the walk can trigger it;
+/// here each page is filtered and deleted before the next cursor is
+/// requested, so no more than one `SCAN` page of keys is ever held.
+pub async fn delete_keys_matching_if(
+    pool: &RedisPool,
+    pattern: &str,
+    doomed: impl Fn(&str) -> bool,
+) -> Result<u64> {
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let mut cursor: u64 = 0;
+    let mut deleted: u64 = 0;
+    loop {
+        let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(PURGE_SCAN_COUNT)
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+
+        let matches: Vec<&String> = keys.iter().filter(|key| doomed(key)).collect();
+        if !matches.is_empty() {
+            let removed: i64 = redis::cmd("DEL")
+                .arg(&matches)
+                .query_async(&mut *conn)
+                .await
+                .map_err(ServiceError::Redis)?;
+            deleted += removed.max(0) as u64;
+        }
+
+        if next_cursor == 0 {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    Ok(deleted)
+}
+
 /// Collects every key matching `pattern` without deleting anything.
 ///
 /// Used where the caller needs the matched keys themselves — the coalescing
@@ -2422,7 +2512,11 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 ///
 /// `notify_subs` and `notify_watchers` are two views of the same relation and
 /// must move together, so the whole diff runs in one Lua script rather than a
-/// read-then-write from the caller.
+/// read-then-write from the caller. The series bells are a second relation
+/// riding the same list — `notify_series_subs` and `notify_series_watchers`,
+/// one coordinate in place of the creator — and move in the same script for
+/// the same reason: a half-applied list must never leave the two views
+/// disagreeing about whether a series is belled.
 ///
 /// The script re-checks the stored `created_at` internally: a relay can deliver
 /// an older replacement after a newer one, and an advisory check in the caller
@@ -2474,7 +2568,12 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 ///   own bells. This costs one `GET` per creator per apply inside the
 ///   script, the same order the unconditional re-assertion already costs;
 ///   the record keys arrive precomputed from the caller because Lua cannot
-///   hash and the key never carries the raw pubkey.
+///   hash and the key never carries the raw pubkey. A belled series gets
+///   the identical treatment through its creator: the coordinate names
+///   `30005:<creator>:<d-tag>`, so the record checked is the series
+///   creator's, and a replayed pre-deletion list cannot rebuild the series
+///   bells of a deleted creator any more than it can rebuild
+///   `notify_watchers` for one.
 ///
 /// The atomicity is load-bearing because production runs more than one replica.
 /// `try_claim_event` only prevents two replicas handling the *same* event; two
@@ -2486,7 +2585,9 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 /// interleaving anything else, but a script that dies partway through keeps the
 /// writes it already made. So the write order holds one invariant at every
 /// intermediate step — every `notify_watchers:{creator}` naming this subscriber
-/// has `creator` in `notify_subs:{subscriber}`. Removals clear the reverse
+/// has `creator` in `notify_subs:{subscriber}`, and every
+/// `notify_series_watchers:{coordinate}` naming this subscriber has
+/// `coordinate` in `notify_series_subs:{subscriber}`. Removals clear the reverse
 /// index before the forward one and additions write the forward index first,
 /// which leaves a half-applied script with `notify_subs` a *superset* of the
 /// true relation. The next list reconciles that, because removals are computed
@@ -2501,19 +2602,60 @@ pub fn build_notify_rate_key(subscriber: &PublicKey, creator: &PublicKey) -> Str
 /// help — only re-belling that exact creator and unbelling again would, which
 /// is not something a user would think to do.
 ///
-/// `creators` must already be bounded by the caller
-/// (`notify_list_max_creators`): the script runs as one blocking unit and Redis
-/// is single-threaded, so an unbounded list stalls the instance for every user.
+/// `creators` and `series` must already be bounded by the caller
+/// (`notify_list_max_creators`, `notify_list_max_series`): the script runs as
+/// one blocking unit and Redis is single-threaded, so an unbounded list stalls
+/// the instance for every user.
 ///
-/// Not Redis Cluster safe: the script writes `notify_watchers:*` keys that are
-/// not declared in `KEYS`, because the set of creators is only known from the
-/// event body. This deployment uses single-instance Redis (see
-/// `docker-compose.yml`); moving to Cluster requires resharding this into one
-/// call per creator slot or a hash-tagged key layout.
+/// Not Redis Cluster safe: the script writes `notify_watchers:*` and
+/// `notify_series_watchers:*` keys that are not declared in `KEYS`, because
+/// the set of creators and series is only known from the event body. This
+/// deployment uses single-instance Redis (see `docker-compose.yml`); moving
+/// to Cluster requires resharding this into one call per creator slot or a
+/// hash-tagged key layout.
+pub async fn replace_notify_list(
+    pool: &RedisPool,
+    subscriber: &PublicKey,
+    creators: &[PublicKey],
+    series: &[String],
+    created_at: u64,
+    event_id: &EventId,
+) -> Result<bool> {
+    replace_notify_list_impl(
+        pool, subscriber, creators, series, true, created_at, event_id,
+    )
+    .await
+}
+
+/// Applies one notify list's `p` tags only, leaving any series bells
+/// untouched.
+///
+/// The behavior this name has always meant: the creator bells, and nothing
+/// else. The full-list apply — the series bells the list's `a` tags carry
+/// included — is [`replace_notify_list`]; callers that never saw an `a` tag
+/// keep a series-agnostic entry point, and its "empty list" clears the
+/// creator bells only.
 pub async fn replace_notify_subscriptions(
     pool: &RedisPool,
     subscriber: &PublicKey,
     creators: &[PublicKey],
+    created_at: u64,
+    event_id: &EventId,
+) -> Result<bool> {
+    replace_notify_list_impl(pool, subscriber, creators, &[], false, created_at, event_id).await
+}
+
+/// The shared apply: one script, with the series half in or out of scope.
+///
+/// `apply_series == false` leaves the series keys untouched rather than
+/// treating an absent series list as "unbelled every series", so the p-tag
+/// entry point cannot be tricked into clearing bells it never read.
+async fn replace_notify_list_impl(
+    pool: &RedisPool,
+    subscriber: &PublicKey,
+    creators: &[PublicKey],
+    series: &[String],
+    apply_series: bool,
     created_at: u64,
     event_id: &EventId,
 ) -> Result<bool> {
@@ -2571,8 +2713,12 @@ pub async fn replace_notify_subscriptions(
         local prefix = ARGV[2]
         local subscriber = ARGV[3]
 
+        -- Creators arrive at a fixed offset with a known count, because the
+        -- series coordinates and their tombstone preimages follow them in
+        -- the same ARGV.
+        local creator_count = tonumber(ARGV[7])
         local incoming = {}
-        for i = 5, #ARGV, 2 do
+        for i = 8, 7 + 2 * creator_count, 2 do
           incoming[ARGV[i]] = true
         end
 
@@ -2616,7 +2762,7 @@ pub async fn replace_notify_subscriptions(
         -- Creators arrive interleaved with the preimage of their own
         -- tombstone key (`creator`, `blake3(creator)`): Lua cannot hash, and
         -- the tombstone key never carries the raw pubkey.
-        for i = 5, #ARGV, 2 do
+        for i = 8, 7 + 2 * creator_count, 2 do
           local creator = ARGV[i]
           local creator_recorded = redis.call('GET', ARGV[i+1])
           if creator_recorded and incoming_at <= tonumber(creator_recorded) then
@@ -2625,6 +2771,53 @@ pub async fn replace_notify_subscriptions(
           else
             redis.call('SADD', KEYS[1], creator)
             redis.call('SADD', prefix .. creator, subscriber)
+          end
+        end
+
+        -- The series bells ride the same list under the same rules, with
+        -- the coordinate standing in for the creator: removals clear the
+        -- reverse index first, additions write the forward set first, an
+        -- empty series list is a legitimate "unbelled every series", and
+        -- both halves are re-asserted so an exact replay repairs the
+        -- `notify_series_watchers:*` side of a Redis partial loss.
+        --
+        -- The same deletion-record check guards the additions, one level
+        -- deeper: the coordinate names the series' creator, whose record
+        -- preimage arrives with the coordinate for the same reason the
+        -- creators' do. A series whose creator's record stands and predates
+        -- this list is skip-and-strip — reverse membership first, then the
+        -- forward coordinate — so a replayed pre-deletion list cannot
+        -- rebuild `notify_series_watchers` for a deleted creator's series;
+        -- a list published after the creator's recorded deletion can only
+        -- come from a live lister, so it applies, the same
+        -- restored-creator rule the p tags follow.
+        --
+        -- The whole section runs only when the caller put the series half
+        -- in scope; the p-tag-only entry point leaves these keys alone.
+        if ARGV[6] == '1' then
+          local series_prefix = ARGV[5]
+          local series_first = 8 + 2 * creator_count
+          local incoming_series = {}
+          for i = series_first, #ARGV, 2 do
+            incoming_series[ARGV[i]] = true
+          end
+          local previous_series = redis.call('SMEMBERS', KEYS[4])
+          for _, coordinate in ipairs(previous_series) do
+            if not incoming_series[coordinate] then
+              redis.call('SREM', series_prefix .. coordinate, subscriber)
+              redis.call('SREM', KEYS[4], coordinate)
+            end
+          end
+          for i = series_first, #ARGV, 2 do
+            local coordinate = ARGV[i]
+            local creator_recorded = redis.call('GET', ARGV[i+1])
+            if creator_recorded and incoming_at <= tonumber(creator_recorded) then
+              redis.call('SREM', series_prefix .. coordinate, subscriber)
+              redis.call('SREM', KEYS[4], coordinate)
+            else
+              redis.call('SADD', KEYS[4], coordinate)
+              redis.call('SADD', series_prefix .. coordinate, subscriber)
+            end
           end
         end
 
@@ -2645,14 +2838,31 @@ pub async fn replace_notify_subscriptions(
         .key(build_notify_subs_key(subscriber))
         .key(build_notify_subs_ts_key(subscriber))
         .key(account_purge_tombstone_key(subscriber))
+        .key(build_notify_series_subs_key(subscriber))
         .arg(created_at)
         .arg(NOTIFY_WATCHERS_PREFIX)
         .arg(subscriber.to_hex())
-        .arg(event_id.to_hex());
+        .arg(event_id.to_hex())
+        .arg(NOTIFY_SERIES_WATCHERS_PREFIX)
+        .arg(if apply_series { "1" } else { "0" })
+        .arg(creators.len());
     for creator in creators {
         invocation
             .arg(creator.to_hex())
             .arg(account_purge_tombstone_key(creator));
+    }
+    if apply_series {
+        for coordinate in series {
+            let creator_hex = coordinate.split(':').nth(1).ok_or_else(|| {
+                ServiceError::Internal(format!("series coordinate missing creator: {coordinate}"))
+            })?;
+            let creator = PublicKey::from_hex(creator_hex).map_err(|e| {
+                ServiceError::Internal(format!("series coordinate creator unparseable: {e}"))
+            })?;
+            invocation
+                .arg(coordinate)
+                .arg(account_purge_tombstone_key(&creator));
+        }
     }
 
     let applied: i64 = invocation

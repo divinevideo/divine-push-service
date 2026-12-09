@@ -367,6 +367,12 @@ pub struct ServiceSettings {
     /// stall the instance for everyone.
     #[serde(default = "default_notify_list_max_creators")]
     pub notify_list_max_creators: usize,
+    /// Cap on series bells honored from a single notify list.
+    ///
+    /// The series bells ride the same list and the same apply script as the
+    /// creators, so they need the same bound on the script's work.
+    #[serde(default = "default_notify_list_max_series")]
+    pub notify_list_max_series: usize,
     /// Page size for notify lists pulled during historical replay.
     ///
     /// The historical notify-list query is deliberately unbounded in time, so
@@ -480,6 +486,12 @@ fn default_processed_event_ttl() -> u64 {
 fn default_notify_list_max_creators() -> usize {
     // The bell is follow-gated on the client, so this is well above any
     // legitimate list while still bounding the Lua script's work.
+    1000
+}
+
+fn default_notify_list_max_series() -> usize {
+    // Same reasoning as the creators cap: well above any list the client
+    // writes, while bounding the apply script's per-tag work.
     1000
 }
 
@@ -777,7 +789,7 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 26] = [
+        let must_be_positive: [(&str, u64, &str); 27] = [
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -822,6 +834,11 @@ impl Settings {
                 "service.notify_list_max_creators",
                 self.service.notify_list_max_creators as u64,
                 "every notify list reads as empty, clearing that subscriber's bells",
+            ),
+            (
+                "service.notify_list_max_series",
+                self.service.notify_list_max_series as u64,
+                "every series bell reads as dropped, clearing that subscriber's series bells",
             ),
             (
                 "service.notify_list_history_limit",
@@ -1099,7 +1116,7 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 26] = [
+        let cases: [ZeroCase; 27] = [
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1126,6 +1143,9 @@ mod tests {
             }),
             ("service.notify_list_max_creators", |s| {
                 s.service.notify_list_max_creators = 0
+            }),
+            ("service.notify_list_max_series", |s| {
+                s.service.notify_list_max_series = 0
             }),
             ("service.notify_list_history_limit", |s| {
                 s.service.notify_list_history_limit = 0
