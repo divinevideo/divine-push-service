@@ -3732,7 +3732,7 @@ mod tests {
         let user_list = notify_list_event_with_series_at(
             &user,
             &[creator.public_key()],
-            &[creator_coordinate.clone()],
+            std::slice::from_ref(&creator_coordinate),
             list_at,
         );
         route_event(
@@ -3743,8 +3743,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let fan_list =
-            notify_list_event_with_series_at(&fan, &[], &[user_coordinate.clone()], list_at);
+        let fan_list = notify_list_event_with_series_at(
+            &fan,
+            &[],
+            std::slice::from_ref(&user_coordinate),
+            list_at,
+        );
         route_event(
             &state,
             &fan_list,

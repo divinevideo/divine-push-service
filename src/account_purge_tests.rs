@@ -2466,7 +2466,7 @@ async fn series_bells_ride_the_notify_list_apply() {
         &pool,
         &subscriber,
         &[],
-        &[coordinate_a.clone()],
+        std::slice::from_ref(&coordinate_a),
         now_secs() + 10,
         &test_event_id(102),
     )
@@ -2495,7 +2495,7 @@ async fn series_bells_ride_the_notify_list_apply() {
             &pool,
             &subscriber,
             &[],
-            &[coordinate_b.clone()],
+            std::slice::from_ref(&coordinate_b),
             now_secs(),
             &test_event_id(103),
         )
@@ -2546,7 +2546,7 @@ async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
             &pool,
             &user,
             &[],
-            &[coordinate.clone()],
+            std::slice::from_ref(&coordinate),
             list_at,
             &test_event_id(104),
         )
@@ -2583,7 +2583,7 @@ async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
             &pool,
             &user,
             &[],
-            &[coordinate.clone()],
+            std::slice::from_ref(&coordinate),
             list_at,
             &test_event_id(104),
         )
@@ -2626,7 +2626,7 @@ async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
         &pool,
         &subscriber,
         &[],
-        &[coordinate.clone()],
+        std::slice::from_ref(&coordinate),
         pre_record_at,
         &test_event_id(105),
     )
@@ -2648,7 +2648,7 @@ async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
             &pool,
             &subscriber,
             &[],
-            &[coordinate.clone()],
+            std::slice::from_ref(&coordinate),
             pre_record_at,
             &test_event_id(105),
         )
@@ -2681,7 +2681,7 @@ async fn a_series_naming_a_deleted_creator_is_skipped_and_stripped() {
         &pool,
         &subscriber,
         &[],
-        &[coordinate.clone()],
+        std::slice::from_ref(&coordinate),
         post_record_at,
         &test_event_id(106),
     )
@@ -2741,7 +2741,7 @@ async fn an_author_whose_only_state_is_series_watchers_bills_the_sweep_budget() 
         &pool,
         &fan,
         &[],
-        &[coordinate.clone()],
+        std::slice::from_ref(&coordinate),
         list_at,
         &test_event_id(107),
     )
