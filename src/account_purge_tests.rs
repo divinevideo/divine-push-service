@@ -3862,10 +3862,12 @@ async fn an_empty_list_restore_keeps_the_account_purgeable() {
 }
 
 /// When a late-fetched historical vanish runs against an account that has
-/// already restored a post-vanish token, timestamp-less recipient bookkeeping
-/// (`delivery_state`, `activity_state`, `coalescing`, `recipient_delivery_claims`)
-/// and `author_delivery_claims` must be preserved so live endpoints do not
-/// receive duplicate pushes.
+/// already restored a post-vanish token, the timestamp-less recipient
+/// bookkeeping that is dedup state (`delivery_state`, `coalescing`,
+/// `recipient_delivery_claims`) and `author_delivery_claims` must be
+/// preserved so live endpoints do not receive duplicate pushes. The visit
+/// state must not: the owner chose to delete it on every purge, restored
+/// account or not, so a restore is treated like a fresh account.
 #[tokio::test]
 async fn a_late_vanish_preserves_bookkeeping_and_claims_when_post_vanish_token_survives() {
     let Some(pool) = create_test_pool().await else {
@@ -3942,8 +3944,9 @@ async fn a_late_vanish_preserves_bookkeeping_and_claims_when_post_vanish_token_s
         "delivery_state must be preserved"
     );
     assert_eq!(
-        summary.activity_state, 0,
-        "activity_state must be preserved"
+        summary.activity_state, 5,
+        "the visit state is deleted on every purge — restored account or not: \
+         {summary:?}"
     );
     assert_eq!(summary.coalescing, 0, "coalescing state must be preserved");
     assert_eq!(
@@ -3959,7 +3962,6 @@ async fn a_late_vanish_preserves_bookkeeping_and_claims_when_post_vanish_token_s
         format!("user_tokens:{hex}"),
         format!("delivery_budget:{hex}"),
         format!("delivery_generations:{hex}"),
-        format!("notification_activity:{hex}"),
         format!("coalesce:emitted:{hex}"),
         format!("coalesce:throttle:{hex}"),
         format!("coalesce:disp:{event_id_hex}:{hex}"),
@@ -3971,6 +3973,21 @@ async fn a_late_vanish_preserves_bookkeeping_and_claims_when_post_vanish_token_s
         assert!(
             exists(&pool, &preserved).await,
             "restored account must keep {preserved}"
+        );
+    }
+
+    // The visit state is the owner-decided exception to the restore keep:
+    // it goes on every purge, so the restored account starts fresh.
+    for purged in [
+        format!("notification_activity:{hex}"),
+        format!("notification_active:{hex}"),
+        format!("notification_activity_sessions:{hex}"),
+        format!("notification_activity_session:{hex}:{session}"),
+        format!("notification_work_generation:{hex}:workhash"),
+    ] {
+        assert!(
+            !exists(&pool, &purged).await,
+            "the visit state must not survive the purge: {purged}"
         );
     }
 

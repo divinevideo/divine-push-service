@@ -66,20 +66,16 @@
 //! - The timestamp-less recipient bookkeeping of an account the purge
 //!   itself judged *restored* — a post-vanish device token or Live
 //!   Activity survived, so the account re-registered from a deletion that
-//!   was fetched late. Its delivery budgets and generations, visit state,
-//!   coalescing, and per-recipient claims are kept as one unit: claims and
-//!   coalescing are what stop replayed lookback and NIP-33 video edits
-//!   from re-sending pushes to the surviving endpoints, and the visit
-//!   generations and work markers are what a notification retry checks so
-//!   it cannot adopt a later visit. The pre-deletion visit history in
-//!   `notification_activity:{pubkey}` — the lifetime visit count and
-//!   activity-report state the deletion exists to remove — rides with them
-//!   and keeps renewing its 90-day TTL on every visit of a returning
-//!   account. It is not dedup state: keeping it is the written-down cost
-//!   of treating a restore as a restore rather than a fresh account, and
-//!   deleting it unconditionally on every purge is the alternative — a
-//!   deliberate design point for the owner to sign off on, like the
-//!   tombstone's retention.
+//!   was fetched late. Its delivery budgets and generations, coalescing,
+//!   and per-recipient claims are kept as one unit: wiping dedup claims,
+//!   coalescing state, or delivery budgets while live endpoints remain
+//!   would cause replayed lookback and NIP-33 video edits to re-send
+//!   pushes the account already received. The visit state is deliberately
+//!   not part of that keep: the owner chose to delete
+//!   `notification_activity:{pubkey}` — with presence, the session
+//!   records and the work-generation markers — on every purge, restored
+//!   account or not, so a restore is treated like a fresh account and its
+//!   pre-deletion visit history never survives a deletion.
 //! - The Live Activity tombstone hashes. Ending an activity keeps
 //!   `state = ended` (with the owner pubkey, no tokens) until
 //!   `windowEndsAt` + 30 minutes, so a replayed `active` registration cannot
@@ -207,16 +203,16 @@ pub struct PurgeSummary {
 /// delete the restore, and a live signer's write landing while the purge
 /// runs is kept the same way.
 ///
-/// Families with no per-write instant (delivery budgets, activity state,
-/// coalescing, per-recipient delivery claims) are removed only when zero live
+/// Families with no per-write instant (delivery budgets, coalescing,
+/// per-recipient delivery claims) are removed only when zero live
 /// post-vanish tokens or Live Activities survive: wiping dedup claims,
 /// coalescing state, or delivery budgets while live endpoints remain would
 /// cause reconnect lookback and NIP-33 video edits to re-send duplicate
-/// pushes. The visit and session state rides in the same branch — its
-/// generations and work markers are what a notification retry checks so it
-/// cannot adopt a later visit — so a restored account also keeps its
-/// pre-deletion visit history; that deliberate trade is written down with
-/// the kept keys in the module docs. Likewise, author-side video claims
+/// pushes. The visit and session state is the owner-decided exception: it
+/// is deleted on every purge, restored account or not, so a restore is
+/// treated like a fresh account and its pre-deletion visit history never
+/// survives a deletion — the kept list in the module docs records the
+/// split. Likewise, author-side video claims
 /// are preserved when post-vanish endpoints or watchers survive — the
 /// account's own watchers, or the watcher sets of its series — so editing
 /// an existing `d-tag` video cannot re-spam followers, and the legacy
@@ -242,18 +238,24 @@ pub async fn purge_account(
     let restored_recipient = redis_store::has_live_account_endpoints(pool, pubkey).await?;
     let preferences =
         preferences::delete_user_preferences_before(pool, &owner, vanish_created_at).await?;
-    let (delivery_state, activity_state, coalescing, delivery_claims) = if restored_recipient {
+    // The owner's call on the restored account's activity history: the
+    // visit state goes on every purge, restored account or not, so a
+    // restore is treated like a fresh account — the pre-deletion lifetime
+    // visit count, presence, session records and work-generation markers
+    // never survive a deletion. The dedup-shaped families below are the
+    // only ones a restore still keeps.
+    let activity_state = activity::delete_account_state(pool, pubkey).await?;
+    let (delivery_state, coalescing, delivery_claims) = if restored_recipient {
         tracing::debug!(
             pubkey = %owner,
-            "Preserving timestamp-less recipient bookkeeping and dedup state because post-vanish endpoints survived"
+            "Preserving delivery budgets and dedup state because post-vanish endpoints survived"
         );
-        (0, 0, 0, 0)
+        (0, 0, 0)
     } else {
         let delivery_state = notification_delivery::delete_delivery_state(pool, pubkey).await?;
-        let activity_state = activity::delete_account_state(pool, pubkey).await?;
         let coalescing = coalesce::purge_recipient_state(pool, pubkey).await?;
         let delivery_claims = redis_store::delete_recipient_delivery_claims(pool, pubkey).await?;
-        (delivery_state, activity_state, coalescing, delivery_claims)
+        (delivery_state, coalescing, delivery_claims)
     };
     let subscriptions =
         redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at).await?;

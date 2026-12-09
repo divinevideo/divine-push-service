@@ -764,19 +764,16 @@ Deliberately kept, with the reason:
 - the timestamp-less recipient bookkeeping of an account the purge itself
   judged **restored** — a post-vanish device token or Live Activity
   survived, so the account re-registered from a deletion that was fetched
-  late: its delivery budgets and generations, visit state, coalescing groups,
-  and per-recipient claims are kept as one unit, because claims and
-  coalescing are what stop replayed lookback and NIP-33 video edits from
-  re-sending pushes to the surviving endpoints, and the visit generations
-  are what a notification retry checks so it cannot adopt a later visit.
-  The pre-deletion visit history in `notification_activity:{pubkey}` — the
-  lifetime visit count and activity-report state the deletion exists to
-  remove — rides with them and keeps renewing its 90-day TTL on every
-  visit of a returning account. It is not dedup state: keeping it is the
-  written-down cost of treating a restore as a restore rather than a fresh
-  account, and deleting it unconditionally on every purge instead is the
-  alternative — a deliberate design point for the owner to sign off on,
-  like the tombstone's retention;
+  late: its delivery budgets and generations, coalescing groups, and
+  per-recipient claims are kept as one unit, because wiping dedup claims,
+  coalescing state, or delivery budgets while live endpoints remain would
+  cause replayed lookback and NIP-33 video edits to re-send pushes the
+  account already received. The visit state is deliberately not part of
+  that keep: the owner decided (option (a)) that
+  `notification_activity:{pubkey}` — with presence, the session records
+  and the work-generation markers — is deleted on every purge, restored
+  account or not, so a restore is treated like a fresh account and its
+  pre-deletion visit history never survives a deletion;
 - the Live Activity **tombstones**: ending an activity keeps `state = ended`,
   with the owner pubkey but no tokens, until `windowEndsAt` + 30 minutes, so a
   replayed `active` registration cannot restart a card for the deleted account;
@@ -916,15 +913,16 @@ list was published after the vanish and names the deleted account as a
 creator keeps its `notify_watchers` membership, while followers whose lists
 predate the vanish are removed. The comparisons live inside the same atomic scripts as the
 removals, so a write racing the purge is kept or removed as a unit. The
-TTL'd recipient bookkeeping families — delivery budgets, visit state,
-coalescing groups, and per-recipient delivery claims — have no per-write
-instant and are removed only when zero live post-vanish tokens or Live
-Activities survive: wiping them while live endpoints remain would cause
-reconnect lookback and NIP-33 video edits to re-send duplicate pushes. A
-restored account therefore also keeps its pre-deletion visit history — the
-deliberate trade the kept list above records. Author-side video claims are
-likewise preserved when post-vanish endpoints or watchers survive so editing
-an existing `d-tag` video cannot re-spam followers. A genuinely newer vanish — a
+TTL'd recipient bookkeeping families — delivery budgets, coalescing groups,
+and per-recipient delivery claims — have no per-write instant and are
+removed only when zero live post-vanish tokens or Live Activities survive:
+wiping them while live endpoints remain would cause reconnect lookback and
+NIP-33 video edits to re-send duplicate pushes. The visit state is the
+owner-decided exception: `notification_activity:{pubkey}` and its family
+are deleted on every purge, restored account or not, so a restored account
+starts its visit history fresh. Author-side video claims are likewise
+preserved when post-vanish endpoints or watchers survive so editing an
+existing `d-tag` video cannot re-spam followers. A genuinely newer vanish — a
 real second deletion — still purges everything, including the restore.
 
 Delivery state for a deleted account stops accumulating at the claim itself:

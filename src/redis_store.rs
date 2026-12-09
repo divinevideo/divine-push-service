@@ -1335,8 +1335,10 @@ pub async fn gate_author_content(
 /// Checked inside `account_purge::purge_account` right after the token and
 /// Live Activity purge legs: if any post-vanish endpoint survived (or arrived
 /// concurrently), the account has already restored after the vanish being
-/// processed, so timestamp-less recipient bookkeeping and dedup families must
-/// be preserved to avoid duplicate pushes.
+/// processed, so the timestamp-less dedup families — delivery budgets,
+/// coalescing, and per-recipient claims — must be preserved to avoid
+/// duplicate pushes. The visit state is deliberately not among them: the
+/// owner decided the purge deletes it on a restore too.
 pub async fn has_live_account_endpoints(pool: &RedisPool, pubkey: &PublicKey) -> Result<bool> {
     let mut conn = pool
         .get()
