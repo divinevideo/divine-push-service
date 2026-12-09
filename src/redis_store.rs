@@ -3154,10 +3154,9 @@ pub async fn remove_notify_subscriptions(
     let mut removed_total: u64 = 0;
 
     {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+        let mut conn = pool.get().await.map_err(|e| {
+            ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+        })?;
         let own_removed: i64 = REMOVE_OWN_NOTIFY_LIST_SCRIPT
             .prepare_invoke()
             .key(build_notify_subs_key(subscriber))
@@ -3189,11 +3188,8 @@ pub async fn remove_notify_subscriptions(
     // with the same paged member rule. A surviving member is a subscriber
     // whose bell list postdates the vanish, so the set marks a restored
     // series creator with a live audience.
-    let authored_series_keys = scan_keys_matching(
-        pool,
-        &authored_series_watchers_pattern(&subscriber_hex),
-    )
-    .await?;
+    let authored_series_keys =
+        scan_keys_matching(pool, &authored_series_watchers_pattern(&subscriber_hex)).await?;
     let mut series_watchers_remain = false;
     for series_key in &authored_series_keys {
         let (swept, remaining) = sweep_watchers_set(pool, series_key, vanish_created_at).await?;
@@ -3300,10 +3296,9 @@ async fn sweep_watchers_set(
         let (next_cursor, members) =
             scan_members_page(pool, key, cursor, NOTIFY_PURGE_SWEEP_BATCH).await?;
         if !members.is_empty() {
-            let mut conn = pool
-                .get()
-                .await
-                .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+            let mut conn = pool.get().await.map_err(|e| {
+                ServiceError::Internal(format!("Failed to get Redis connection: {}", e))
+            })?;
             let (page_removed, card): (i64, i64) = SWEEP_WATCHERS_PAGE_SCRIPT
                 .prepare_invoke()
                 .key(key)

@@ -2276,9 +2276,15 @@ async fn the_purge_sweeps_an_authored_series_watchers_set_larger_than_one_page()
     let mut conn = pool.get().await.expect("redis connection");
     let mut pipe = redis::pipe();
     for member in &subscribers {
-        pipe.sadd(format!("notify_series_watchers:{coordinate}"), member.to_hex());
+        pipe.sadd(
+            format!("notify_series_watchers:{coordinate}"),
+            member.to_hex(),
+        );
     }
-    pipe.sadd(format!("notify_series_watchers:{coordinate}"), rebel.to_hex());
+    pipe.sadd(
+        format!("notify_series_watchers:{coordinate}"),
+        rebel.to_hex(),
+    );
     pipe.query_async::<redis::Value>(&mut *conn)
         .await
         .expect("seed a series audience spanning several sweep pages");
@@ -2300,7 +2306,10 @@ async fn the_purge_sweeps_an_authored_series_watchers_set_larger_than_one_page()
     let mut conn = pool.get().await.expect("redis connection");
     let (rebel_member, card): (i64, i64) = redis::pipe()
         .atomic()
-        .sismember(format!("notify_series_watchers:{coordinate}"), rebel.to_hex())
+        .sismember(
+            format!("notify_series_watchers:{coordinate}"),
+            rebel.to_hex(),
+        )
         .scard(format!("notify_series_watchers:{coordinate}"))
         .query_async(&mut *conn)
         .await
