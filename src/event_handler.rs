@@ -4475,6 +4475,62 @@ mod tests {
             .await;
     }
 
+    /// A deferral must be visible. A budget-denied vanish stays unclaimed
+    /// — the hourly refetch, a reconnect, or a restart is what retries it —
+    /// so without the warn and the `push_account_purges_deferred_total`
+    /// counter a deletion deferred through every retry would leave no
+    /// trace anywhere. This drives the deferral through the live routing
+    /// and pins the handler's own counter call, which the store-level gate
+    /// tests cannot see.
+    #[tokio::test]
+    async fn a_budget_denied_vanish_increments_the_deferral_counter() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+
+        // A zero hourly budget denies the very first vanish. A denial is
+        // O(1) gate work: it consumes no budget, writes no claim, and —
+        // the account here is probe-empty — no durable record either, so
+        // this test moves none of the shared counters the lock serializes.
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.settings.service.account_purge_max_per_hour = 0;
+
+        let vanish = vanish_event_created_at(&user, true, Timestamp::now());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        {
+            let _local = metrics::set_default_local_recorder(&recorder);
+            route_event(
+                &state,
+                &vanish,
+                EventContext::Live,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        handle.run_upkeep();
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("push_account_purges_deferred_total 1"),
+            "a denied vanish must count its deferral\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("push_account_purges_total"),
+            "a denied vanish runs no purge"
+        );
+        assert!(
+            !key_exists(&pool, &format!("dedup:{}", vanish.id.to_hex())).await,
+            "a denied vanish stays unclaimed for the next fetch"
+        );
+    }
+
     /// The replay scenario end to end, through the live routing: the account's
     /// own list built its series bells, the vanish purged them, and the
     /// relay's replay — of the deleted account's own list, and of a
@@ -5012,6 +5068,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let service = Keys::generate();
         let user_hex = user.public_key().to_hex();
@@ -5166,6 +5223,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let service = Keys::generate();
         let user_hex = user.public_key().to_hex();
@@ -6080,6 +6138,7 @@ mod tests {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let user = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("post-purge-like-{user_hex}");
@@ -6265,6 +6324,9 @@ mod tests {
     #[tokio::test]
     async fn a_pre_deletion_live_activity_registration_cannot_rebuild_a_purged_card() {
         let f = LaFixture::new(true).await;
+        // The routed vanish runs the gate, so the shared budget counters
+        // move; every test that touches them holds the same lock.
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
         let now = Timestamp::now().as_secs();
         let first_card = random_hex64();
         let second_card = random_hex64();

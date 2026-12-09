@@ -1264,7 +1264,10 @@ async fn a_completed_future_dated_vanish_cannot_be_re_admitted_inside_the_fetch_
     let owner = Keys::generate();
     let account = owner.public_key();
     let hex = account.to_hex();
-    let event = test_event_id(101);
+    // A seed no other test in this binary uses as a gate claim key: the
+    // gate reads `dedup:{event-id}`, and a shared id let a concurrent
+    // test's seeded claim turn this gate's `Run` into `AlreadyCompleted`.
+    let event = test_event_id(113);
     let now = now_secs();
     // The window the listener keeps fetching vanishes over, and the claim
     // TTL the handler derives from it.

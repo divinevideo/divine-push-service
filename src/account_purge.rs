@@ -63,6 +63,23 @@
 //!   fetched over that window and exempt from the horizon, so a purge
 //!   honoring one still finds the fence that says whether a device
 //!   registered before or after the deletion.
+//! - The timestamp-less recipient bookkeeping of an account the purge
+//!   itself judged *restored* — a post-vanish device token or Live
+//!   Activity survived, so the account re-registered from a deletion that
+//!   was fetched late. Its delivery budgets and generations, visit state,
+//!   coalescing, and per-recipient claims are kept as one unit: claims and
+//!   coalescing are what stop replayed lookback and NIP-33 video edits
+//!   from re-sending pushes to the surviving endpoints, and the visit
+//!   generations and work markers are what a notification retry checks so
+//!   it cannot adopt a later visit. The pre-deletion visit history in
+//!   `notification_activity:{pubkey}` — the lifetime visit count and
+//!   activity-report state the deletion exists to remove — rides with them
+//!   and keeps renewing its 90-day TTL on every visit of a returning
+//!   account. It is not dedup state: keeping it is the written-down cost
+//!   of treating a restore as a restore rather than a fresh account, and
+//!   deleting it unconditionally on every purge is the alternative — a
+//!   deliberate design point for the owner to sign off on, like the
+//!   tombstone's retention.
 //! - The Live Activity tombstone hashes. Ending an activity keeps
 //!   `state = ended` (with the owner pubkey, no tokens) until
 //!   `windowEndsAt` + 30 minutes, so a replayed `active` registration cannot
@@ -195,11 +212,16 @@ pub struct PurgeSummary {
 /// post-vanish tokens or Live Activities survive: wiping dedup claims,
 /// coalescing state, or delivery budgets while live endpoints remain would
 /// cause reconnect lookback and NIP-33 video edits to re-send duplicate
-/// pushes. Likewise, author-side video claims are preserved when post-vanish
-/// endpoints or watchers survive — the account's own watchers, or the watcher
-/// sets of its series — so editing an existing `d-tag` video cannot
-/// re-spam followers, and the legacy `SCAN dedup:*` fallback only runs for
-/// accounts that held direct state in Redis.
+/// pushes. The visit and session state rides in the same branch — its
+/// generations and work markers are what a notification retry checks so it
+/// cannot adopt a later visit — so a restored account also keeps its
+/// pre-deletion visit history; that deliberate trade is written down with
+/// the kept keys in the module docs. Likewise, author-side video claims
+/// are preserved when post-vanish endpoints or watchers survive — the
+/// account's own watchers, or the watcher sets of its series — so editing
+/// an existing `d-tag` video cannot re-spam followers, and the legacy
+/// `SCAN dedup:*` fallback only runs for accounts that held direct state in
+/// Redis.
 ///
 /// Idempotent: keys that are already gone are simply gone, so a replayed or
 /// concurrent purge produces the same end state.
