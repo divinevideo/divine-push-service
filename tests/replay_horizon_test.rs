@@ -127,3 +127,54 @@ fn test_exemption_does_not_cover_other_kind_30000_lists() {
 
     assert!(event_handler::is_beyond_replay_horizon(&other));
 }
+
+/// Build a kind-62 vanish request aged by `age`, with or without the `relay`
+/// tag NIP-62 requires.
+fn aged_vanish_event(age: Duration, with_relay_tag: bool) -> Event {
+    let mut builder = EventBuilder::new(Kind::from(62u16), "account deleted");
+    if with_relay_tag {
+        builder = builder.tag(Tag::relay(
+            RelayUrl::parse("wss://relay.example").expect("valid relay url"),
+        ));
+    }
+    builder
+        .custom_created_at(Timestamp::now() - age)
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+#[test]
+fn test_vanish_request_survives_the_replay_horizon() {
+    // A deletion signal never goes stale: the account is gone whatever the
+    // event's age, the purge is idempotent, and the listener fetches kind 62
+    // over a longer window than the control kinds. Aging a vanish out would
+    // permanently strand whatever the service still holds for the signer —
+    // the deletion this whole feature exists to honor.
+    let vanish = aged_vanish_event(Duration::from_secs(20 * 24 * 60 * 60), true);
+
+    assert!(
+        event_handler::is_event_too_old(&vanish),
+        "the event really is beyond the horizon"
+    );
+    assert!(
+        !event_handler::is_beyond_replay_horizon(&vanish),
+        "but the handler loop must not drop it"
+    );
+}
+
+#[test]
+fn test_recent_vanish_request_is_kept() {
+    let vanish = aged_vanish_event(Duration::from_secs(60 * 60), true);
+
+    assert!(!event_handler::is_beyond_replay_horizon(&vanish));
+}
+
+#[test]
+fn test_exemption_does_not_cover_kind_62_without_a_relay_tag() {
+    // The exemption covers exactly the events it exists for: NIP-62 requires
+    // at least one `relay` tag, so a kind 62 without one is not a vanish
+    // request and stays subject to the horizon.
+    let not_a_vanish = aged_vanish_event(Duration::from_secs(20 * 24 * 60 * 60), false);
+
+    assert!(event_handler::is_beyond_replay_horizon(&not_a_vanish));
+}

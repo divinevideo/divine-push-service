@@ -118,6 +118,9 @@ impl NotificationType {
 /// Redis key prefix for user preferences
 const PREFERENCES_KEY_PREFIX: &str = "user_preferences:";
 const CAMPAIGN_CONSENT_KEY_PREFIX: &str = "campaign_consent:";
+/// Version stamp that orders a pubkey's preference events; written and read
+/// atomically with the list it orders.
+const PREFERENCE_VERSION_KEY_PREFIX: &str = "user_preference_version:";
 const DM_TICKET_HASHES_KEY_PREFIX: &str = "dm_ticket_hashes:";
 const DM_TICKET_REVOKED_HASHES_KEY_PREFIX: &str = "dm_ticket_revoked_hashes:";
 const DM_TICKET_LIMIT_REACHED_KEY_PREFIX: &str = "dm_ticket_limit_reached:";
@@ -127,6 +130,10 @@ const DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX: &str = "dm_ticket_revoked_has
 /// Build the Redis key for a user's preferences
 pub fn build_preferences_key(pubkey: &str) -> String {
     format!("{}{}", PREFERENCES_KEY_PREFIX, pubkey)
+}
+
+fn build_preference_version_key(pubkey: &str) -> String {
+    format!("{}{}", PREFERENCE_VERSION_KEY_PREFIX, pubkey)
 }
 
 fn build_campaign_consent_key(pubkey: &str) -> String {
@@ -216,6 +223,13 @@ impl PreferenceWrite {
 /// Omitted `kinds` preserves ordinary preferences, campaign consent and their
 /// version. Campaign consent belongs to that group. An explicit empty active
 /// list clears registrations; an empty revoked list never removes evidence.
+///
+/// A snapshot published at or before the account's recorded deletion instant
+/// is dropped whole — every group, the DM-ticket halves included — so relay
+/// replays cannot rebuild what the account-deletion purge removed; a snapshot
+/// published after it is a live signer's restore and applies. See
+/// [`crate::account_purge`] and the deletion-record notes in
+/// [`crate::redis_store`] for the record's lifecycle.
 pub(crate) async fn apply_preference_event(
     pool: &RedisPool,
     event: &nostr_sdk::Event,
@@ -224,6 +238,29 @@ pub(crate) async fn apply_preference_event(
     dm_ticket_hashes: Option<&[String]>,
     dm_ticket_revoked_hashes: Option<&[String]>,
 ) -> Result<PreferenceWrite> {
+    // A recorded deletion outranks a preference snapshot published before
+    // it: a delayed delivery or relay replay landing after the purge would
+    // otherwise rebuild the preference state the purge removed, and the
+    // completed vanish's claim suppresses the only purge replay. The record
+    // exists from the moment a purge starts, so a snapshot racing a running
+    // purge is fenced too. A snapshot published *after* the recorded instant
+    // can only come from the signer being alive again — it applies, and it
+    // is the account's restore; the record deliberately stays, so the
+    // account's replayed pre-deletion history stays dropped. The DM-ticket
+    // halves ride the same fence: a replayed pre-deletion snapshot
+    // re-registers no tickets and revokes nothing for an account that asked
+    // to be forgotten.
+    if crate::redis_store::gate_account_write(pool, &event.pubkey, event.created_at.as_secs())
+        .await?
+        == crate::redis_store::AccountWriteGate::DeletedAccount
+    {
+        tracing::debug!(
+            event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+            "Dropping preference update published before the account's recorded deletion"
+        );
+        return Ok(PreferenceWrite::default());
+    }
+
     // A version's first 20 characters sort as an unsigned timestamp without
     // Lua's f64 rounding. Among events at the same second the lower event id
     // wins. ARGV[5] and ARGV[6] are the list lengths, -1 for an omitted list;
@@ -235,6 +272,21 @@ pub(crate) async fn apply_preference_event(
     static APPLY: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
         redis::Script::new(
             r#"
+            -- The deletion record, read inside the same script as the write:
+            -- a snapshot that passed the handler's early gate before the
+            -- purge started must still be dropped here, or it would land
+            -- between the purge's walk and its completion and survive with
+            -- no TTL. The record is never cleared, and a snapshot published
+            -- after the recorded instant is a live signer's restore, so it
+            -- applies. ARGV[1] is the zero-padded publication instant, so the
+            -- record pads the same way to compare.
+            local recorded = redis.call('GET', KEYS[9])
+            if recorded then
+                local padded = string.format('%020d', tonumber(recorded))
+                if ARGV[1] <= padded then
+                    return {0, 0, 0, 0}
+                end
+            end
             local stamp = ARGV[1] .. ARGV[2]
             local function newer(version)
                 local old = redis.call('GET', version)
@@ -343,6 +395,9 @@ pub(crate) async fn apply_preference_event(
             "{DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX}{owner}"
         ))
         .key(build_dm_ticket_limit_reached_key(&owner))
+        .key(crate::redis_store::account_purge_tombstone_key(
+            &event.pubkey,
+        ))
         .arg(format!("{:020}", event.created_at.as_secs()))
         .arg(event.id.to_hex())
         .arg(json)
@@ -460,19 +515,107 @@ pub async fn set_user_preferences(
     Ok(())
 }
 
-/// Delete user preferences from Redis for explicit cleanup operations.
+/// Deletes an account's stored preference state: the kind list, the version
+/// stamp that orders its preference events, and the campaign consent flag.
+///
+/// Unconditional, whatever instant the version stamp carries: the callers —
+/// tests cleaning up between cases, and any tooling with no publication
+/// instant to honor — want the state gone. The account-deletion purge
+/// instead keeps a snapshot published after the vanish, through
+/// [`delete_user_preferences_before`].
 pub async fn delete_user_preferences(pool: &RedisPool, pubkey: &str) -> Result<()> {
-    use redis::AsyncCommands;
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+
+    let _: i64 = redis::cmd("DEL")
+        .arg(build_preference_version_key(pubkey))
+        .arg(build_preferences_key(pubkey))
+        .arg(build_campaign_consent_key(pubkey))
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    Ok(())
+}
+
+/// Deletes an account's stored preference state for the account-deletion
+/// purge: the kind list, the version stamp that orders its preference
+/// events, the campaign consent flag, and the DM push-ticket state — the
+/// active registrations, the monotonic revocations with their permanent
+/// contact stop, and both halves' ordering stamps.
+///
+/// Part of the account-deletion purge. Returns the number of keys removed.
+/// Each family keeps its own restore guard, dated by the first twenty
+/// characters of its ordering stamp: a snapshot published after the vanish
+/// is newer state, and a historical vanish fetched after the account
+/// re-registered must not delete the restore. The revoked set and the
+/// limit flag follow the revoked stamp as one family — the permanent stop
+/// never expires on its own, so it goes with the evidence behind it, and a
+/// re-registered account's fresh revocations set it again at the cap.
+pub async fn delete_user_preferences_before(
+    pool: &RedisPool,
+    pubkey: &str,
+    vanish_created_at: u64,
+) -> Result<u64> {
+    static DELETE_SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+        redis::Script::new(
+            r#"
+            -- Every family here is dated by the first twenty characters of
+            -- its ordering stamp, the zero-padded publication instant of the
+            -- snapshot that last applied it. A stamp that postdates the
+            -- vanish marks newer state — a historical vanish fetched after
+            -- the account re-registered must not delete the restore — and a
+            -- missing stamp predates the stamp's introduction and goes.
+            local function predates(stamp_key)
+              local stamp = redis.call('GET', stamp_key)
+              if not stamp then return true end
+              local applied_at = tonumber(stamp:sub(1, 20))
+              return not (applied_at and applied_at > tonumber(ARGV[1]))
+            end
+            local deleted = 0
+            if predates(KEYS[1]) then
+              -- The kind list, the campaign consent and their stamp are one
+              -- family: the version key is removed with the state it orders.
+              deleted = deleted + redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+            end
+            if predates(KEYS[5]) then
+              -- Active ticket registrations and their stamp.
+              deleted = deleted + redis.call('DEL', KEYS[4], KEYS[5])
+            end
+            if predates(KEYS[7]) then
+              -- Monotonic revocations, their stamp, and the permanent
+              -- contact stop the retained revocations set.
+              deleted = deleted + redis.call('DEL', KEYS[6], KEYS[7], KEYS[8])
+            end
+            return deleted
+            "#,
+        )
+    });
 
     let mut conn = pool
         .get()
         .await
         .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
-    let key = build_preferences_key(pubkey);
 
-    let _: () = conn.del(&key).await.map_err(ServiceError::Redis)?;
+    let deleted: i64 = DELETE_SCRIPT
+        .key(build_preference_version_key(pubkey))
+        .key(build_preferences_key(pubkey))
+        .key(build_campaign_consent_key(pubkey))
+        .key(build_dm_ticket_hashes_key(pubkey))
+        .key(format!("{DM_TICKET_HASHES_VERSION_KEY_PREFIX}{pubkey}"))
+        .key(build_dm_ticket_revoked_hashes_key(pubkey))
+        .key(format!(
+            "{DM_TICKET_REVOKED_HASHES_VERSION_KEY_PREFIX}{pubkey}"
+        ))
+        .key(build_dm_ticket_limit_reached_key(pubkey))
+        .arg(vanish_created_at)
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
 
-    Ok(())
+    Ok(deleted.max(0) as u64)
 }
 
 #[cfg(test)]

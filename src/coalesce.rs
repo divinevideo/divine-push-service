@@ -49,6 +49,10 @@ pub const LEASES_KEY: &str = "coalesce:leases";
 pub const THROTTLE_PREFIX: &str = "coalesce:throttle:";
 pub const EMITTED_PREFIX: &str = "coalesce:emitted:";
 const ACTIVITY_DIGEST: &str = "activityDigest";
+/// The group-id type segment the ingest script writes for account digests
+/// (`gid = 'activity:' .. owner .. ':…'`). Distinct from the hash's `type`
+/// field, which stores [`ACTIVITY_DIGEST`].
+const ACCOUNT_DIGEST_GROUP_TYPE: &str = "activity";
 /// Exact identities retained per category in one digest. At saturation the
 /// count remains a proven lower bound instead of growing Redis without limit.
 const MAX_ACTIONS_PER_CATEGORY: u64 = 1024;
@@ -920,6 +924,71 @@ pub async fn oldest_due_age_seconds(pool: &RedisPool) -> Result<u64> {
         .first()
         .map(|(_, score)| now.saturating_sub(*score))
         .unwrap_or(0))
+}
+
+/// Deletes an account's like/repost coalescing state.
+///
+/// Part of the account-deletion purge. Removes the recipient's emission window
+/// and throttle bucket, every pending group it owns (with its actor counter,
+/// due and lease membership), and the per-event dispositions that name it as
+/// the recipient.
+///
+/// Deleting a group a flush currently holds is safe: the flush reads the
+/// missing hash, completes as `missing_group` without writing, and the lease
+/// member removed here keeps reconciliation from re-adding anything. Returns
+/// the number of keys and queue memberships removed.
+pub async fn purge_recipient_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
+    let owner = recipient.to_hex();
+    let mut deleted =
+        redis_store::delete_keys_matching(pool, &format!("{EMITTED_PREFIX}{owner}")).await?;
+    deleted +=
+        redis_store::delete_keys_matching(pool, &format!("{THROTTLE_PREFIX}{owner}")).await?;
+
+    // Group ids put the owner in the second segment, right after the type. One
+    // anchored pattern per type keeps the glob from matching a group whose
+    // target's `d` tag merely happens to equal this pubkey: `*` spans `:`, so
+    // only the exact `{type}:{owner}:` prefix is accepted.
+    let mut group_ids: Vec<String> = Vec::new();
+    for group_type in [
+        ACCOUNT_DIGEST_GROUP_TYPE,
+        NotificationType::Like.display_name(),
+        NotificationType::Repost.display_name(),
+    ] {
+        for key in
+            redis_store::scan_keys_matching(pool, &format!("{GROUP_PREFIX}{group_type}:{owner}:*"))
+                .await?
+        {
+            if let Some(group_id) = key.strip_prefix(GROUP_PREFIX) {
+                group_ids.push(group_id.to_string());
+            }
+        }
+    }
+
+    if !group_ids.is_empty() {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for group_id in &group_ids {
+            pipe.del(format!("{GROUP_PREFIX}{group_id}"));
+            pipe.del(format!("{HLL_PREFIX}{group_id}"));
+        }
+        pipe.zrem(DUE_KEY, &group_ids);
+        pipe.zrem(LEASES_KEY, &group_ids);
+        let results: Vec<i64> = pipe
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        deleted += results.iter().sum::<i64>().max(0) as u64;
+    }
+
+    // Dispositions key the event first and the recipient last, so the suffix
+    // glob cannot match another recipient's disposition.
+    deleted += redis_store::delete_keys_matching(pool, &format!("{DISP_PREFIX}*:{owner}")).await?;
+
+    Ok(deleted)
 }
 
 /// Read one group's buffered state plus its distinct-actor count.
@@ -1859,16 +1928,26 @@ mod tests {
     use std::sync::Arc;
 
     async fn test_pool() -> Option<RedisPool> {
-        let base_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        let mut redis_url = url::Url::parse(&base_url).ok()?;
-        // Keep this suite's global indexes out of every other test's keyspace.
-        redis_url.set_path("/15");
-        let pool = redis_store::create_pool(redis_url.as_str(), 3).await.ok()?;
-        let mut conn = pool.get().await.ok()?;
-        let pong: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut *conn).await;
-        drop(conn);
-        pong.ok().map(|_| pool)
+        // One pool for the whole suite: every test holds `test_lock` for its
+        // whole body, so the pool never has more than one user at a time, and
+        // the dedicated database keeps its connections out of every other
+        // test's keyspace. Building it once keeps dozens of sequential
+        // connection setups out of this serialized queue.
+        static POOL: tokio::sync::OnceCell<Option<RedisPool>> = tokio::sync::OnceCell::const_new();
+        POOL.get_or_init(|| async {
+            let base_url =
+                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+            let mut redis_url = url::Url::parse(&base_url).ok()?;
+            // Keep this suite's global indexes out of every other test's keyspace.
+            redis_url.set_path("/15");
+            let pool = redis_store::create_pool(redis_url.as_str(), 3).await.ok()?;
+            let mut conn = pool.get().await.ok()?;
+            let pong: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut *conn).await;
+            drop(conn);
+            pong.ok().map(|_| pool)
+        })
+        .await
+        .clone()
     }
 
     fn test_settings() -> ServiceSettings {
@@ -3002,7 +3081,18 @@ mod tests {
         .await;
         assert!(matches!(second, CoalesceDecision::Buffered { .. }));
 
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // The refill is computed from the bucket's stored timestamp against
+        // the Redis clock, so backdating that timestamp is exactly the state
+        // a waited-out refill interval produces, without sleeping through it.
+        // The margin absorbs client/server clock skew the way the future-dated
+        // timestamps elsewhere in this suite do.
+        set_throttle_state(
+            &pool,
+            &owner,
+            0.0,
+            (Timestamp::now().as_secs() * 1000).saturating_sub(5000),
+        )
+        .await;
 
         let third = ingest_one(
             &pool,
@@ -3137,7 +3227,19 @@ mod tests {
         assert_eq!(claim.group_id, group_id);
 
         // Crash after the claim: the lease expires with the work unfinished.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // The claim script reconciles leases against the Redis clock, so
+        // backdating the lease member's score is exactly the state a
+        // waited-out lease reaches, without sleeping through the second.
+        {
+            let mut conn = pool.get().await.unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(LEASES_KEY)
+                .arg(0)
+                .arg(&group_id)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+        }
         let recovered = claim_due_group(&pool, 30)
             .await
             .unwrap()

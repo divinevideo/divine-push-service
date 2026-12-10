@@ -127,6 +127,9 @@ pub enum DeliveryClass {
     ContactMessage,
 }
 
+/// Per-class key prefixes. Each class owns its own budget and generation
+/// hashes and shares the other class's under the shared hourly/daily caps:
+/// `(own budget, own generations, other budget, other generations)`.
 impl DeliveryClass {
     /// Budget keys for the classes that share the hourly and daily bounds.
     fn budget_prefixes(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
@@ -156,8 +159,11 @@ fn shared_budget_prefixes(
     })
 }
 
-const CONTACT_BUDGET_PREFIX: &str = "delivery_contact_budget";
-const CONTACT_GENERATIONS_PREFIX: &str = "delivery_contact_generations";
+pub(crate) const CONTACT_BUDGET_PREFIX: &str = "delivery_contact_budget";
+/// Also read by the account-purge gate's family probe, so an account whose
+/// only direct state is contact-delivery generations bills the
+/// real-deletion budget rather than the sweep budget.
+pub(crate) const CONTACT_GENERATIONS_PREFIX: &str = "delivery_contact_generations";
 const CONTACT_WINDOW_PREFIX: &str = "delivery_contact_window";
 
 /// Bounds for contact direct messages.
@@ -413,6 +419,58 @@ async fn validate_contact_check(
         .await
         .map_err(ServiceError::Redis)?;
     Ok(allowed && (device.is_none() || crate::preferences::explicit_dm_consent(prefs.as_deref())))
+}
+
+/// Deletes an account's reserved delivery identities and visit generations for
+/// every delivery class, ending its interruption-policy history.
+///
+/// Part of the account-deletion purge. Returns the number of keys removed.
+/// The contact class's guardrails are separate from the shared ones, but its
+/// reservations still name the account as the recipient, so they go with the
+/// rest: the budget and generations pair through their O(1) keys, and the
+/// per-ticket decision windows through a pattern sweep — they are keyed by
+/// each ticket's HMAC pseudonym, so no single key names them, and the
+/// fixed-length hex owner segment keeps the pattern from reaching another
+/// account's windows.
+pub async fn delete_delivery_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
+    let owner = recipient.to_hex();
+    // The nonurgent class's prefixes already name both shared classes: its own
+    // budget and generations plus the direct-message class's, so deleting the
+    // four shared keys clears both. The contact class owns its own pair.
+    let (budget, generations, other_budget, other_generations) =
+        shared_budget_prefixes(DeliveryClass::Nonurgent)?;
+    let mut keys: Vec<String> = [
+        budget,
+        generations,
+        other_budget,
+        other_generations,
+        CONTACT_BUDGET_PREFIX,
+        CONTACT_GENERATIONS_PREFIX,
+    ]
+    .into_iter()
+    .map(|prefix| format!("{prefix}:{owner}"))
+    .collect();
+    keys.extend(
+        crate::redis_store::scan_keys_matching(pool, &format!("{CONTACT_WINDOW_PREFIX}:{owner}:*"))
+            .await?,
+    );
+
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+
+    // One `DEL` over every key is already atomic, so this is a plain command
+    // rather than a pipeline: redis answers an atomic pipeline with the
+    // `EXEC` array even for a single command, which does not convert to a
+    // numeric count.
+    let deleted: i64 = redis::cmd("DEL")
+        .arg(&keys)
+        .query_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
+
+    Ok(deleted.max(0) as u64)
 }
 
 /// Atomically authorize one account interruption. Generation-aware queued work
