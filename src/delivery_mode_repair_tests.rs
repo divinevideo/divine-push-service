@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 
 use nostr_relay_builder::prelude::{LocalRelay, PolicyResult, QueryPolicy, RelayBuilder};
 use tokio::sync::{Notify, Semaphore};
@@ -10,13 +13,14 @@ use crate::redis_store::RedisPool;
 /// all stored preferences, so another test's records would count as its own.
 static DATABASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Records the ids each query asks for, and admits only as many queries as
-/// it has permits for.
+/// Records the ids each query asks for, refuses the first `refuse` queries,
+/// and admits only as many queries as it has permits for.
 #[derive(Debug)]
 struct Watch {
     asked: Arc<Mutex<Vec<EventId>>>,
     entered: Arc<Notify>,
     permits: Arc<Semaphore>,
+    refuse: Arc<AtomicUsize>,
 }
 
 impl QueryPolicy for Watch {
@@ -30,6 +34,13 @@ impl QueryPolicy for Watch {
                 self.asked.lock().unwrap().extend(ids.iter().copied());
             }
             self.entered.notify_one();
+            if self
+                .refuse
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return PolicyResult::Reject("rate-limited: slow down".into());
+            }
             self.permits.acquire().await.unwrap().forget();
             PolicyResult::Accept
         })
@@ -40,10 +51,11 @@ struct Rig {
     relay: LocalRelay,
     publisher: Client,
     service: Keys,
-    state: AppState,
+    state: Arc<AppState>,
     asked: Arc<Mutex<Vec<EventId>>>,
     entered: Arc<Notify>,
     permits: Arc<Semaphore>,
+    refuse: Arc<AtomicUsize>,
 }
 
 impl Rig {
@@ -51,6 +63,7 @@ impl Rig {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let permits = Arc::new(Semaphore::new(permits));
+        let refuse = Arc::new(AtomicUsize::new(0));
         let relay = LocalRelay::new(
             RelayBuilder::default()
                 .rate_limit(nostr_relay_builder::prelude::RateLimit {
@@ -61,6 +74,7 @@ impl Rig {
                     asked: asked.clone(),
                     entered: entered.clone(),
                     permits: permits.clone(),
+                    refuse: refuse.clone(),
                 }),
         );
         relay.run().await.unwrap();
@@ -85,7 +99,7 @@ impl Rig {
             .unwrap();
         let mut settings = crate::config::Settings::new().unwrap();
         settings.nostr.relay_url = url.clone();
-        let state = AppState {
+        let state = Arc::new(AppState {
             settings,
             redis_pool: pool,
             fcm_client: Arc::new(crate::fcm_sender::FcmClient::new_with_impl(Box::new(
@@ -96,7 +110,7 @@ impl Rig {
             nostr_client: Arc::new(connect().await),
             profile_client: Arc::new(Client::default()),
             mention_parser_service: None,
-        };
+        });
         let rig = Self {
             relay,
             publisher,
@@ -105,6 +119,7 @@ impl Rig {
             asked,
             entered,
             permits,
+            refuse,
         };
         rig.redis::<()>(&["FLUSHDB"]).await;
         rig
@@ -452,5 +467,96 @@ async fn a_newer_choice_an_older_version_stores_during_the_repair_stands() {
             .unwrap(),
         DeliveryMode::Instant
     );
+    rig.relay.shutdown();
+}
+
+#[tokio::test]
+async fn a_relay_that_refuses_the_query_is_a_failure_not_a_loss() {
+    let _db = DATABASE.lock().await;
+    let rig = Rig::new(usize::MAX >> 4).await;
+    let owner = Keys::generate();
+    let choice = rig.publish(&owner, "summarized", days_ago(30)).await;
+    rig.store_as_an_older_version(&choice).await;
+    rig.refuse.store(1, Ordering::SeqCst);
+
+    let outcome = repair(&rig.state, BATCH, &CancellationToken::new()).await;
+
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(
+        rig.stored(&owner).await.as_deref(),
+        Some(r#"{"kinds":[7]}"#)
+    );
+    rig.relay.shutdown();
+}
+
+#[tokio::test]
+async fn a_relay_that_never_finishes_its_answer_is_a_failure_not_a_loss() {
+    let _db = DATABASE.lock().await;
+    let rig = Rig::new(0).await;
+    let owner = Keys::generate();
+    let choice = rig.publish(&owner, "summarized", days_ago(30)).await;
+    rig.store_as_an_older_version(&choice).await;
+
+    let cancel = CancellationToken::new();
+    let repairing = tokio::spawn({
+        let state = rig.state.clone();
+        let cancel = cancel.clone();
+        async move { repair(&state, BATCH, &cancel).await }
+    });
+    rig.entered.notified().await;
+    tokio::time::pause();
+    tokio::time::advance(FETCH_DEADLINE + Duration::from_secs(1)).await;
+    let outcome = repairing.await.unwrap();
+    tokio::time::resume();
+
+    assert!(outcome.is_err(), "{outcome:?}");
+    rig.permits.add_permits(usize::MAX >> 4);
+    rig.relay.shutdown();
+}
+
+#[tokio::test]
+async fn refused_records_are_retried_on_the_backoff() {
+    let _db = DATABASE.lock().await;
+    let rig = Rig::new(usize::MAX >> 4).await;
+    let owner = Keys::generate();
+    let choice = rig.publish(&owner, "summarized", days_ago(30)).await;
+    rig.store_as_an_older_version(&choice).await;
+    rig.refuse.store(2, Ordering::SeqCst);
+
+    let outcome = run_with(
+        rig.state.clone(),
+        CancellationToken::new(),
+        Duration::from_millis(10),
+    )
+    .await;
+
+    assert_eq!(outcome.unwrap().repaired, 1);
+    assert_eq!(rig.asked().len(), 3);
+    assert_eq!(
+        rig.stored(&owner).await.as_deref(),
+        Some(r#"{"kinds":[7],"deliveryMode":"summarized"}"#)
+    );
+    rig.relay.shutdown();
+}
+
+#[tokio::test]
+async fn records_the_relay_lacks_are_retried_a_few_times_then_left() {
+    let _db = DATABASE.lock().await;
+    let rig = Rig::new(usize::MAX >> 4).await;
+    let lost = EventBuilder::new(Kind::from(3083), "x")
+        .custom_created_at(Timestamp::from(days_ago(90)))
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    rig.store_as_an_older_version(&lost).await;
+
+    let outcome = run_with(
+        rig.state.clone(),
+        CancellationToken::new(),
+        Duration::from_millis(10),
+    )
+    .await;
+
+    assert_eq!(outcome.unwrap().missing, 1);
+    assert_eq!(rig.asked().len(), ATTEMPTS, "bounded, not forever");
     rig.relay.shutdown();
 }

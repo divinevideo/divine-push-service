@@ -25,50 +25,86 @@ mod tests;
 const BATCH: usize = 100;
 /// Keys per SCAN step, so Redis is never held for the whole keyspace.
 const SCAN_COUNT: usize = 500;
+/// How long one batch's relay query may take.
+const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+/// Passes per start: the first and its retries.
+const ATTEMPTS: usize = 6;
 
 /// What one pass did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Repair {
     pub repaired: usize,
-    /// The relay no longer had the event, or it could not be read. The record
-    /// stays as it is and is looked up again at the next start.
+    /// The relay answered without the event, or it could not be read. The
+    /// record stays as it is and is looked up again on a retry or next start.
     pub missing: usize,
     /// The record changed before the write, so the newer state stands.
     pub superseded: usize,
 }
 
-/// Repeat [`repair`] until a pass completes. A failed pass is retried after
-/// 30 seconds, then after a wait that doubles up to an hour.
+/// Run [`repair`] at start. A pass that fails, or that leaves records whose
+/// event the relay did not return, runs again after 30 seconds, then after a
+/// wait that doubles, for [`ATTEMPTS`] passes in all. Only records still
+/// missing their mode are fetched again.
 pub(crate) async fn run(state: Arc<AppState>, cancel: CancellationToken) {
+    let _ = run_with(state, cancel, Duration::from_secs(30)).await;
+}
+
+async fn run_with(
+    state: Arc<AppState>,
+    cancel: CancellationToken,
+    first_retry: Duration,
+) -> Result<Repair, &'static str> {
     // Without the service key no stored choice can be read, so there is
     // nothing to repair.
     if state.crypto_service.is_none() {
-        return;
+        return Ok(Repair::default());
     }
-    let mut retry = Duration::from_secs(30);
-    loop {
+    let mut retry = first_retry;
+    let mut repaired = 0;
+    for attempt in 1..=ATTEMPTS {
+        let last = attempt == ATTEMPTS;
         match repair(&state, BATCH, &cancel).await {
-            Ok(outcome) => {
-                if outcome != Repair::default() {
-                    tracing::info!(
+            Ok(mut outcome) => {
+                repaired += outcome.repaired;
+                outcome.repaired = repaired;
+                if outcome.missing == 0 {
+                    if outcome != Repair::default() {
+                        tracing::info!(
+                            repaired = outcome.repaired,
+                            superseded = outcome.superseded,
+                            "Filled in stored delivery modes"
+                        );
+                    }
+                    return Ok(outcome);
+                }
+                if last {
+                    tracing::warn!(
                         repaired = outcome.repaired,
                         missing = outcome.missing,
-                        superseded = outcome.superseded,
-                        "Filled in stored delivery modes"
+                        "Stored delivery modes left unfilled: the relay did not return their events"
                     );
+                    return Ok(outcome);
                 }
-                return;
             }
-            Err(_) if cancel.is_cancelled() => return,
+            Err(reason) if cancel.is_cancelled() => return Err(reason),
+            Err(reason) if last => {
+                tracing::warn!(
+                    reason,
+                    repaired,
+                    "Delivery mode repair stopped until the next start"
+                );
+                return Err(reason);
+            }
             Err(reason) => tracing::warn!(reason, "Delivery mode repair incomplete; retrying"),
         }
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return,
+            _ = cancel.cancelled() => return Err("cancelled"),
             _ = tokio::time::sleep(retry) => {}
         }
         retry = (retry * 2).min(Duration::from_secs(3600));
     }
+    unreachable!("the last attempt returns")
 }
 
 /// A record without a mode, as read, and the event its stamp names.
@@ -178,14 +214,13 @@ async fn repair_batch(
         .ids(batch.iter().map(|candidate| candidate.event))
         .authors(batch.iter().map(|candidate| candidate.owner))
         .limit(batch.len());
-    let events = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err("cancelled"),
-        events = state.nostr_client.fetch_events(filter, Duration::from_secs(30)) => {
-            events.map_err(|_| "relay_unavailable")?
-        }
-    };
-    let events: HashMap<EventId, Event> = events
+    let relay = state
+        .nostr_client
+        .relay(state.settings.nostr.relay_url.as_str())
+        .await
+        .map_err(|_| "relay_unavailable")?;
+    let events: HashMap<EventId, Event> = fetch(&relay, filter, batch.len(), cancel)
+        .await?
         .into_iter()
         .filter(|event| event.verify().is_ok())
         .map(|event| (event.id, event))
@@ -222,6 +257,71 @@ async fn repair_batch(
         }
     }
     Ok(())
+}
+
+/// The events `filter` matches, once the relay says it has sent them all.
+/// Without that end-of-stored-events, a short answer can't tell events the
+/// relay lacks from a relay that refused, stalled or dropped the query, so
+/// those are failures, not losses.
+async fn fetch(
+    relay: &Relay,
+    filter: Filter,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<Event>, &'static str> {
+    let id = SubscriptionId::generate();
+    let mut notifications = relay.notifications();
+    let opts = SubscribeOptions::default().close_on(Some(
+        SubscribeAutoCloseOptions::default().timeout(Some(FETCH_DEADLINE)),
+    ));
+    if !matches!(
+        tokio::time::timeout(
+            FETCH_DEADLINE,
+            relay.subscribe_with_id(id.clone(), filter, opts)
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        return Err("relay_unavailable");
+    }
+    let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+    let mut events = Vec::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break Err("cancelled"),
+            _ = tokio::time::sleep_until(deadline) => break Err("relay_timeout"),
+            notification = notifications.recv() => match notification {
+                Ok(RelayNotification::Message { message: RelayMessage::Event { subscription_id, event } })
+                    if subscription_id.as_ref() == &id =>
+                {
+                    if events.len() == limit {
+                        break Err("relay_answer_too_long");
+                    }
+                    events.push(event.into_owned());
+                }
+                Ok(RelayNotification::Message { message: RelayMessage::EndOfStoredEvents(subscription_id) })
+                    if subscription_id.as_ref() == &id =>
+                {
+                    break Ok(events);
+                }
+                Ok(RelayNotification::Message { message: RelayMessage::Closed { subscription_id, .. } })
+                    if subscription_id.as_ref() == &id =>
+                {
+                    break Err("relay_refused");
+                }
+                Ok(RelayNotification::RelayStatus { status }) if status != RelayStatus::Connected => {
+                    break Err("relay_unavailable");
+                }
+                Ok(RelayNotification::AuthenticationFailed | RelayNotification::Shutdown) | Err(_) => {
+                    break Err("relay_unavailable");
+                }
+                _ => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), relay.unsubscribe(&id)).await;
+    result
 }
 
 /// Write `repaired` only while the record and its stamp are still the ones
