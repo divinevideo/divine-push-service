@@ -9748,6 +9748,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_instant_like_without_a_post_is_never_pushed() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner = Keys::generate().public_key();
+        let token = format!("instant-like-no-post-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        // Zero, the default, drops these likes in either mode.
+        state.settings.service.coalesce_immediate_limit = 2;
+        let event = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::public_key(owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &state,
+            &event,
+            &owner,
+            NotificationType::Like,
+            &LazyEventCopy::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(mock.get_sent_messages().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_refused_push_never_looks_up_the_sender() {
         let pool = test_redis_pool().await.expect("Redis required");
         for refusal in ["hourly cap", "app in the foreground"] {
