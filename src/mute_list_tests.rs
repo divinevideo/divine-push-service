@@ -85,6 +85,7 @@ impl Rig {
             _queues: queues,
         };
         rig.register(&rig.me).await;
+        rig.choose(preferences::DeliveryMode::Summarized).await;
         for (keys, name) in [(&rig.muted, "Muted"), (&rig.friend, "Friend")] {
             let hex = keys.public_key().to_hex();
             let profile = serde_json::json!({"pubkey": hex, "name": name, "display_name": null});
@@ -92,6 +93,19 @@ impl Rig {
                 .await;
         }
         rig
+    }
+
+    async fn choose(&self, delivery_mode: preferences::DeliveryMode) {
+        preferences::set_user_preferences(
+            &self.state.redis_pool,
+            &self.me.public_key().to_hex(),
+            &UserPreferences {
+                delivery_mode,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     }
 
     /// A device whose local time is around noon, so quiet hours never apply.
@@ -1427,4 +1441,44 @@ async fn lists_load_from_a_relay_at_startup_and_live_without_being_logged() {
             assert!(!line.contains(&person.public_key().to_hex()), "{line}");
         }
     }
+}
+
+#[tokio::test]
+async fn instant_delivery_sends_nothing_a_muted_person_does() {
+    let rig = Rig::new().await;
+    rig.choose(preferences::DeliveryMode::Instant).await;
+    rig.receive(vec![mute_list(&rig.me, &[&rig.muted], 60)])
+        .await;
+    for (action, _, events) in rig.actions(&rig.muted) {
+        rig.receive(events).await;
+        rig.run_queued_pages().await;
+        assert_eq!(rig.pushes(), vec![], "{action}");
+    }
+    for kind in [7, 16] {
+        let before = rig.pushes().len();
+        rig.receive(vec![rig.reaction(&rig.friend, kind)]).await;
+        let pushes = rig.pushes();
+        assert_eq!(pushes.len(), before + 1, "kind {kind}: {pushes:?}");
+    }
+}
+
+#[tokio::test]
+async fn instant_delivery_keeps_the_hourly_cap_for_everyone_else() {
+    let rig = Rig::new().await;
+    rig.choose(preferences::DeliveryMode::Instant).await;
+    rig.receive(vec![mute_list(&rig.me, &[&rig.muted], 60)])
+        .await;
+    for _ in 0..8 {
+        rig.receive(vec![
+            rig.reaction(&rig.muted, 7),
+            rig.reaction(&rig.muted, 16),
+            rig.comment(&rig.muted),
+        ])
+        .await;
+    }
+    assert_eq!(rig.pushes(), vec![]);
+    let comments: Vec<Event> = (0..6).map(|_| rig.comment(&rig.friend)).collect();
+    rig.receive(comments.clone()).await;
+
+    assert_eq!(rig.pushes().len(), 5, "five an hour, all from the friend");
 }
