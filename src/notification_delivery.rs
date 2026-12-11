@@ -64,13 +64,13 @@ pub async fn social_tokens(
     recipient: &PublicKey,
     settings: &DeliverySettings,
 ) -> Result<Vec<String>> {
-    let now = chrono::Utc::now().timestamp();
-    let devices = redis_store::get_tokens_with_timezone_offsets(pool, recipient).await?;
     if crate::preferences::get_delivery_mode(pool, &recipient.to_hex()).await?
         == crate::preferences::DeliveryMode::Instant
     {
-        return Ok(devices.into_iter().map(|(token, _)| token).collect());
+        return redis_store::get_tokens_for_pubkey(pool, recipient).await;
     }
+    let now = chrono::Utc::now().timestamp();
+    let devices = redis_store::get_tokens_with_timezone_offsets(pool, recipient).await?;
     let mut tokens = Vec::new();
     for (token, offset) in devices {
         if offset.is_none() {
