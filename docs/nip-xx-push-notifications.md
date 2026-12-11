@@ -411,7 +411,9 @@ Requirements:
   notification, services MUST deduplicate delivery per recipient and video.
 - Series notifications are author notifications: the same per-(subscriber,
   author) rate limit, the same preference category, and the same per-recipient
-  deduplication across NIP-33 edits apply, keyed by the video's author.
+  deduplication across NIP-33 edits apply, keyed by the video's author. In this
+  service that rate limit does not stop an episode of a subscribed series for an
+  account in Instant delivery (kind 3083 `deliveryMode`).
 
 Series subscriptions are as public as author subscriptions. Clients SHOULD say
 so rather than implying a series bell is private.
