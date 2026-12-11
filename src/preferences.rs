@@ -9,11 +9,41 @@ use crate::config::DefaultPreferences;
 use crate::error::{Result, ServiceError};
 use crate::redis_store::RedisPool;
 
+/// How a person wants their pushes delivered, chosen in the app's
+/// notification settings and carried in kind 3083 as `deliveryMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryMode {
+    /// A push as soon as its event happens: no gap between pushes, no
+    /// per-absence allowance, no quiet hours, and no like/repost coalescing.
+    /// The default for every account that has not chosen otherwise.
+    #[default]
+    Instant,
+    /// The visit-based interruption policy in `docs/notification-delivery.md`.
+    Summarized,
+}
+
+impl DeliveryMode {
+    /// Reads a mode from a 3083 payload leniently: anything but
+    /// `"summarized"` is Instant, so an unknown value from a newer client
+    /// cannot discard the rest of the snapshot.
+    pub fn from_wire(value: Option<&str>) -> Self {
+        match value {
+            Some("summarized") => Self::Summarized,
+            _ => Self::Instant,
+        }
+    }
+}
+
 /// User notification preferences - list of kinds to receive notifications for
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserPreferences {
     /// Event kinds the user wants to receive notifications for
     pub kinds: Vec<u16>,
+    /// The person's delivery choice. Preferences stored before the choice
+    /// existed have none and read as [`DeliveryMode::Instant`].
+    #[serde(default, rename = "deliveryMode")]
+    pub delivery_mode: DeliveryMode,
 }
 
 impl Default for UserPreferences {
@@ -27,6 +57,7 @@ impl Default for UserPreferences {
                 30023, // Long-form content
                 34236, // Videos from subscribed creators (new-post "bells")
             ],
+            delivery_mode: DeliveryMode::Instant,
         }
     }
 }
@@ -35,6 +66,7 @@ impl From<&DefaultPreferences> for UserPreferences {
     fn from(defaults: &DefaultPreferences) -> Self {
         Self {
             kinds: defaults.kinds.clone(),
+            delivery_mode: DeliveryMode::Instant,
         }
     }
 }
@@ -488,6 +520,36 @@ pub async fn get_user_preferences(
     }
 }
 
+/// The account's delivery choice, read from its stored preferences.
+///
+/// Instant when nothing is stored, when the stored preferences predate the
+/// choice, and when they cannot be parsed, matching how
+/// [`get_user_preferences`] falls back to defaults.
+pub async fn get_delivery_mode(pool: &RedisPool, pubkey: &str) -> Result<DeliveryMode> {
+    use redis::AsyncCommands;
+
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default, rename = "deliveryMode")]
+        delivery_mode: Option<String>,
+    }
+
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {}", e)))?;
+    let stored: Option<String> = conn
+        .get(build_preferences_key(pubkey))
+        .await
+        .map_err(ServiceError::Redis)?;
+    Ok(DeliveryMode::from_wire(
+        stored
+            .and_then(|json| serde_json::from_str::<Stored>(&json).ok())
+            .and_then(|stored| stored.delivery_mode)
+            .as_deref(),
+    ))
+}
+
 /// Set user preferences in Redis
 pub async fn set_user_preferences(
     pool: &RedisPool,
@@ -652,7 +714,10 @@ mod tests {
         assert!(NotificationType::DirectMessage.is_enabled(&prefs));
 
         // Only kind 7 enabled
-        let prefs = UserPreferences { kinds: vec![7] };
+        let prefs = UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
         assert!(NotificationType::Like.is_enabled(&prefs));
         assert!(!NotificationType::Comment.is_enabled(&prefs));
         assert!(!NotificationType::Mention.is_enabled(&prefs));
@@ -662,11 +727,17 @@ mod tests {
     #[test]
     fn test_comment_and_mention_share_kind() {
         // Both Comment and Mention are kind 1, so enabling/disabling kind 1 affects both
-        let prefs_with_1 = UserPreferences { kinds: vec![1, 7] };
+        let prefs_with_1 = UserPreferences {
+            kinds: vec![1, 7],
+            ..Default::default()
+        };
         assert!(NotificationType::Comment.is_enabled(&prefs_with_1));
         assert!(NotificationType::Mention.is_enabled(&prefs_with_1));
 
-        let prefs_without_1 = UserPreferences { kinds: vec![7, 16] };
+        let prefs_without_1 = UserPreferences {
+            kinds: vec![7, 16],
+            ..Default::default()
+        };
         assert!(!NotificationType::Comment.is_enabled(&prefs_without_1));
         assert!(!NotificationType::Mention.is_enabled(&prefs_without_1));
     }
@@ -678,9 +749,13 @@ mod tests {
 
     #[test]
     fn test_direct_message_preference_uses_gift_wrap_kind() {
-        let enabled = UserPreferences { kinds: vec![1059] };
+        let enabled = UserPreferences {
+            kinds: vec![1059],
+            ..Default::default()
+        };
         let disabled = UserPreferences {
             kinds: vec![1, 7, 16],
+            ..Default::default()
         };
 
         assert!(NotificationType::DirectMessage.is_enabled(&enabled));
@@ -701,6 +776,7 @@ mod tests {
     fn test_new_post_disabled_when_prefs_omit_video_kind() {
         let prefs = UserPreferences {
             kinds: vec![1, 7, 16, 30023],
+            ..Default::default()
         };
         assert!(!NotificationType::NewPost.is_enabled(&prefs));
     }
@@ -715,11 +791,17 @@ mod tests {
     fn test_new_post_and_mention_toggle_independently() {
         // Mention is kind 1, NewPost is 34236, so a user can mute new-post
         // pushes without muting video mentions.
-        let only_mentions = UserPreferences { kinds: vec![1] };
+        let only_mentions = UserPreferences {
+            kinds: vec![1],
+            ..Default::default()
+        };
         assert!(NotificationType::Mention.is_enabled(&only_mentions));
         assert!(!NotificationType::NewPost.is_enabled(&only_mentions));
 
-        let only_new_posts = UserPreferences { kinds: vec![34236] };
+        let only_new_posts = UserPreferences {
+            kinds: vec![34236],
+            ..Default::default()
+        };
         assert!(!NotificationType::Mention.is_enabled(&only_new_posts));
         assert!(NotificationType::NewPost.is_enabled(&only_new_posts));
     }
@@ -734,6 +816,7 @@ mod tests {
     fn test_is_kind_enabled() {
         let prefs = UserPreferences {
             kinds: vec![1, 7, 30023],
+            ..Default::default()
         };
         assert!(prefs.is_kind_enabled(1));
         assert!(prefs.is_kind_enabled(7));
@@ -746,6 +829,7 @@ mod tests {
     fn test_serialization_roundtrip() {
         let prefs = UserPreferences {
             kinds: vec![1, 7, 16],
+            ..Default::default()
         };
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: UserPreferences = serde_json::from_str(&json).unwrap();

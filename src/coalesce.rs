@@ -2651,7 +2651,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &state.redis_pool,
             &owner.to_hex(),
-            &preferences::UserPreferences { kinds: vec![16] },
+            &preferences::UserPreferences {
+                kinds: vec![16],
+                ..Default::default()
+            },
             false,
         )
         .await
@@ -2691,7 +2694,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &state.redis_pool,
             &owner.to_hex(),
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             false,
         )
         .await
@@ -2719,7 +2725,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &state.redis_pool,
             &owner.to_hex(),
-            &preferences::UserPreferences { kinds: vec![] },
+            &preferences::UserPreferences {
+                kinds: vec![],
+                ..Default::default()
+            },
             false,
         )
         .await
@@ -2851,6 +2860,18 @@ mod tests {
         settings.service.allowed_pubkeys.clear();
         settings.service.coalesce_immediate_limit = 0;
         let owner = Keys::generate().public_key();
+        // Account digests belong to Summarized delivery; Instant recipients
+        // are never coalesced and skip the cooldown these tests cover.
+        crate::preferences::set_user_preferences(
+            &pool,
+            &owner.to_hex(),
+            &crate::preferences::UserPreferences {
+                delivery_mode: crate::preferences::DeliveryMode::Summarized,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let actor = random_actor();
         let target = CoalesceTarget::event("6".repeat(64));
         let CoalesceDecision::Buffered { group_id } = ingest_one(

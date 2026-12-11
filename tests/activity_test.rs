@@ -3,6 +3,7 @@ use divine_push_service::{
     notification_delivery::{
         reserve_budget_for_generation, validate_reservation, BudgetDecision, DeliverySettings,
     },
+    preferences::{self, DeliveryMode, UserPreferences},
     redis_store::{self, RedisPool},
 };
 use nostr_sdk::{Keys, PublicKey};
@@ -16,8 +17,20 @@ async fn setup_unregistered() -> (RedisPool, PublicKey) {
     )
 }
 
+/// A registered recipient in Summarized mode, the visit-based interruption
+/// policy this file covers. Instant mode bypasses the allowance and the gap.
 async fn setup() -> (RedisPool, PublicKey) {
     let (pool, owner) = setup_unregistered().await;
+    preferences::set_user_preferences(
+        &pool,
+        &owner.to_hex(),
+        &UserPreferences {
+            delivery_mode: DeliveryMode::Summarized,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     redis_store::add_or_update_token(
         &pool,
         &owner,
@@ -1034,50 +1047,76 @@ async fn direct_message_reservations_keep_presence_and_visit_fences() {
     );
 }
 
-#[tokio::test]
-async fn direct_messages_share_hourly_and_daily_bounds_with_nonurgent_pushes() {
+async fn reserve_dm(
+    pool: &RedisPool,
+    owner: &PublicKey,
+    identity: &str,
+    settings: &DeliverySettings,
+) -> BudgetDecision {
     use divine_push_service::notification_delivery::{reserve_budget_for_class, DeliveryClass};
-    let (pool, owner) = setup().await;
+    reserve_budget_for_class(
+        pool,
+        owner,
+        identity,
+        settings,
+        Some(0),
+        DeliveryClass::DirectMessage,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn moderation_notices_keep_their_own_hourly_and_daily_bounds() {
+    let (pool, owner) = setup_unregistered().await;
+    preferences::set_user_preferences(
+        &pool,
+        &owner.to_hex(),
+        &UserPreferences {
+            delivery_mode: DeliveryMode::Instant,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let settings = DeliverySettings {
         hourly_cap: 2,
         daily_cap: 3,
         ..Default::default()
     };
+    // An Instant recipient: social pushes skip the gap and fill the hour.
+    for id in ["social:1", "social:2"] {
+        assert_eq!(
+            spend(&pool, &owner, id, 0, &settings).await,
+            BudgetDecision::Allowed
+        );
+    }
     assert_eq!(
-        spend(&pool, &owner, "social", 0, &settings).await,
-        BudgetDecision::Allowed
-    );
-    assert_eq!(
-        reserve_budget_for_class(
-            &pool,
-            &owner,
-            "dm:first",
-            &settings,
-            Some(0),
-            DeliveryClass::DirectMessage
-        )
-        .await
-        .unwrap(),
-        BudgetDecision::Allowed
-    );
-    assert_eq!(
-        reserve_budget_for_class(
-            &pool,
-            &owner,
-            "dm:second",
-            &settings,
-            Some(0),
-            DeliveryClass::DirectMessage
-        )
-        .await
-        .unwrap(),
+        spend(&pool, &owner, "social:3", 0, &settings).await,
         BudgetDecision::Capped
     );
+    assert_eq!(
+        reserve_dm(&pool, &owner, "dm:first", &settings).await,
+        BudgetDecision::Allowed,
+        "social pushes cannot use up the moderation budget"
+    );
+    assert_eq!(
+        reserve_dm(&pool, &owner, "dm:second", &settings).await,
+        BudgetDecision::Allowed
+    );
+    assert_eq!(
+        reserve_dm(&pool, &owner, "dm:third", &settings).await,
+        BudgetDecision::Capped,
+        "moderation notices keep an hourly cap of their own"
+    );
+
     let mut conn = pool.get().await.unwrap();
     let now: (u64, u64) = redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
     for (key, id) in [
-        ("delivery_budget", "social"),
+        ("delivery_budget", "social:1"),
+        ("delivery_budget", "social:2"),
         ("delivery_dm_budget", "dm:first"),
+        ("delivery_dm_budget", "dm:second"),
     ] {
         redis::cmd("ZADD")
             .arg(format!("{key}:{}", owner.to_hex()))
@@ -1089,34 +1128,22 @@ async fn direct_messages_share_hourly_and_daily_bounds_with_nonurgent_pushes() {
     }
     drop(conn);
     assert_eq!(
-        reserve_budget_for_class(
-            &pool,
-            &owner,
-            "dm:second",
-            &settings,
-            Some(0),
-            DeliveryClass::DirectMessage
-        )
-        .await
-        .unwrap(),
+        reserve_dm(&pool, &owner, "dm:third", &settings).await,
         BudgetDecision::Allowed
     );
     assert_eq!(
-        reserve_budget_for_class(
-            &pool,
-            &owner,
-            "dm:third",
-            &settings,
-            Some(0),
-            DeliveryClass::DirectMessage
-        )
-        .await
-        .unwrap(),
-        BudgetDecision::Capped
+        reserve_dm(&pool, &owner, "dm:fourth", &settings).await,
+        BudgetDecision::Capped,
+        "moderation notices keep a daily cap of their own"
+    );
+    assert_eq!(
+        spend(&pool, &owner, "social:3", 0, &settings).await,
+        BudgetDecision::Allowed,
+        "moderation notices do not count against the social caps"
     );
 }
 
-async fn dm_retry_outside_a_full_shared_hour() -> (RedisPool, PublicKey, DeliverySettings) {
+async fn dm_retry_outside_a_full_dm_hour() -> (RedisPool, PublicKey, DeliverySettings) {
     use divine_push_service::notification_delivery::{reserve_budget_for_class, DeliveryClass};
     let (pool, owner) = setup().await;
     let settings = DeliverySettings::default();
@@ -1143,11 +1170,7 @@ async fn dm_retry_outside_a_full_shared_hour() -> (RedisPool, PublicKey, Deliver
         .await
         .unwrap();
     drop(conn);
-    assert_eq!(
-        spend(&pool, &owner, "current-social", 0, &settings).await,
-        BudgetDecision::Allowed
-    );
-    for i in 0..4 {
+    for i in 0..5 {
         assert_eq!(
             reserve_budget_for_class(
                 &pool,
@@ -1180,7 +1203,7 @@ async fn free_one_dm_hour_slot(pool: &RedisPool, owner: &PublicKey) {
 #[tokio::test]
 async fn dm_reservation_retry_cannot_reenter_a_full_hour() {
     use divine_push_service::notification_delivery::{reserve_budget_for_class, DeliveryClass};
-    let (pool, owner, settings) = dm_retry_outside_a_full_shared_hour().await;
+    let (pool, owner, settings) = dm_retry_outside_a_full_dm_hour().await;
     assert_eq!(
         reserve_budget_for_class(
             &pool,
@@ -1218,7 +1241,7 @@ async fn dm_provider_preflight_cannot_reenter_a_full_hour() {
     use divine_push_service::notification_delivery::{
         validate_reservation_for_class, DeliveryClass,
     };
-    let (pool, owner, settings) = dm_retry_outside_a_full_shared_hour().await;
+    let (pool, owner, settings) = dm_retry_outside_a_full_dm_hour().await;
     assert!(!validate_reservation_for_class(
         &pool,
         &owner,

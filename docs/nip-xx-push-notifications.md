@@ -87,10 +87,12 @@ stays in the push service and is removed with the device registration.
 - `p` and `app` MUST be present. `expiration` MAY be present.
 - `content` MUST be NIP-44 ciphertext; services MUST reject plaintext.
 - This service does not use `expiration` to accept, reject, or remove a token.
-- Timezone data is optional for registration, but this service sends no social,
-  direct-message, or campaign push to a device that provided no valid
-  `timezone` (IANA name) or `timezoneOffsetMinutes`. Such a token stays registered and
-  receives nothing until the client registers again with timezone data.
+- Timezone data is optional for registration. This service sends no campaign
+  push to a device that provided no valid `timezone` (IANA name) or
+  `timezoneOffsetMinutes`, and no social or direct-message push either when the
+  account chose Summarized delivery (kind 3083 `deliveryMode`). Such a token
+  stays registered and receives those pushes once the client registers again
+  with timezone data.
 
 #### Live Activity registration (iOS, optional)
 
@@ -227,6 +229,17 @@ An empty `kinds` array disables all notifications. Services SHOULD define sensib
 `campaignsEnabled` is an independent, explicit opt-in for engagement campaign
 pushes. Missing values read as `false`; the event-kind list never implies
 campaign consent.
+
+`deliveryMode` is the person's delivery choice: `"instant"` or
+`"summarized"`. It belongs to the same group as `kinds`: it applies only when
+`kinds` is present, and a payload carrying `kinds` without it, or with any
+other value, reads as `"instant"`. In this service Instant pushes each
+notification when it happens; Summarized applies the visit-based interruption
+limits described in `notification-delivery.md`.
+
+```json
+{ "kinds": [1, 7, 16], "campaignsEnabled": false, "deliveryMode": "summarized" }
+```
 
 A service MAY gate direct-message alerts on per-contact push tickets. In this
 service the content then also carries two lists of ticket hashes, each the
