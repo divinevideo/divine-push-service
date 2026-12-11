@@ -259,7 +259,10 @@ impl NostrListener {
         self.process_historical_events(&event_tx, &service_pubkey, &token)
             .await?;
 
-        // Subscribe to live events
+        // The relay can start answering the first REQ before the second
+        // subscription is queued. Receive from the pool before either REQ
+        // so the initial batch, including mute-list updates, is not lost.
+        let notifications = self.state.nostr_client.notifications();
         if !self
             .subscribe_to_live_events(&token, live_subscription_since())
             .await?
@@ -268,7 +271,7 @@ impl NostrListener {
         }
 
         // Main event loop
-        self.process_live_events(event_tx, service_pubkey, token)
+        self.process_live_events(notifications, event_tx, service_pubkey, token)
             .await?;
 
         info!("Nostr listener shutting down.");
@@ -854,12 +857,11 @@ impl NostrListener {
 
     async fn process_live_events(
         &self,
+        notifications: broadcast::Receiver<RelayPoolNotification>,
         event_tx: Sender<(Box<Event>, EventContext)>,
         service_pubkey: PublicKey,
         token: CancellationToken,
     ) -> Result<()> {
-        let notifications = self.state.nostr_client.notifications();
-
         info!("Processing live events...");
 
         let replay_cancel = token.child_token();
