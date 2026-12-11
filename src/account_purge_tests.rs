@@ -162,6 +162,8 @@ fn owner_keys(pubkey: &PublicKey) -> Vec<String> {
         format!("notify_subs_ts:{hex}"),
         format!("notify_watchers:{hex}"),
         format!("notify_series_subs:{hex}"),
+        format!("mute_list:{hex}"),
+        format!("mute_list_ts:{hex}"),
         format!("coalesce:emitted:{hex}"),
         format!("coalesce:throttle:{hex}"),
         format!("account_purge:inprogress:{hex}"),
@@ -250,6 +252,16 @@ async fn seed_account(
             format!("notify_series_watchers:30005:{hex}:d-own"),
             watcher.to_hex(),
         )
+        // The account's own mute list, and another account's that names it.
+        .sadd(
+            format!("mute_list:{hex}"),
+            crate::mute_list::actor_hash(&creator.to_hex()),
+        )
+        .set(format!("mute_list_ts:{hex}"), "1:abc")
+        .sadd(
+            format!("mute_list:{}", watcher.to_hex()),
+            crate::mute_list::actor_hash(&hex),
+        )
         .zadd(format!("coalesce:emitted:{hex}"), "e-1", now_secs())
         .hset(format!("coalesce:throttle:{hex}"), "tokens", "1")
         .hset(format!("coalesce:g:{group_id}"), "owner", &hex)
@@ -317,6 +329,7 @@ async fn seed_account(
         creator.to_hex()
     ));
     keys.push(format!("notify_series_watchers:30005:{hex}:d-own"));
+    keys.push(format!("mute_list:{}", watcher.to_hex()));
     keys.push(format!("coalesce:g:{group_id}"));
     keys.push(format!("coalesce:hll:{group_id}"));
     keys.push(format!("coalesce:disp:{event_id_hex}:{hex}"));
@@ -545,6 +558,8 @@ async fn purge_removes_every_account_scoped_family() {
         format!("notify_series_subs:{hex}"),
         format!("notify_series_watchers:30005:{hex}:d-own"),
         format!("notify_rate:{hex}:{}", creator.to_hex()),
+        format!("mute_list:{hex}"),
+        format!("mute_list_ts:{hex}"),
         format!("coalesce:emitted:{hex}"),
         format!("coalesce:throttle:{hex}"),
         format!("coalesce:disp:{event_id_hex}:{hex}"),
@@ -672,6 +687,11 @@ async fn purge_removes_every_account_scoped_family() {
     assert!(
         exists(&pool, &format!("dedup:{event_id_hex}")).await,
         "the bare per-event claim must survive the purge"
+    );
+    // Someone else's decision to mute the deleted account is theirs.
+    assert!(
+        exists(&pool, &format!("mute_list:{}", watcher.to_hex())).await,
+        "another account's mute list must survive the purge"
     );
     assert!(
         exists(
@@ -2819,6 +2839,71 @@ async fn a_series_only_account_bills_the_real_deletion_budget() {
             redis_store::account_purge_vanish_at_key(&account),
             "account_purge:rate".to_string(),
             "account_purge:sweep_rate".to_string(),
+        ],
+    )
+    .await;
+}
+
+/// A mute list is direct account state too, even an emptied one that is only
+/// an ordering stamp: an account holding nothing else must bill the
+/// real-deletion budget.
+#[tokio::test]
+async fn a_mute_list_only_account_bills_the_real_deletion_budget() {
+    let Some(pool) = create_test_pool().await else {
+        return;
+    };
+    let _gate_lock = PURGE_GATE_TEST_LOCK.lock().await;
+    let account = Keys::generate().public_key();
+    let budgets = [
+        "account_purge:rate".to_string(),
+        "account_purge:sweep_rate".to_string(),
+    ];
+    del(&pool, &budgets).await;
+    let stamp = format!("mute_list_ts:{}", account.to_hex());
+    set_value(&pool, &stamp, &format!("1:{}", test_event_id(95).to_hex())).await;
+    // Counting as direct state also sends the purge after the claims on the
+    // account's videos that its index does not know about.
+    let claim = format!(
+        "dedup:34236:newPost:{}:d-clip:{}",
+        account.to_hex(),
+        Keys::generate().public_key().to_hex()
+    );
+    set_value(&pool, &claim, "1").await;
+
+    let event = test_event_id(96);
+    assert_eq!(
+        redis_store::gate_account_purge(
+            &pool,
+            &event,
+            &account,
+            now_secs(),
+            TEST_LOCK_SECS,
+            TEST_CLAIM_SECS,
+            10_000,
+        )
+        .await
+        .unwrap(),
+        AccountPurgeGate::Run
+    );
+    assert!(exists(&pool, &budgets[0]).await, "a real deletion");
+    assert!(!exists(&pool, &budgets[1]).await, "not a sweep");
+
+    let summary = account_purge::purge_account(&pool, &account, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(summary.mute_list, 1);
+    assert!(!exists(&pool, &stamp).await);
+    assert!(!exists(&pool, &claim).await);
+
+    redis_store::abandon_account_purge(&pool, &event, &account)
+        .await
+        .unwrap();
+    del(
+        &pool,
+        &[
+            redis_store::account_purge_tombstone_key(&account),
+            redis_store::account_purge_vanish_at_key(&account),
+            budgets[0].clone(),
         ],
     )
     .await;

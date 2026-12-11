@@ -512,14 +512,14 @@ removed.
   stored events, or with fewer events than the page size while still holding
   older ones, so one unbounded query can silently omit every older vanish —
   and a short page is not an exit. Because NIP-01's `until` is inclusive, a
-  page boundary re-offers the previous page's oldest event: a page that
-  yields nothing new SHOULD step the cursor below the boundary second — the
-  one lossy case is a boundary second holding more events than the page
-  size, which only a larger page reaches and SHOULD be warned about — and a
-  cursor that cannot advance at all, a relay answering every query
-  identically, MUST end the walk instead of spinning. The page count SHOULD
-  also be bounded, so a flood of kind-62 events cannot keep one fetch paging
-  and enqueueing indefinitely.
+  page boundary re-offers the previous page's oldest event: a page that goes
+  no further back than the boundary second SHOULD step the cursor below it
+  and keep going — the one lossy case is a second holding more events than
+  the page size, which only a larger page reaches and SHOULD be warned
+  about — and a cursor that cannot advance at all, because the relay ignores
+  `until`, MUST end the walk instead of spinning. The page count SHOULD also
+  be bounded, so a flood of kind-62 events cannot keep one fetch paging and
+  enqueueing indefinitely.
 - The purge runs under a short per-account lock, and a completion claim for the
   event id is written only once the purge succeeds: a replay retries any purge
   that did not complete, while a completed purge stays suppressed. For a
@@ -631,6 +631,9 @@ Services define which events trigger notifications. A typical single-app service
 Services MAY support additional trigger logic beyond kind matching, including
 recipient sets that come from subscriber-published state rather than from tags
 on the trigger event (see [Author subscriptions](#author-subscriptions-kind-30000)).
+
+Services SHOULD NOT notify a recipient about an event whose author is named in a
+public `p` tag on the recipient's current NIP-51 mute list (kind 10000).
 
 ## Implementation Requirements
 

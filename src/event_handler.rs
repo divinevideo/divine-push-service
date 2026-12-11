@@ -13,6 +13,7 @@ use crate::{
     error::Result,
     fcm_sender, live_activity,
     models::FcmPayload,
+    mute_list::{self, KIND_MUTE_LIST},
     preferences::{self, NotificationType, UserPreferences},
     redis_store,
     series::{self, SeriesCoordinate},
@@ -132,9 +133,10 @@ fn has_any_relay_tag(event: &Event) -> bool {
 /// arriving late never lands, and a vanish published during a long outage
 /// never purges, and nothing logs an error.
 ///
-/// Notify lists are exempt because they are replaceable state that never goes
-/// stale. Preference updates are exempt because a snapshot orders against its
-/// stored version and the contact-alert replay depends on landing every one.
+/// Notify lists and mute lists are exempt because they are replaceable state
+/// that never goes stale. Preference updates are exempt because a snapshot
+/// orders against its stored version and the contact-alert replay depends on
+/// landing every one.
 /// Vanish requests are exempt because they are one-shot deletion
 /// signals: the account is gone whatever the event's age, the purge is
 /// idempotent, and aging the event out would permanently strand whatever the
@@ -155,6 +157,7 @@ fn has_any_relay_tag(event: &Event) -> bool {
 pub fn is_beyond_replay_horizon(event: &Event) -> bool {
     is_event_too_old(event)
         && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_MUTE_LIST
         && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
         && !(event.kind.as_u16() == KIND_ACCOUNT_DELETE && has_any_relay_tag(event))
 }
@@ -169,6 +172,7 @@ pub fn is_beyond_replay_horizon(event: &Event) -> bool {
 pub fn is_beyond_replay_horizon_scoped(event: &Event, relay_url: &str) -> bool {
     is_event_too_old(event)
         && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_MUTE_LIST
         && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
         && !is_account_delete(event, relay_url)
 }
@@ -331,6 +335,14 @@ async fn route_event(
     // subscription until each user happens to republish.
     if kind_num == KIND_NOTIFY_LIST {
         return handle_notify_list_update(state, event).await;
+    }
+
+    // Mute lists are the same: published to the world, and loaded from history
+    // as well as live.
+    if kind_num == KIND_MUTE_LIST {
+        let applied = mute_list::apply(&state.redis_pool, event).await?;
+        debug!(event_id = %event_id, applied, "Handled a mute list update");
+        return Ok(());
     }
 
     // A vanish request is addressed to relays, not to this service, so like
@@ -2584,6 +2596,20 @@ async fn send_notification_trigger_to_user(
         return Ok(());
     }
 
+    // Nothing a muted or blocked person does may notify the person who muted
+    // them. Checked before the event is claimed, counted or charged, so a
+    // skipped event costs the recipient nothing, and checked here so a queued
+    // page or a retry sees a mute made in the meantime. Notices from Divine
+    // carry no acting person and never reach this. An unreadable list stops
+    // the push, as an unreadable preference does below. Count the skip but do
+    // not log it: the event leads to its author, and the pair is private.
+    if let Some(event) = trigger.nostr_event() {
+        if mute_list::is_muted(&state.redis_pool, target_pubkey, &event.pubkey).await? {
+            crate::notification_delivery::outcome("muted");
+            return Ok(());
+        }
+    }
+
     // A DM's explicit account preference was read alongside its device
     // capabilities. Other notification types retain configurable defaults.
     let prefs = if notification_type == NotificationType::DirectMessage {
@@ -3524,6 +3550,10 @@ fn truncate_string(s: &str, max_len: usize) -> String {
         format!("{}...", s.chars().take(max_len).collect::<String>())
     }
 }
+
+#[cfg(test)]
+#[path = "mute_list_tests.rs"]
+mod mute_list_tests;
 
 #[cfg(test)]
 mod tests {

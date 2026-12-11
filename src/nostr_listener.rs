@@ -6,6 +6,7 @@
 use crate::{
     error::{Result, ServiceError},
     event_handler::EventContext,
+    mute_list::{self, KIND_MUTE_LIST},
     state::AppState,
 };
 use async_trait::async_trait;
@@ -62,6 +63,13 @@ const ACCOUNT_DELETION_MAX_PAGES: usize = 64;
 /// page size this bounds one rebuild at thirty-odd thousand lists, far above
 /// any legitimate bell volume; hitting it warns loudly.
 const NOTIFY_LIST_MAX_PAGES: usize = 64;
+/// Most mute lists fetched in one page. Each list is stored as it arrives, in
+/// smaller pages than the bell lists.
+const MUTE_LIST_PAGE_SIZE: usize = 100;
+/// Bound on pages per mute-list replay, for the same reason as
+/// [`NOTIFY_LIST_MAX_PAGES`] and, at the default settings, reaching the same
+/// number of lists whatever the page size.
+const MUTE_LIST_MAX_PAGES: usize = 320_000 / MUTE_LIST_PAGE_SIZE;
 /// Give a relay time to clear a rate-limit window before replaying an hour of
 /// traffic. An immediate retry is likely to receive the same rejection.
 const RATE_LIMIT_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
@@ -80,33 +88,31 @@ const CLOSED_RECOVERY_GRACE: Duration = Duration::from_secs(5);
 const MAX_CLOSED_RECOVERIES_PER_WINDOW: usize = 3;
 
 /// The next `until` cursor for one historical pagination step, or `None`
-/// when the walk must stop. Shared by the vanish fetch and the notify-list
-/// replay, because both page backward with NIP-01's inclusive `until`.
+/// when the walk must stop. Shared by the vanish fetch and the notify-list and
+/// mute-list replays, because all page backward with NIP-01's inclusive
+/// `until`.
 ///
-/// - Progress (`new_count > 0`): the page's oldest event is the next
+/// - A page that reaches an older second: its oldest event is the next
 ///   boundary, so same-second peers surface on the next page instead of
 ///   being skipped.
-/// - No progress: the boundary re-offers the previous page's oldest event,
-///   so step below the second. The one case where the step loses events is
-///   a boundary second holding more events than the page size — the caller
-///   warns, because the remainder is unreachable without a larger page.
+/// - A page that does not, because [`finishes_second`]: step below that
+///   second and keep going. Asking for it again would only return the same
+///   events, so any the relay left out are skipped and the caller warns.
 /// - A boundary that does not move the cursor down means the relay is
-///   answering every query identically — for a page with progress that is
-///   a relay ignoring `until`, for a no-progress page it is the same page
-///   again — and without this floor the paging would spin forever.
+///   ignoring `until`, and without this floor the paging would spin forever.
 ///
-/// The caller passes `since` for the bounded walks (`None` for the
-/// notify-list rebuild, which deliberately has no `since`).
+/// The caller passes `since` for the bounded walks (`None` for the list
+/// replays, which deliberately have no `since`).
 fn next_page_cursor(
     previous_until: Option<Timestamp>,
     oldest: Timestamp,
     new_count: usize,
     since: Option<Timestamp>,
 ) -> Option<Timestamp> {
-    let boundary = if new_count > 0 {
-        oldest
-    } else {
+    let boundary = if finishes_second(previous_until, oldest, new_count) {
         Timestamp::from(oldest.as_secs().saturating_sub(1))
+    } else {
+        oldest
     };
     if previous_until.is_some_and(|previous| boundary >= previous) {
         return None;
@@ -115,6 +121,15 @@ fn next_page_cursor(
         return None;
     }
     Some(boundary)
+}
+
+/// Whether a page is the last one that can be read from its oldest event's
+/// second: it held nothing new, or nothing older than the cursor it was asked
+/// for. The second may hold events the relay did not return, so every walk
+/// warns when this is true. It is also true on the last page of a complete
+/// walk, so the warning alone does not mean that anything was missed.
+fn finishes_second(previous_until: Option<Timestamp>, oldest: Timestamp, new_count: usize) -> bool {
+    new_count == 0 || previous_until == Some(oldest)
 }
 
 /// How long to wait for the initial relay connection before treating startup as
@@ -139,6 +154,16 @@ fn notify_list_history_filter(limit: usize, until: Option<Timestamp>) -> Filter 
         .kind(Kind::from(KIND_NOTIFY_LIST))
         .identifier(crate::event_handler::NOTIFY_LIST_D_TAG)
         .limit(limit);
+    match until {
+        Some(until) => filter.until(until),
+        None => filter,
+    }
+}
+
+/// The mute-list counterpart of [`notify_list_history_filter`], unbounded by
+/// `since` for the same reason.
+fn mute_list_history_filter(limit: usize, until: Option<Timestamp>) -> Filter {
+    let filter = Filter::new().kind(Kind::from(KIND_MUTE_LIST)).limit(limit);
     match until {
         Some(until) => filter.until(until),
         None => filter,
@@ -180,6 +205,7 @@ fn notification_event_kinds(configured_kinds: &[u64]) -> Vec<Kind> {
         // A vanish is a relay-addressed control event, not a notification
         // trigger; the handler routes it by kind alone.
         Kind::from(KIND_ACCOUNT_DELETE),
+        Kind::from(KIND_MUTE_LIST),
     ];
 
     for configured_kind in configured_kinds {
@@ -233,7 +259,10 @@ impl NostrListener {
         self.process_historical_events(&event_tx, &service_pubkey, &token)
             .await?;
 
-        // Subscribe to live events
+        // The relay can start answering the first REQ before the second
+        // subscription is queued. Receive from the pool before either REQ
+        // so the initial batch, including mute-list updates, is not lost.
+        let notifications = self.state.nostr_client.notifications();
         if !self
             .subscribe_to_live_events(&token, live_subscription_since())
             .await?
@@ -242,7 +271,7 @@ impl NostrListener {
         }
 
         // Main event loop
-        self.process_live_events(event_tx, service_pubkey, token)
+        self.process_live_events(notifications, event_tx, service_pubkey, token)
             .await?;
 
         info!("Nostr listener shutting down.");
@@ -366,6 +395,12 @@ impl NostrListener {
             }
         }
 
+        // Mute lists replay before the vanish fetch for the reason given below
+        // for notify lists, and before the live subscription so that no live
+        // event is judged against a list that has not loaded yet.
+        self.replay_lists(KIND_MUTE_LIST, event_tx, service_pubkey, token)
+            .await?;
+
         // Notify lists replay before the vanish fetch. The vanish purge
         // removes bell state, and the notify-list replay re-derives it from
         // relay history — so the replay must land first and the purge last,
@@ -373,7 +408,7 @@ impl NostrListener {
         // rebuilt (the tombstone the notify-list script consults cannot
         // pre-exist a wiped Redis). Live delivery is unaffected either way:
         // it only reads the finished state.
-        self.process_historical_notify_lists(event_tx, service_pubkey, token)
+        self.replay_lists(KIND_NOTIFY_LIST, event_tx, service_pubkey, token)
             .await?;
 
         self.fetch_account_deletions(event_tx, service_pubkey, token)
@@ -396,7 +431,7 @@ impl NostrListener {
     /// outwait the window on an otherwise healthy connection.
     ///
     /// The fetch pages backward through the window with a bounded limit and
-    /// an `until` cursor, mirroring [`NostrListener::process_historical_notify_lists`]:
+    /// an `until` cursor, mirroring [`NostrListener::replay_lists`]:
     /// a relay may answer a REQ with only its newest stored events, so one
     /// unbounded query could silently omit every older vanish — and the
     /// hourly refetch would keep repeating the same newest page, never
@@ -505,33 +540,27 @@ impl NostrListener {
             }
 
             // NIP-01's `until` is inclusive, so the cursor advances by
-            // stepping below the boundary second when a page re-offers only
-            // what the last one already delivered — a relay that answers a
-            // REQ with fewer events than the page size may still hold older
-            // vanishes, so a short page is not an exit, and a full page of
-            // pure re-offers is stepped as well. The one case where the
-            // step loses events is a boundary second holding more events
-            // than the page size: the peers the relay never surfaced are
-            // below the step, so the no-progress page warns loudly, and the
-            // page size is the knob that reaches them. A cursor that cannot
-            // move down at all — a relay answering every query identically,
-            // ignoring `until` — ends the walk: without that floor the
-            // paging would spin forever.
+            // stepping below the boundary second when a page goes no further
+            // back than that second — a relay that answers a REQ with fewer
+            // events than the page size may still hold older vanishes, so a
+            // short page is not an exit, and neither is a full page from one
+            // second. The one case where the step loses events is a second
+            // holding more events than the relay returned for it, so the walk
+            // warns at every step, and the page size is the knob that reaches
+            // them. A cursor that cannot move down at all — a relay ignoring
+            // `until` — ends the walk: without that floor the paging would
+            // spin forever.
             let previous_until = until;
-            if new_count == 0 {
+            let oldest = oldest.expect("a non-empty page always has an oldest event");
+            if finishes_second(previous_until, oldest, new_count) {
                 warn!(
                     count,
                     limit,
-                    until = ?previous_until,
-                    "Historical vanish page held no new events; stepping the cursor back, and a same-second run larger than the page size would be skipped"
+                    second = oldest.as_secs(),
+                    "Stepping the historical vanish cursor below this second; any event in it that the relay did not return is skipped"
                 );
             }
-            match next_page_cursor(
-                previous_until,
-                oldest.expect("a non-empty page always has an oldest event"),
-                new_count,
-                Some(since_timestamp),
-            ) {
+            match next_page_cursor(previous_until, oldest, new_count, Some(since_timestamp)) {
                 None if new_count == 0 && previous_until.is_some() => {
                     warn!(
                         count,
@@ -563,44 +592,59 @@ impl NostrListener {
         Ok(())
     }
 
-    /// Replay notify lists from history.
+    /// Replay one kind of replaceable list, [`KIND_NOTIFY_LIST`] or
+    /// [`KIND_MUTE_LIST`], from history.
     ///
-    /// Mandatory, not an optimization: the reverse index lives only in Redis, so
+    /// Mandatory, not an optimization: the lists live only in Redis, so
     /// without this a restart against a fresh Redis silently drops every bell
-    /// until each user happens to republish their list.
+    /// and every mute until each user happens to republish their list.
     ///
     /// The walk pages backward with `until` and no `since` floor, so it is
-    /// bounded by [`NOTIFY_LIST_MAX_PAGES`] rather than by time: a relay that
-    /// keeps answering with new older-timestamped lists must not keep the
+    /// bounded by `max_pages` rather than by time: a relay that keeps
+    /// answering with new older-timestamped lists must not keep the
     /// startup replay — or the `seen` set it grows — paging without end.
-    async fn process_historical_notify_lists(
+    ///
+    /// Notify lists go through the event queue. Mute lists are stored here as
+    /// they arrive.
+    async fn replay_lists(
         &self,
+        kind: u16,
         event_tx: &Sender<(Box<Event>, EventContext)>,
         service_pubkey: &PublicKey,
         token: &CancellationToken,
     ) -> Result<()> {
-        let limit = self.state.settings.service.notify_list_history_limit;
+        let configured = self.state.settings.service.notify_list_history_limit;
+        let (list, limit, max_pages) = if kind == KIND_MUTE_LIST {
+            let limit = configured.min(MUTE_LIST_PAGE_SIZE);
+            ("mute", limit, MUTE_LIST_MAX_PAGES)
+        } else {
+            ("notify", configured, NOTIFY_LIST_MAX_PAGES)
+        };
         let mut until = None;
         let mut seen = HashSet::new();
         let mut total = 0usize;
 
-        info!(limit, "Querying historical notify lists...");
+        info!(list, limit, "Querying historical lists...");
 
-        for page in 0..NOTIFY_LIST_MAX_PAGES {
-            let filter = notify_list_history_filter(limit, until);
+        for page in 0..max_pages {
+            let filter = if kind == KIND_MUTE_LIST {
+                mute_list_history_filter(limit, until)
+            } else {
+                notify_list_history_filter(limit, until)
+            };
 
             let lists = tokio::select! {
                 biased;
                 _ = token.cancelled() => {
-                    info!("Cancelled before historical notify-list query");
+                    info!(list, "Cancelled before a historical list query");
                     return Ok(());
                 }
                 fetch_result = self.state.nostr_client.fetch_events(filter, Duration::from_secs(60)) => {
                     match fetch_result {
                         Ok(lists) => lists,
                         Err(e) => {
-                            error!("Failed to query historical notify lists: {}", e);
-                            warn!("Proceeding with partial historical notify-list replay - existing bells may not deliver until republished");
+                            error!(list, "Failed to query historical lists: {}", e);
+                            warn!(list, "Proceeding with a partial historical list replay - existing bells or mutes may not apply until republished");
                             break;
                         }
                     }
@@ -611,7 +655,7 @@ impl NostrListener {
             if count == 0 {
                 break;
             }
-            info!(count, total, until = ?until, "Processing historical notify-list page...");
+            info!(list, count, total, until = ?until, "Processing historical list page...");
 
             let mut oldest = None;
             let mut new_count = 0usize;
@@ -633,15 +677,35 @@ impl NostrListener {
                     continue;
                 }
 
+                // Judged by the event itself, like the queue's handler does:
+                // the kind asked for says nothing about what a relay sent.
+                if event.kind.as_u16() == KIND_MUTE_LIST {
+                    let stored = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            info!(list, "Cancelled during historical list processing");
+                            return Ok(());
+                        }
+                        stored = mute_list::apply(&self.state.redis_pool, &event) => stored,
+                    };
+                    // One list that cannot be stored must not cost everyone
+                    // else theirs.
+                    if let Err(e) = stored {
+                        error!(event_id = %event.id, error = %e, "Failed to store a historical mute list");
+                    }
+                    crate::metrics::event_processed();
+                    continue;
+                }
+
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => {
-                        info!("Cancelled during historical notify-list processing");
+                        info!(list, "Cancelled during historical list processing");
                         return Ok(());
                     }
                     send_res = event_tx.send((Box::new(event), EventContext::Historical)) => {
                         if let Err(e) = send_res {
-                            error!("Failed to send historical notify list: {}", e);
+                            error!(list, "Failed to send historical list: {}", e);
                             return Err(ServiceError::Internal(
                                 "Event handler channel closed".to_string()
                             ));
@@ -651,40 +715,37 @@ impl NostrListener {
             }
 
             // NIP-01's `until` is inclusive, so the cursor advances by
-            // stepping below the boundary second when a page re-offers only
-            // what the last one already delivered — a relay that answers a
-            // REQ with fewer events than the page size may still hold older
-            // lists, so a short page is not an exit, and a full page of pure
-            // re-offers is stepped as well. The one case where the step
-            // loses events is a boundary second holding more events than the
-            // page size, so the no-progress page warns loudly; a cursor that
-            // cannot move down at all — a relay answering every query
-            // identically, ignoring `until` — ends the walk: without that
-            // floor the paging would spin forever. The page bound above is
-            // the outer backstop for the case the floor itself misses: a
-            // relay that keeps answering a moving cursor with fresh
-            // older-timestamped lists.
+            // stepping below the boundary second when a page goes no further
+            // back than that second — a relay that answers a REQ with fewer
+            // events than the page size may still hold older lists, so a
+            // short page is not an exit, and neither is a full page from one
+            // second. The one case where the step loses events is a second
+            // holding more events than the relay returned for it, so the walk
+            // warns at every step; a cursor that cannot move down at all — a
+            // relay ignoring `until` — ends the walk: without that floor the
+            // paging would spin forever. The page bound above is the outer
+            // backstop for the case the floor itself misses: a relay that
+            // keeps answering a moving cursor with fresh older-timestamped
+            // lists.
             let previous_until = until;
-            if new_count == 0 {
+            let oldest = oldest.expect("a non-empty page always has an oldest event");
+            if finishes_second(previous_until, oldest, new_count) {
                 warn!(
+                    list,
                     count,
                     limit,
-                    until = ?previous_until,
-                    "Historical notify-list page held no new events; stepping the cursor back, and a same-second run larger than the page size would be skipped"
+                    second = oldest.as_secs(),
+                    "Stepping the historical list cursor below this second; any list in it that the relay did not return is skipped"
                 );
             }
-            match next_page_cursor(
-                previous_until,
-                oldest.expect("a non-empty page always has an oldest event"),
-                new_count,
-                None,
-            ) {
+            match next_page_cursor(previous_until, oldest, new_count, None) {
                 None if new_count == 0 && previous_until.is_some() => {
                     warn!(
+                        list,
                         count,
                         limit,
                         until = ?previous_until,
-                        "Historical notify-list pagination cannot advance; a relay may be ignoring the until cursor"
+                        "Historical list pagination cannot advance; a relay may be ignoring the until cursor"
                     );
                     break;
                 }
@@ -692,17 +753,18 @@ impl NostrListener {
                 Some(next) => until = Some(next),
             }
 
-            if page + 1 == NOTIFY_LIST_MAX_PAGES {
+            if page + 1 == max_pages {
                 warn!(
-                    pages = NOTIFY_LIST_MAX_PAGES,
+                    list,
+                    pages = max_pages,
                     count = total,
                     limit,
-                    "Historical notify-list replay hit its page bound; older lists wait for the next restart"
+                    "Historical list replay hit its page bound; older lists wait for the next restart"
                 );
             }
         }
 
-        info!(count = total, "Finished processing historical notify lists");
+        info!(list, count = total, "Finished processing historical lists");
 
         Ok(())
     }
@@ -795,12 +857,11 @@ impl NostrListener {
 
     async fn process_live_events(
         &self,
+        notifications: broadcast::Receiver<RelayPoolNotification>,
         event_tx: Sender<(Box<Event>, EventContext)>,
         service_pubkey: PublicKey,
         token: CancellationToken,
     ) -> Result<()> {
-        let notifications = self.state.nostr_client.notifications();
-
         info!("Processing live events...");
 
         let replay_cancel = token.child_token();
@@ -1166,6 +1227,9 @@ async fn run_live_loop(
                                     RelayMessage::Closed { .. } | RelayMessage::Notice(_) => {
                                         info!(%relay_url, ?message, "Received relay message");
                                     }
+                                    // Never print who is on a mute list.
+                                    RelayMessage::Event { event, .. }
+                                        if event.kind.as_u16() == KIND_MUTE_LIST => {}
                                     _ => {
                                         debug!(%relay_url, ?message, "Received relay message");
                                     }
@@ -2241,6 +2305,28 @@ mod tests {
         assert_eq!(
             next_page_cursor(None, oldest, 0, Some(Timestamp::from(100))),
             Some(Timestamp::from(399))
+        );
+    }
+
+    #[test]
+    fn the_pagination_cursor_steps_below_a_second_it_cannot_leave() {
+        // A page asked for up to a second and returning only that second goes
+        // no further back, even when some of its events are new. Asking again
+        // would return the same page, so the walk continues below it.
+        let second = Timestamp::from(400);
+        assert_eq!(
+            next_page_cursor(Some(second), second, 2, None),
+            Some(Timestamp::from(399))
+        );
+        assert_eq!(
+            next_page_cursor(Some(second), second, 2, Some(second)),
+            None,
+            "the window floor still ends the walk"
+        );
+        assert_eq!(
+            next_page_cursor(Some(Timestamp::from(399)), second, 2, None),
+            None,
+            "a relay that answers with that second again stops the walk"
         );
     }
 
