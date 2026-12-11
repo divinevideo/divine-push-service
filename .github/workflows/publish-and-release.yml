@@ -1,24 +1,33 @@
 # Builds once, pushes to GCP Artifact Registry via docker-push-gcp, and dispatches
-# the matching environments to the IAC repo. Version tags and opted-in manual runs
-# include production as an intentional automatic promotion.
+# the matching environments to the IAC repo. A push to main also publishes the
+# image to the production registry, so the tag deployed to staging can be promoted
+# later, but deploys only POC and Staging. Version tags and opted-in manual runs
+# deploy production as an intentional automatic promotion.
 #
 # Required GitHub Variables (repo-level):
 #   Per environment: WORKLOAD_IDENTITY_PROVIDER_{ENV}, SERVICE_ACCOUNT_{ENV}, GCP_PROJECT_ID_{ENV}
 #
-# Required GitHub Secrets (staging environment):
+# Required GitHub Secrets (organization-level, shared with this repo):
 #   CORECONFIG_DISPATCH_APP_ID, CORECONFIG_DISPATCH_APP_PRIVATE_KEY
 
 name: Build, Test & Push
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only pull-request runs are cancelled. A run on main or a version tag pushes
+  # images and dispatches a deploy, and must never be stopped partway through.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   push:
     branches: [main]
     tags:
       - 'v*'
+    # Applies to branch pushes only: GitHub does not evaluate path filters for
+    # tag pushes, so a version tag always runs. The image contains neither path.
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -88,6 +97,7 @@ jobs:
       tags: ${{ steps.tags.outputs.tags }}
       deploy_payload: ${{ steps.deploy-payload.outputs.payload }}
       include_production: ${{ steps.deploy-payload.outputs.include_production }}
+      push_production: ${{ steps.deploy-payload.outputs.push_production }}
 
     steps:
       - uses: actions/checkout@v6
@@ -115,8 +125,15 @@ jobs:
             "$GITHUB_REPOSITORY" \
             "$REF_NAME")"
           include_production="$(jq -r '.client_payload.environments | index("production") != null' <<<"$payload")"
-          echo "payload=$payload" >> "$GITHUB_OUTPUT"
-          echo "include_production=$include_production" >> "$GITHUB_OUTPUT"
+          push_production="$(scripts/production-registry-push.sh \
+            "$EVENT_NAME" \
+            "$REF" \
+            "$include_production")"
+          {
+            echo "payload=$payload"
+            echo "include_production=$include_production"
+            echo "push_production=$push_production"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build Docker image
         uses: docker/build-push-action@v6
@@ -153,7 +170,7 @@ jobs:
           region: ${{ env.GCP_REGION }}
 
       - name: Push to Production
-        if: steps.deploy-payload.outputs.include_production == 'true'
+        if: steps.deploy-payload.outputs.push_production == 'true'
         uses: divinevideo/divine-github-actions/docker-push-gcp@v1
         with:
           image-name: divine-push-service:local
@@ -167,7 +184,7 @@ jobs:
 
       - name: Summary
         env:
-          INCLUDE_PRODUCTION: ${{ steps.deploy-payload.outputs.include_production }}
+          PUSH_PRODUCTION: ${{ steps.deploy-payload.outputs.push_production }}
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           {
@@ -179,7 +196,7 @@ jobs:
             echo "**Environments:**"
             echo "- POC: \`${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID_POC }}/containers-poc/divine-push-service\`"
             echo "- Staging: \`${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID_STAGING }}/containers-staging/divine-push-service\`"
-            if [[ "$INCLUDE_PRODUCTION" == "true" ]]; then
+            if [[ "$PUSH_PRODUCTION" == "true" ]]; then
               echo "- Production: \`${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID_PRODUCTION }}/containers-production/divine-push-service\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

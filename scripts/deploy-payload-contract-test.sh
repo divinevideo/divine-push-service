@@ -67,3 +67,42 @@ assert_payload \
   "manual dispatch of a version tag includes production" \
   "workflow_dispatch" "refs/tags/v1.2.3" "false" "v1.2.3" \
   '["poc","staging","production"]' "true"
+
+registry_push="$script_dir/production-registry-push.sh"
+
+assert_registry_push() {
+  local description="$1"
+  local event_name="$2"
+  local ref="$3"
+  local deploys_production="$4"
+  local expected="$5"
+  local actual
+
+  actual="$($registry_push "$event_name" "$ref" "$deploys_production")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "not ok - $description: expected $expected, got $actual" >&2
+    exit 1
+  fi
+
+  echo "ok - $description"
+}
+
+assert_registry_push \
+  "push to main publishes to the production registry" \
+  "push" "refs/heads/main" "false" "true"
+
+assert_registry_push \
+  "production deployment publishes to the production registry" \
+  "push" "refs/tags/v1.2.3" "true" "true"
+
+assert_registry_push \
+  "manual production opt-in publishes to the production registry" \
+  "workflow_dispatch" "refs/heads/feature" "true" "true"
+
+assert_registry_push \
+  "manual dispatch of main without opt-in skips the production registry" \
+  "workflow_dispatch" "refs/heads/main" "false" "false"
+
+assert_registry_push \
+  "push to another branch skips the production registry" \
+  "push" "refs/heads/feature" "false" "false"

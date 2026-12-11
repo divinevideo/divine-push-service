@@ -240,7 +240,8 @@ The service authenticates to FCM per the app's `firebase` config:
 
 Production images are built and published by the `Build, Test & Push` GitHub Actions workflow (`.github/workflows/publish-and-release.yml`):
 
-- On every push to `main`, the workflow runs tests, builds a single Docker image, and pushes it to the POC and Staging Google Artifact Registry environments using Workload Identity federation.
+- On a push to `main`, the workflow runs tests, builds a single Docker image, and pushes it to the POC, Staging, and Production Google Artifact Registry repositories using Workload Identity federation. It deploys only POC and Staging. Publishing to the Production registry makes the tag running in Staging available for a later promotion; it does not deploy Production.
+- A push to `main` that changes only `README.md` or `docs/**` does not run the workflow, so it publishes and deploys nothing.
 - Pushes to a `v*` tag additionally publish and deploy to Production as an intentional automatic promotion.
 - A manual workflow dispatch publishes and deploys to POC and Staging by default. Selecting `include_production` additionally publishes and deploys to Production as an intentional automatic promotion.
 - After publishing, the workflow dispatches an `image-deploy` event to `divinevideo/divine-iac-coreconfig`, which creates and automatically merges the deployment PR before checking the ArgoCD sync. Production payloads use `auto_promote: true`; they are not labeled as emergency hotfixes.
