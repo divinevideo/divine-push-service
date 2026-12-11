@@ -24,6 +24,9 @@ name: Build, Test & Push
 # Nothing here checks that a run's commit is still the newest on its ref.
 # Re-running an older run by hand republishes and redeploys that older commit,
 # as it always has.
+#
+# Every push to main builds, including one that only changes documentation, so
+# the newest commit on main always has an image and a deploy dispatch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -48,55 +51,7 @@ env:
   GCP_REGION: us-central1
 
 jobs:
-  changes:
-    name: Detect image changes
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      build: ${{ steps.detect.outputs.build }}
-
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      # A push to main that changes only README.md or docs/** builds, publishes
-      # and deploys nothing. Everything else, and any doubt, builds.
-      #
-      # The skip also requires a successful run of this workflow for the
-      # previous head of main. A run for that commit that was cancelled while
-      # waiting, or failed, did not finish publishing and dispatching, so the
-      # docs-only push that follows it must build and carry its changes.
-      - name: Detect image changes
-        id: detect
-        env:
-          AFTER: ${{ github.sha }}
-          BEFORE: ${{ github.event.before }}
-          EVENT_NAME: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-          REF: ${{ github.ref }}
-        run: |
-          previous_run_succeeded=false
-          if [[ "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" && "$BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
-            successful_runs="$(gh api --method GET \
-              "repos/$GITHUB_REPOSITORY/actions/workflows/publish-and-release.yml/runs" \
-              -f head_sha="$BEFORE" -f branch=main -f event=push -f status=success \
-              --jq '.total_count' || echo 0)"
-            if [[ "$successful_runs" =~ ^[1-9][0-9]*$ ]]; then
-              previous_run_succeeded=true
-            fi
-          fi
-
-          build="$(scripts/image-build-needed.sh \
-            "$EVENT_NAME" "$REF" "$BEFORE" "$AFTER" "$previous_run_succeeded")"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "Image build needed: $build" >> "$GITHUB_STEP_SUMMARY"
-
   test:
-    needs: changes
-    if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     services:
       redis:
@@ -117,9 +72,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Test deploy payload contract
-        run: |
-          scripts/deploy-payload-contract-test.sh
-          scripts/image-build-needed-test.sh
+        run: scripts/deploy-payload-contract-test.sh
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
