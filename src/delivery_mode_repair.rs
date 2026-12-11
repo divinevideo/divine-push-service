@@ -11,7 +11,7 @@
 //! rollback to an older version would store records without the field again,
 //! and a "done" marker would hide them.
 //!
-//! TODO(#NNN): remove this module and its start in `nostr_listener.rs` once
+//! TODO(#110): remove this module and its start in `nostr_listener.rs` once
 //! production has run it, its last start logged no unfilled records (or the
 //! rest are accepted), and no version from before `deliveryMode` can be
 //! deployed again.
