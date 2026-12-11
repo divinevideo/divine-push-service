@@ -36,7 +36,9 @@ const BATCH: usize = 100;
 const SCAN_COUNT: usize = 500;
 /// How long one batch's relay query may take.
 const FETCH_DEADLINE: Duration = Duration::from_secs(30);
-/// Passes per start: the first and its retries.
+/// Answered passes per start that may leave records missing: the first and
+/// its retries. A relay that answered without an event is unlikely to find it
+/// on a seventh pass. Passes the relay did not answer don't count.
 const ATTEMPTS: usize = 6;
 
 /// What one pass did.
@@ -50,10 +52,11 @@ pub(crate) struct Repair {
     pub superseded: usize,
 }
 
-/// Run [`repair`] at start. A pass that fails, or that leaves records whose
-/// event the relay did not return, runs again after 30 seconds, then after a
-/// wait that doubles, for [`ATTEMPTS`] passes in all. Only records still
-/// missing their mode are fetched again.
+/// Run [`repair`] at start. A pass that leaves records whose event the relay
+/// did not return runs again after 30 seconds, then after a wait that doubles,
+/// for [`ATTEMPTS`] answered passes in all. A pass that fails is retried on
+/// the same backoff, capped at an hour, until one is answered. Only records
+/// still missing their mode are fetched again.
 pub(crate) async fn run(state: Arc<AppState>, cancel: CancellationToken) {
     let _ = run_with(state, cancel, Duration::from_secs(30)).await;
 }
@@ -70,10 +73,11 @@ async fn run_with(
     }
     let mut retry = first_retry;
     let mut repaired = 0;
-    for attempt in 1..=ATTEMPTS {
-        let last = attempt == ATTEMPTS;
+    let mut answered = 0;
+    loop {
         match repair(&state, BATCH, &cancel).await {
             Ok(mut outcome) => {
+                answered += 1;
                 repaired += outcome.repaired;
                 outcome.repaired = repaired;
                 if outcome.missing == 0 {
@@ -86,24 +90,16 @@ async fn run_with(
                     }
                     return Ok(outcome);
                 }
-                if last {
+                if answered == ATTEMPTS {
                     tracing::warn!(
                         repaired = outcome.repaired,
                         missing = outcome.missing,
-                        "Stored delivery modes left unfilled: the relay did not return their events"
+                        "Stored delivery modes left unfilled: the relay answered without their events, lost or withheld"
                     );
                     return Ok(outcome);
                 }
             }
             Err(reason) if cancel.is_cancelled() => return Err(reason),
-            Err(reason) if last => {
-                tracing::warn!(
-                    reason,
-                    repaired,
-                    "Delivery mode repair stopped until the next start"
-                );
-                return Err(reason);
-            }
             Err(reason) => tracing::warn!(reason, "Delivery mode repair incomplete; retrying"),
         }
         tokio::select! {
@@ -113,7 +109,6 @@ async fn run_with(
         }
         retry = (retry * 2).min(Duration::from_secs(3600));
     }
-    unreachable!("the last attempt returns")
 }
 
 /// A record without a mode, as read, and the event its stamp names.

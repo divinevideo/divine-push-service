@@ -549,14 +549,43 @@ async fn records_the_relay_lacks_are_retried_a_few_times_then_left() {
         .unwrap();
     rig.store_as_an_older_version(&lost).await;
 
-    let outcome = run_with(
-        rig.state.clone(),
-        CancellationToken::new(),
-        Duration::from_millis(10),
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_with(
+            rig.state.clone(),
+            CancellationToken::new(),
+            Duration::from_millis(10),
+        ),
     )
-    .await;
+    .await
+    .expect("the retries end");
 
     assert_eq!(outcome.unwrap().missing, 1);
     assert_eq!(rig.asked().len(), ATTEMPTS, "bounded, not forever");
+    rig.relay.shutdown();
+}
+
+#[tokio::test]
+async fn a_relay_outage_longer_than_the_retries_still_ends_repaired() {
+    let _db = DATABASE.lock().await;
+    let rig = Rig::new(usize::MAX >> 4).await;
+    let owner = Keys::generate();
+    let choice = rig.publish(&owner, "summarized", days_ago(30)).await;
+    rig.store_as_an_older_version(&choice).await;
+    // Refused for more passes than records the relay lacks get.
+    rig.refuse.store(ATTEMPTS + 2, Ordering::SeqCst);
+
+    let outcome = run_with(
+        rig.state.clone(),
+        CancellationToken::new(),
+        Duration::from_millis(1),
+    )
+    .await;
+
+    assert_eq!(outcome.unwrap().repaired, 1);
+    assert_eq!(
+        rig.stored(&owner).await.as_deref(),
+        Some(r#"{"kinds":[7],"deliveryMode":"summarized"}"#)
+    );
     rig.relay.shutdown();
 }
