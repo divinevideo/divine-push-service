@@ -421,3 +421,36 @@ async fn an_account_deleted_during_the_repair_stays_deleted() {
     assert_eq!(rig.stored(&owner).await, None);
     rig.relay.shutdown();
 }
+
+#[tokio::test]
+async fn a_newer_choice_an_older_version_stores_during_the_repair_stands() {
+    let _db = DATABASE.lock().await;
+    let rig = Rig::new(0).await;
+    let owner = Keys::generate();
+    let old = rig.publish(&owner, "summarized", days_ago(30)).await;
+    rig.store_as_an_older_version(&old).await;
+
+    let cancel = CancellationToken::new();
+    let repairing = repair(&rig.state, BATCH, &cancel);
+    tokio::pin!(repairing);
+    tokio::select! {
+        _ = &mut repairing => panic!("the repair finished before its query was held"),
+        _ = rig.entered.notified() => {}
+    }
+    // During a rolling deploy an older version stores the person's newer
+    // Instant choice: same kinds, so the record reads the same, but the stamp
+    // moves to the newer event.
+    let newer = rig.publish(&owner, "instant", days_ago(1)).await;
+    rig.store_as_an_older_version(&newer).await;
+    rig.permits.add_permits(usize::MAX >> 4);
+    let outcome = repairing.await.unwrap();
+
+    assert_eq!(outcome.superseded, 1);
+    assert_eq!(
+        crate::preferences::get_delivery_mode(rig.pool(), &owner.public_key().to_hex())
+            .await
+            .unwrap(),
+        DeliveryMode::Instant
+    );
+    rig.relay.shutdown();
+}
