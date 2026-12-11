@@ -241,8 +241,8 @@ The service authenticates to FCM per the app's `firebase` config:
 Production images are built and published by the `Build, Test & Push` GitHub Actions workflow (`.github/workflows/publish-and-release.yml`):
 
 - On a push to `main`, the workflow runs tests, builds a single Docker image, and pushes it to the POC, Staging, and Production Google Artifact Registry repositories using Workload Identity federation. It deploys only POC and Staging. Publishing to the Production registry makes the tag running in Staging available for a later promotion; it does not deploy Production.
-- A push to `main` that changes only `README.md` or `docs/**` skips the tests and the build, so it publishes and deploys nothing.
-- If the Production registry push fails, the run stops before the deploy dispatch, so a tag never reaches Staging without being available for promotion.
+- A push to `main` that changes only `README.md` or `docs/**` skips the tests and the build, so it publishes and deploys nothing. The skip applies only when the workflow run for the previous commit on `main` succeeded; otherwise the push builds, so changes from a cancelled or failed run are not left unpublished.
+- If the Production registry push fails in a run that publishes there, the run stops before the deploy dispatch. The image is already in the POC and Staging registries by then, but that run deploys it nowhere.
 - Pushes to a `v*` tag additionally publish and deploy to Production as an intentional automatic promotion.
 - A manual workflow dispatch publishes and deploys to POC and Staging by default. Selecting `include_production` additionally publishes and deploys to Production as an intentional automatic promotion.
 - After publishing, the workflow dispatches an `image-deploy` event to `divinevideo/divine-iac-coreconfig`, which creates and automatically merges the deployment PR before checking the ArgoCD sync. Production payloads use `auto_promote: true`; they are not labeled as emergency hotfixes.

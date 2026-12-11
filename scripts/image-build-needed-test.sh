@@ -56,26 +56,38 @@ assert_build() {
 }
 
 assert_build "docs-only push to main skips the build" \
-  false push refs/heads/main "$base" "$docs_only"
+  false push refs/heads/main "$base" "$docs_only" true
 assert_build "push that also changes source builds" \
-  true push refs/heads/main "$docs_only" "$mixed"
+  true push refs/heads/main "$docs_only" "$mixed" true
 assert_build "multi-commit push with one source change builds" \
-  true push refs/heads/main "$base" "$mixed"
+  true push refs/heads/main "$base" "$mixed" true
 assert_build "moving a source file into docs builds" \
-  true push refs/heads/main "$mixed" "$moved"
+  true push refs/heads/main "$mixed" "$moved" true
 assert_build "paths that only resemble docs build" \
-  true push refs/heads/main "$moved" "$lookalike"
+  true push refs/heads/main "$moved" "$lookalike" true
 assert_build "unknown previous commit builds" \
-  true push refs/heads/main "$missing" "$docs_only"
+  true push refs/heads/main "$missing" "$docs_only" true
 assert_build "all-zero previous commit builds" \
-  true push refs/heads/main "$zero" "$docs_only"
+  true push refs/heads/main "$zero" "$docs_only" true
 assert_build "empty previous commit builds" \
-  true push refs/heads/main "" "$docs_only"
+  true push refs/heads/main "" "$docs_only" true
 assert_build "empty diff builds" \
-  true push refs/heads/main "$docs_only" "$docs_only"
+  true push refs/heads/main "$docs_only" "$docs_only" true
 assert_build "docs-only version tag builds" \
-  true push refs/tags/v1.2.3 "$base" "$docs_only"
+  true push refs/tags/v1.2.3 "$base" "$docs_only" true
 assert_build "docs-only manual run builds" \
-  true workflow_dispatch refs/heads/main "$base" "$docs_only"
+  true workflow_dispatch refs/heads/main "$base" "$docs_only" true
 assert_build "docs-only pull request builds" \
-  true pull_request refs/pull/1/merge "$base" "$docs_only"
+  true pull_request refs/pull/1/merge "$base" "$docs_only" true
+assert_build "docs-only push after a cancelled or failed run builds" \
+  true push refs/heads/main "$base" "$docs_only" false
+assert_build "docs-only push with an unknown previous run builds" \
+  true push refs/heads/main "$base" "$docs_only" ""
+
+printf 'b\n' >"docs/résumé.md"
+printf 'b\n' >"docs/tab	name.md"
+printf 'b\n' >"docs/line
+break.md"
+unusual="$(commit unusual)"
+assert_build "docs paths that git would quote skip the build" \
+  false push refs/heads/main "$lookalike" "$unusual" true
