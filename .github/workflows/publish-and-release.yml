@@ -12,14 +12,18 @@
 
 name: Build, Test & Push
 
-# Runs on one ref go one at a time, start to finish, so an older commit can
-# never publish or deploy after a newer one. Only pull-request runs are
-# cancelled once started: a run on main or a version tag pushes images and
-# dispatches a deploy, and must not be stopped partway through.
+# Runs on one ref never overlap: a run triggered while another is in progress
+# waits for it to finish. Only pull-request runs are cancelled once started: a
+# run on main or a version tag pushes images and dispatches a deploy, and must
+# not be stopped partway through.
 #
 # GitHub keeps a single waiting run per group. A run that has not started is
 # cancelled when a newer one queues, before it publishes anything, and that
 # includes a waiting manual production run on main. Re-run it if that happens.
+#
+# Nothing here checks that a run's commit is still the newest on its ref.
+# Re-running an older run by hand republishes and redeploys that older commit,
+# as it always has.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -63,8 +67,8 @@ jobs:
       #
       # The skip also requires a successful run of this workflow for the
       # previous head of main. A run for that commit that was cancelled while
-      # waiting, or failed, published nothing, so the docs-only push that
-      # follows it must build and carry its changes.
+      # waiting, or failed, did not finish publishing and dispatching, so the
+      # docs-only push that follows it must build and carry its changes.
       - name: Detect image changes
         id: detect
         env:

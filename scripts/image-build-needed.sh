@@ -6,8 +6,9 @@
 # any case where the changed files cannot be determined, so a doubt always
 # builds.
 #
-# The previous run matters because a run that was cancelled or failed published
-# nothing: the docs-only push after it has to build and carry its changes.
+# The previous run matters because a run that was cancelled or failed did not
+# finish publishing and dispatching (it may have published to some registries):
+# the docs-only push after it has to build and carry its changes.
 #
 # This reads the full diff from git. A workflow-level paths-ignore filter is
 # not used because GitHub evaluates it against a bounded list of changed files.
