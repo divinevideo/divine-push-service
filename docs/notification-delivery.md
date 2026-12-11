@@ -171,7 +171,13 @@ Monitor `push_delivery_policy_total` outcomes (`quiet_hours`,
 FCM and coalescing counters. These metric labels contain no recipient
 identifiers. The quiet-hours and timezone counters count device evaluations,
 including the final send-time recheck, and `cooldown` counts each re-evaluation
-of a requeued digest, rather than distinct notifications.
+of a requeued digest, rather than distinct notifications. For a social push
+sent on its own rather than in a digest (not a direct message), the first
+recipient of each event has the budget checked before the sender lookup. That
+check's `active`, `stale_visit`, `allowance_exhausted`, `cooldown` and
+`frequency_capped` refusals are then counted before the quiet-hours and device
+checks, so those outcomes can include recipients in quiet hours or with no
+eligible device.
 
 The additional Redis state is:
 

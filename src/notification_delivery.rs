@@ -544,6 +544,35 @@ pub async fn reserve_budget_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<BudgetDecision> {
+    decide_budget(pool, recipient, identity, settings, generation, class, true).await
+}
+
+/// The answer [`reserve_budget_for_class`] would give now, without taking a
+/// slot. It lets a caller drop a refused push before doing slow work for it;
+/// only the reservation lets a push go out.
+pub async fn check_budget_for_class(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    settings: &DeliverySettings,
+    generation: Option<u64>,
+    class: DeliveryClass,
+) -> Result<BudgetDecision> {
+    decide_budget(
+        pool, recipient, identity, settings, generation, class, false,
+    )
+    .await
+}
+
+async fn decide_budget(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    identity: &str,
+    settings: &DeliverySettings,
+    generation: Option<u64>,
+    class: DeliveryClass,
+    reserve: bool,
+) -> Result<BudgetDecision> {
     let (budget, generations) = class_budget_prefixes(class)?;
     let mut conn = pool
         .get()
@@ -553,6 +582,7 @@ pub async fn reserve_budget_for_class(
         local now = tonumber(redis.call('TIME')[1])
         local policy = ARGV[8]
         local prefs_key = KEYS[5]
+        local reserve = ARGV[9] == '1'
         -- @bypass
         local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
         for _, id in ipairs(expired) do redis.call('HDEL', KEYS[4], id) end
@@ -580,6 +610,7 @@ pub async fn reserve_budget_for_class(
               end
             end
           end
+          if not reserve then return {0, 0} end
           redis.call('ZADD', KEYS[1], now, ARGV[1])
           redis.call('EXPIRE', KEYS[1], 86400)
           redis.call('EXPIRE', KEYS[4], 86400)
@@ -598,6 +629,7 @@ pub async fn reserve_budget_for_class(
         end
         if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then return {5, 0} end
         if hour_count >= tonumber(ARGV[2]) then return {5, 0} end
+        if not reserve then return {0, 0} end
         redis.call('ZADD', KEYS[1], now, ARGV[1])
         redis.call('EXPIRE', KEYS[1], 86400)
         redis.call('HSET', KEYS[4], ARGV[1], string.format('%.0f', generation))
@@ -634,6 +666,7 @@ pub async fn reserve_budget_for_class(
         )
         .arg(crate::activity::STATE_TTL_SECS)
         .arg(class.policy_code())
+        .arg(u8::from(reserve))
         .key(crate::preferences::build_preferences_key(
             &recipient.to_hex(),
         ))

@@ -313,3 +313,124 @@ async fn instant_recipients_skip_the_gap_and_allowance_but_keep_the_hourly_cap()
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn checking_the_budget_gives_the_answer_without_taking_a_slot() {
+    use divine_push_service::notification_delivery::{
+        check_budget_for_class, reserve_budget_for_class, BudgetDecision, DeliveryClass,
+    };
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+    let pool = redis_store::create_pool(&url, 5).await.unwrap();
+    let recipient = Keys::generate().public_key();
+    let settings = DeliverySettings {
+        hourly_cap: 1,
+        ..Default::default()
+    };
+    let class = DeliveryClass::Nonurgent;
+    let check =
+        |identity| check_budget_for_class(&pool, &recipient, identity, &settings, None, class);
+    let key = format!("delivery_budget:{}", recipient.to_hex());
+    let mut conn = pool.get().await.unwrap();
+
+    assert_eq!(check("first").await.unwrap(), BudgetDecision::Allowed);
+    let taken: u64 = redis::cmd("ZCARD")
+        .arg(&key)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(taken, 0, "a check reserves nothing");
+
+    reserve_budget_for_class(&pool, &recipient, "first", &settings, None, class)
+        .await
+        .unwrap();
+    assert_eq!(check("second").await.unwrap(), BudgetDecision::Capped);
+
+    // A retry may use its own slot again, and only asking must not renew it.
+    let (now, _): (i64, i64) = redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+    redis::cmd("ZADD")
+        .arg(&key)
+        .arg(now - 600)
+        .arg("first")
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(check("first").await.unwrap(), BudgetDecision::Allowed);
+    let reserved_at: i64 = redis::cmd("ZSCORE")
+        .arg(&key)
+        .arg("first")
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(reserved_at, now - 600);
+
+    redis::cmd("DEL")
+        .arg(&key)
+        .arg(format!("delivery_generations:{}", recipient.to_hex()))
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn checking_the_budget_spends_no_absence_allowance() {
+    use divine_push_service::notification_delivery::{
+        check_budget_for_class, reserve_budget_for_class, BudgetDecision, DeliveryClass,
+    };
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+    let pool = redis_store::create_pool(&url, 5).await.unwrap();
+    let recipient = Keys::generate().public_key();
+    let settings = DeliverySettings::default();
+    let class = DeliveryClass::Nonurgent;
+    // Summarized applies the allowance; a reported visit makes it count.
+    preferences::set_user_preferences(
+        &pool,
+        &recipient.to_hex(),
+        &UserPreferences {
+            delivery_mode: DeliveryMode::Summarized,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let state = format!("notification_activity:{}", recipient.to_hex());
+    let mut conn = pool.get().await.unwrap();
+    redis::cmd("HSET")
+        .arg(&state)
+        .arg("activity_reported")
+        .arg(1)
+        .arg("absence_used")
+        .arg(0)
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+    let used = || async {
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("HGET")
+            .arg(&state)
+            .arg("absence_used")
+            .query_async::<u64>(&mut *conn)
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(
+        check_budget_for_class(&pool, &recipient, "first", &settings, None, class)
+            .await
+            .unwrap(),
+        BudgetDecision::Allowed
+    );
+    assert_eq!(used().await, 0, "a check spends no allowance");
+    reserve_budget_for_class(&pool, &recipient, "first", &settings, None, class)
+        .await
+        .unwrap();
+    assert_eq!(used().await, 1);
+
+    redis::cmd("DEL")
+        .arg(&state)
+        .arg(format!("delivery_budget:{}", recipient.to_hex()))
+        .arg(format!("delivery_generations:{}", recipient.to_hex()))
+        .arg(preferences::build_preferences_key(&recipient.to_hex()))
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+}

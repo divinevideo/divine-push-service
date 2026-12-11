@@ -1226,7 +1226,9 @@ the original and dropped from an edit would be told "posted a new vine" about a
 video they were already pushed about.
 
 Delivery is capped at one push per (subscriber, creator) per
-`new_post_rate_limit_secs`. The window is opened only on a *delivered* push
+`new_post_rate_limit_secs`. The exception is an episode of a series the person
+belled, when they use Instant delivery: the window does not stop it, but the
+hourly and daily caps still can. The window is opened only on a *delivered* push
 (check-then-set-on-success, mirroring the video-coordinate dedup) so a failed FCM
 send does not burn the user's hour. The cost is that two replicas handling
 different videos from the same creator in the same instant can both pass the
