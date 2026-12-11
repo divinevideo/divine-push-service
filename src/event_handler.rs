@@ -2741,24 +2741,22 @@ async fn send_notification_trigger_to_user(
     // A visit during an awaited lookup must suppress the old work, rather than
     // treating it as activity in the new account generation.
     let mut collapse_key = None;
-    // Instant delivery pushes every like and repost as it happens; only a
-    // recipient in Summarized mode has them coalesced.
-    if delivery_mode == preferences::DeliveryMode::Summarized
-        && matches!(
-            delivery_type,
-            NotificationType::Like | NotificationType::Repost
-        )
-    {
+    if matches!(
+        delivery_type,
+        NotificationType::Like | NotificationType::Repost
+    ) {
         if let Some(event) = trigger.nostr_event() {
-            if state.settings.service.coalesce_immediate_limit == 0
-                && coalesce_target(event).is_none()
+            let coalescing = delivery_mode == preferences::DeliveryMode::Summarized;
+            let target = coalesce_target(event);
+            if target.is_none()
+                && (!coalescing || state.settings.service.coalesce_immediate_limit == 0)
             {
-                // A reaction without a canonical target cannot establish an
-                // activity count and must not fall through to an immediate push.
+                // Without a post reference there is no activity to count and
+                // no post for an Instant notification to open.
                 crate::notification_delivery::outcome("missing_activity_target");
                 return Ok(());
             }
-            if let Some(target) = coalesce_target(event) {
+            if let Some(target) = target.filter(|_| coalescing) {
                 let event_id_hex = event.id.to_hex();
                 let actor_hex = event.pubkey.to_hex();
                 let decision = coalesce::ingest_for_generation(
@@ -3454,8 +3452,7 @@ fn parse_coordinate(address: &str) -> Option<ReferencedCoordinate> {
 ///
 /// A summary groups interactions by the post they point at, so an event with
 /// neither an event reference nor an addressable coordinate cannot be
-/// coalesced without mixing posts in one count. Those events keep the
-/// immediate path.
+/// coalesced without mixing posts in one count.
 ///
 /// Grouping uses the *directly acted-upon* object. For `e` references that is
 /// the **last** lowercase `e` tag: NIP-25 puts the reacted event last when a
@@ -12093,14 +12090,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn targetless_like_cannot_bypass_buffer_from_first_policy() {
-        let Some(pool) = test_redis_pool().await else {
-            return;
-        };
+    async fn targetless_like_is_ignored_in_both_delivery_modes() {
+        let pool = test_redis_pool().await.expect("Redis required");
         let owner = Keys::generate().public_key();
         let device = format!("synthetic-targetless-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &device).await.unwrap();
-        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
         let mock = MockFcmSender::new();
         let mut state = test_app_state(
             crate::config::Settings::new().unwrap(),
@@ -12108,21 +12102,20 @@ mod tests {
             FcmClient::new_with_impl(Box::new(mock.clone())),
         );
         state.settings.service.coalesce_immediate_limit = 0;
-        let like = EventBuilder::new(Kind::Reaction, "+")
-            .tag(Tag::public_key(owner))
-            .sign_with_keys(&Keys::generate())
-            .unwrap();
-        send_notification_to_user(
-            &state,
-            &like,
-            &owner,
-            NotificationType::Like,
-            &test_copy(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert!(mock.get_sent_messages().is_empty());
+        for mode in [
+            preferences::DeliveryMode::Instant,
+            preferences::DeliveryMode::Summarized,
+        ] {
+            choose_delivery(&pool, &owner, mode).await;
+            let like = EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::public_key(owner))
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            handle_content_event(&state, &like, CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(mock.get_sent_messages().is_empty(), "{mode:?}");
+        }
         redis_store::remove_token(&pool, &owner, &device)
             .await
             .unwrap();
