@@ -313,3 +313,60 @@ async fn instant_recipients_skip_the_gap_and_allowance_but_keep_the_hourly_cap()
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn checking_the_budget_gives_the_answer_without_taking_a_slot() {
+    use divine_push_service::notification_delivery::{
+        check_budget_for_class, reserve_budget_for_class, BudgetDecision, DeliveryClass,
+    };
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+    let pool = redis_store::create_pool(&url, 5).await.unwrap();
+    let recipient = Keys::generate().public_key();
+    let settings = DeliverySettings {
+        hourly_cap: 1,
+        ..Default::default()
+    };
+    let class = DeliveryClass::Nonurgent;
+    let check =
+        |identity| check_budget_for_class(&pool, &recipient, identity, &settings, None, class);
+    let key = format!("delivery_budget:{}", recipient.to_hex());
+    let mut conn = pool.get().await.unwrap();
+
+    assert_eq!(check("first").await.unwrap(), BudgetDecision::Allowed);
+    let taken: u64 = redis::cmd("ZCARD")
+        .arg(&key)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(taken, 0, "a check reserves nothing");
+
+    reserve_budget_for_class(&pool, &recipient, "first", &settings, None, class)
+        .await
+        .unwrap();
+    assert_eq!(check("second").await.unwrap(), BudgetDecision::Capped);
+
+    // A retry may use its own slot again, and only asking must not renew it.
+    let (now, _): (i64, i64) = redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+    redis::cmd("ZADD")
+        .arg(&key)
+        .arg(now - 600)
+        .arg("first")
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(check("first").await.unwrap(), BudgetDecision::Allowed);
+    let reserved_at: i64 = redis::cmd("ZSCORE")
+        .arg(&key)
+        .arg("first")
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(reserved_at, now - 600);
+
+    redis::cmd("DEL")
+        .arg(&key)
+        .arg(format!("delivery_generations:{}", recipient.to_hex()))
+        .query_async::<()>(&mut *conn)
+        .await
+        .unwrap();
+}

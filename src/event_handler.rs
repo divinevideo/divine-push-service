@@ -2031,6 +2031,10 @@ impl LazyEventCopy {
         }
     }
 
+    fn is_resolved(&self) -> bool {
+        self.cell.initialized()
+    }
+
     async fn get(&self, state: &AppState, event: Option<&Event>) -> &EventScopedCopy {
         self.cell
             .get_or_init(|| {
@@ -2851,8 +2855,44 @@ async fn send_notification_trigger_to_user(
         "Found FCM tokens for recipient"
     );
 
-    // Every gate that could drop this recipient is behind us, so this delivery
-    // is the one that pays for the event's copy — once, for all recipients.
+    let delivery_class = if trigger.contact().is_some() {
+        crate::notification_delivery::DeliveryClass::ContactMessage
+    } else if notification_type == NotificationType::DirectMessage {
+        crate::notification_delivery::DeliveryClass::DirectMessage
+    } else {
+        crate::notification_delivery::DeliveryClass::Nonurgent
+    };
+
+    // Resolving the copy can wait seconds for the sender's name, and the event
+    // loop handles one event at a time. Ask the delivery policy first, so the
+    // likes a busy post gets past its author's cap cannot hold up everyone
+    // else's events. A coalesced like is already bounded by the recipient's
+    // token bucket, which the preflight below refunds.
+    if delivery_class == crate::notification_delivery::DeliveryClass::Nonurgent
+        && collapse_key.is_none()
+        && !copy.is_resolved()
+    {
+        match crate::notification_delivery::check_budget_for_class(
+            &state.redis_pool,
+            target_pubkey,
+            &work_identity,
+            &state.settings.service.delivery,
+            Some(visit_generation),
+            delivery_class,
+        )
+        .await
+        {
+            Ok(crate::notification_delivery::BudgetDecision::Allowed) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                redis_store::release_recipient_event_claim(&state.redis_pool, &recipient_claim)
+                    .await?;
+                return Err(error);
+            }
+        }
+    }
+
+    // This delivery pays for the event's copy — once, for all recipients.
     let copy = tokio::select! {
         biased;
         _ = token.cancelled() => {
@@ -2886,13 +2926,6 @@ async fn send_notification_trigger_to_user(
         }
     };
 
-    let delivery_class = if trigger.contact().is_some() {
-        crate::notification_delivery::DeliveryClass::ContactMessage
-    } else if notification_type == NotificationType::DirectMessage {
-        crate::notification_delivery::DeliveryClass::DirectMessage
-    } else {
-        crate::notification_delivery::DeliveryClass::Nonurgent
-    };
     let preflight = async {
         let awake = delivery_tokens(
             state,
@@ -9712,6 +9745,65 @@ mod tests {
         redis_store::remove_token(&pool, &owner, &token)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_never_looks_up_the_sender() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        for refusal in ["hourly cap", "app in the foreground"] {
+            let owner = Keys::generate().public_key();
+            let token = format!("refused-lookup-{}", owner.to_hex());
+            add_awake_test_token(&pool, &owner, &token).await.unwrap();
+            let mock = MockFcmSender::new();
+            let state = test_app_state(
+                crate::config::Settings::new().unwrap(),
+                pool.clone(),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            // Whether handling one new like looked up the person who sent it.
+            let like = || async {
+                let event = EventBuilder::new(Kind::Reaction, "+")
+                    .tag(Tag::event(test_event_id(10_604)))
+                    .tag(Tag::public_key(owner))
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap();
+                let copy = LazyEventCopy::for_targets(&[]);
+                send_notification_to_user(
+                    &state,
+                    &event,
+                    &owner,
+                    NotificationType::Like,
+                    &copy,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                copy.is_resolved()
+            };
+            let mut allowed = 0;
+            if refusal == "hourly cap" {
+                allowed = state.settings.service.delivery.hourly_cap;
+                for _ in 0..allowed {
+                    assert!(like().await, "a push that goes out names its sender");
+                }
+            } else {
+                crate::activity::record_activity(
+                    &pool,
+                    &owner,
+                    &crate::activity::ActivityUpdate {
+                        session_id: uuid::Uuid::new_v4(),
+                        sequence: 1,
+                        visit: 1,
+                        state: crate::activity::ActivityState::Foreground,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+
+            assert!(!like().await, "{refusal}");
+            assert_eq!(mock.get_sent_messages().len() as u64, allowed, "{refusal}");
+        }
     }
 
     #[tokio::test]
