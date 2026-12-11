@@ -1,7 +1,25 @@
 use divine_push_service::{
     notification_delivery::{in_quiet_hours, reserve_budget, DeliverySettings},
+    preferences::{self, DeliveryMode, UserPreferences},
     redis_store,
 };
+
+async fn choose(
+    pool: &redis_store::RedisPool,
+    recipient: &nostr_sdk::PublicKey,
+    mode: DeliveryMode,
+) {
+    preferences::set_user_preferences(
+        pool,
+        &recipient.to_hex(),
+        &UserPreferences {
+            delivery_mode: mode,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
 use nostr_sdk::Keys;
 
 #[test]
@@ -134,11 +152,31 @@ async fn quiet_and_unknown_devices_do_not_silence_an_awake_device() {
     redis_store::add_or_update_token(&pool, &recipient, "synthetic-legacy-device")
         .await
         .unwrap();
+    choose(&pool, &recipient, DeliveryMode::Summarized).await;
     let mut tokens = social_tokens(&pool, &recipient, &DeliverySettings::default())
         .await
         .unwrap();
     tokens.sort();
     assert_eq!(tokens, ["synthetic-awake-device"]);
+
+    // Instant delivery reaches every registered device, at any local hour and
+    // with or without timezone data.
+    choose(&pool, &recipient, DeliveryMode::Instant).await;
+    let mut tokens = social_tokens(&pool, &recipient, &DeliverySettings::default())
+        .await
+        .unwrap();
+    tokens.sort();
+    assert_eq!(
+        tokens,
+        [
+            "synthetic-awake-device",
+            "synthetic-legacy-device",
+            "synthetic-quiet-device"
+        ]
+    );
+    preferences::delete_user_preferences(&pool, &recipient.to_hex())
+        .await
+        .unwrap();
     for token in [
         "synthetic-quiet-device",
         "synthetic-awake-device",
@@ -203,4 +241,75 @@ async fn named_registration_overrides_offset_and_is_removed_with_token() {
         .await
         .unwrap();
     assert!(name.is_none());
+}
+
+#[tokio::test]
+async fn instant_recipients_skip_the_gap_and_allowance_but_keep_the_hourly_cap() {
+    use divine_push_service::notification_delivery::{reserve_budget_for_class, DeliveryClass};
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+    let pool = redis_store::create_pool(&url, 5).await.unwrap();
+    let settings = DeliverySettings::default();
+
+    // No stored preferences reads as Instant: back-to-back pushes go out
+    // without waiting for a six-hour gap or a two-push allowance.
+    let instant = Keys::generate().public_key();
+    for i in 0..settings.hourly_cap {
+        assert!(
+            reserve_budget(&pool, &instant, &format!("instant:{i}"), &settings)
+                .await
+                .unwrap(),
+            "instant push {i} must go out at once"
+        );
+    }
+    assert!(
+        !reserve_budget(&pool, &instant, "instant:over-cap", &settings)
+            .await
+            .unwrap(),
+        "the hourly cap still bounds instant pushes"
+    );
+
+    // Summarized keeps the six-hour gap.
+    let summarized = Keys::generate().public_key();
+    choose(&pool, &summarized, DeliveryMode::Summarized).await;
+    assert!(
+        reserve_budget(&pool, &summarized, "summarized:0", &settings)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !reserve_budget(&pool, &summarized, "summarized:1", &settings)
+            .await
+            .unwrap()
+    );
+
+    // Campaigns keep the gap even for an Instant recipient.
+    let campaign_target = Keys::generate().public_key();
+    for (i, expected) in [(0, true), (1, false)] {
+        let decision = reserve_budget_for_class(
+            &pool,
+            &campaign_target,
+            &format!("campaign:{i}"),
+            &settings,
+            None,
+            DeliveryClass::Campaign,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decision == divine_push_service::notification_delivery::BudgetDecision::Allowed,
+            expected,
+            "campaign {i}"
+        );
+    }
+
+    let mut conn = pool.get().await.unwrap();
+    for owner in [instant, summarized, campaign_target] {
+        redis::cmd("DEL")
+            .arg(format!("delivery_budget:{}", owner.to_hex()))
+            .arg(format!("delivery_generations:{}", owner.to_hex()))
+            .arg(format!("user_preferences:{}", owner.to_hex()))
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+    }
 }

@@ -588,12 +588,13 @@ async fn deliver(
         );
     }
 
-    match crate::notification_delivery::reserve_budget_for_generation(
+    match crate::notification_delivery::reserve_budget_for_class(
         &state.redis_pool,
         &recipient,
         &format!("campaign:{}", delivery.idempotency_key),
         &state.settings.service.delivery,
         Some(visit_generation),
+        crate::notification_delivery::DeliveryClass::Campaign,
     )
     .await
     {
@@ -612,12 +613,13 @@ async fn deliver(
     }
     let mut payload = campaign_payload(delivery, &recipient);
     crate::notification_delivery::immediate_delivery(&mut payload);
-    match crate::notification_delivery::validate_reservation(
+    match crate::notification_delivery::validate_reservation_for_class(
         &state.redis_pool,
         &recipient,
         &format!("campaign:{}", delivery.idempotency_key),
         &state.settings.service.delivery,
         Some(visit_generation),
+        crate::notification_delivery::DeliveryClass::Campaign,
     )
     .await
     {
@@ -1728,7 +1730,10 @@ mod tests {
             preferences::set_user_preferences_with_campaign_consent(
                 &pool,
                 &base.recipient_pubkey,
-                &preferences::UserPreferences { kinds: vec![] },
+                &preferences::UserPreferences {
+                    kinds: vec![],
+                    ..Default::default()
+                },
                 consent,
             )
             .await
@@ -2553,7 +2558,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &pending.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -2583,7 +2591,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &pending.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -2620,7 +2631,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &pending.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -2718,7 +2732,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &quiet.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
