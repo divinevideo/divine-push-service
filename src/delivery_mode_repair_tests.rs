@@ -34,11 +34,24 @@ impl QueryPolicy for Watch {
                 self.asked.lock().unwrap().extend(ids.iter().copied());
             }
             self.entered.notify_one();
-            if self
-                .refuse
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            // A compare-exchange loop rather than `fetch_update`, which newer
+            // toolchains deprecate under `-D warnings`, so this builds on both.
+            let mut left = self.refuse.load(Ordering::SeqCst);
+            let refused = loop {
+                if left == 0 {
+                    break false;
+                }
+                match self.refuse.compare_exchange(
+                    left,
+                    left - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break true,
+                    Err(current) => left = current,
+                }
+            };
+            if refused {
                 return PolicyResult::Reject("rate-limited: slow down".into());
             }
             self.permits.acquire().await.unwrap().forget();
