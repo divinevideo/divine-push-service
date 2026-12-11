@@ -1477,7 +1477,10 @@ mod tests {
             crate::preferences::set_user_preferences(
                 &pool,
                 &owner.public_key().to_hex(),
-                &crate::preferences::UserPreferences { kinds: vec![1059] },
+                &crate::preferences::UserPreferences {
+                    kinds: vec![1059],
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();

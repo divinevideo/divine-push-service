@@ -1,8 +1,13 @@
 //! Shared delivery limits for social pushes, summaries, and campaigns.
 //!
 //! Suppression affects pushes only; it does not create durable inbox entries.
-//! Unknown timezone suppresses nonessential delivery. Opening the application
-//! resets the absence allowance without erasing cooldown or send identities.
+//! Each person's delivery mode (kind 3083 `deliveryMode`) decides how much of
+//! this applies. Instant, the default, skips quiet hours, the timezone
+//! requirement, the minimum gap and the absence allowance; Summarized applies
+//! all of them. Both keep foreground suppression and the hourly and daily caps.
+//! Campaigns always follow the Summarized rules.
+//! Opening the application resets the absence allowance without erasing
+//! cooldown or send identities.
 
 use crate::{
     error::{Result, ServiceError},
@@ -49,8 +54,11 @@ pub fn in_quiet_hours(offset_minutes: i32, now: i64, settings: &DeliverySettings
     }
 }
 
-/// Unknown timezone suppresses a nonessential social push.
-/// Quiet work is suppressed rather than replayed as a morning burst.
+/// The devices a social, summary or direct-message push goes to now.
+///
+/// For a recipient in Instant mode that is every registered device. In
+/// Summarized mode an unknown timezone suppresses the push, and quiet work is
+/// suppressed rather than replayed as a morning burst.
 pub async fn social_tokens(
     pool: &RedisPool,
     recipient: &PublicKey,
@@ -58,6 +66,11 @@ pub async fn social_tokens(
 ) -> Result<Vec<String>> {
     let now = chrono::Utc::now().timestamp();
     let devices = redis_store::get_tokens_with_timezone_offsets(pool, recipient).await?;
+    if crate::preferences::get_delivery_mode(pool, &recipient.to_hex()).await?
+        == crate::preferences::DeliveryMode::Instant
+    {
+        return Ok(devices.into_iter().map(|(token, _)| token).collect());
+    }
     let mut tokens = Vec::new();
     for (token, offset) in devices {
         if offset.is_none() {
@@ -113,10 +126,16 @@ impl BudgetDecision {
     }
 }
 
-/// Only direct messages bypass the nonurgent allowance and cooldown.
+/// Direct messages always bypass the nonurgent allowance and cooldown;
+/// nonurgent pushes bypass them for a recipient in Instant mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryClass {
+    /// Social pushes and like/repost summaries. Subject to the allowance and
+    /// cooldown only for a recipient who chose Summarized delivery.
     Nonurgent,
+    /// Campaigns. Share the nonurgent budget and are always subject to its
+    /// allowance and cooldown, whatever the recipient's delivery mode.
+    Campaign,
     /// Moderation notices and report outcomes. Shares the hourly and daily
     /// guardrails with nonurgent pushes.
     DirectMessage,
@@ -134,7 +153,7 @@ impl DeliveryClass {
     /// Budget keys for the classes that share the hourly and daily bounds.
     fn budget_prefixes(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
         match self {
-            Self::Nonurgent => Some((
+            Self::Nonurgent | Self::Campaign => Some((
                 "delivery_budget",
                 "delivery_generations",
                 "delivery_dm_budget",
@@ -149,7 +168,36 @@ impl DeliveryClass {
             Self::ContactMessage => None,
         }
     }
+
+    /// How the reservation scripts treat the allowance and cooldown:
+    /// `0` reads the recipient's delivery mode, `1` always bypasses them
+    /// (direct messages), `2` always applies them (campaigns).
+    fn policy_code(self) -> u8 {
+        match self {
+            Self::DirectMessage => 1,
+            Self::Campaign => 2,
+            Self::Nonurgent | Self::ContactMessage => 0,
+        }
+    }
 }
+
+/// Lua that sets `bypass` for the reservation scripts: whether this push skips
+/// the nonurgent allowance and cooldown. `policy` is
+/// [`DeliveryClass::policy_code`] and `prefs_key` the recipient's stored
+/// preferences, whose `deliveryMode` is Instant unless it is `summarized`.
+const BYPASS_LUA: &str = r#"
+        local bypass = policy == '1'
+        if policy == '0' then
+          bypass = true
+          local raw = redis.call('GET', prefs_key)
+          if raw then
+            local ok, prefs = pcall(cjson.decode, raw)
+            if ok and type(prefs) == 'table' and prefs['deliveryMode'] == 'summarized' then
+              bypass = false
+            end
+          end
+        end
+"#;
 
 fn shared_budget_prefixes(
     class: DeliveryClass,
@@ -508,9 +556,11 @@ pub async fn reserve_budget_for_class(
         .get()
         .await
         .map_err(|e| ServiceError::Internal(e.to_string()))?;
-    let decision: (u64, u64) = redis::Script::new(r#"
+    let script = r#"
         local now = tonumber(redis.call('TIME')[1])
-        local direct_message = ARGV[8] == '1'
+        local policy = ARGV[8]
+        local prefs_key = KEYS[7]
+        -- @bypass
         for _, pair in ipairs({{KEYS[1], KEYS[4]}, {KEYS[5], KEYS[6]}}) do
           local expired = redis.call('ZRANGEBYSCORE', pair[1], '-inf', now - 86400)
           for _, id in ipairs(expired) do redis.call('HDEL', pair[2], id) end
@@ -531,7 +581,7 @@ pub async fn reserve_budget_for_class(
           if tonumber(previous_score) <= now - 3600 and hour_count >= tonumber(ARGV[2]) then return {5, 0} end
           -- Nonurgent retries cannot jump a newer nonurgent notification.
           -- Refresh their attempt time so subsequent sends wait a full gap.
-          if not direct_message then
+          if not bypass then
             local latest = redis.call('ZREVRANGE', KEYS[1], 0, 1, 'WITHSCORES')
             for i = 1, #latest, 2 do
               if latest[i] ~= ARGV[1] then
@@ -548,7 +598,7 @@ pub async fn reserve_budget_for_class(
         local reported = redis.call('HEXISTS', KEYS[2], 'activity_reported') == 1
         local used = redis.call('ZCARD', KEYS[1])
         if reported then used = tonumber(redis.call('HGET', KEYS[2], 'absence_used') or '0') end
-        if not direct_message then
+        if not bypass then
           if used >= tonumber(ARGV[5]) then return {3, 0} end
           local latest = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')
           if #latest > 0 then
@@ -562,23 +612,46 @@ pub async fn reserve_budget_for_class(
         redis.call('EXPIRE', KEYS[1], 86400)
         redis.call('HSET', KEYS[4], ARGV[1], string.format('%.0f', generation))
         redis.call('EXPIRE', KEYS[4], 86400)
-        if not direct_message and reported then
+        if not bypass and reported then
           redis.call('HSET', KEYS[2], 'absence_used', used + 1)
           redis.call('EXPIRE', KEYS[2], ARGV[7], 'NX')
         end
         return {0, 0}
-    "#).key(format!("{budget}:{}", recipient.to_hex()))
-        .key(format!("{}{}", crate::activity::STATE_PREFIX, recipient.to_hex()))
-        .key(format!("{}{}", crate::activity::ACTIVE_PREFIX, recipient.to_hex()))
-        .key(format!("{generations}:{}",recipient.to_hex()))
-        .key(format!("{other_budget}:{}",recipient.to_hex()))
-        .key(format!("{other_generations}:{}",recipient.to_hex()))
-        .arg(identity).arg(settings.hourly_cap).arg(settings.daily_cap)
-        .arg(settings.min_interval_secs).arg(settings.absence_cap)
-        .arg(generation.map(|generation|generation.to_string()).unwrap_or_default())
+    "#
+    .replace("        -- @bypass\n", BYPASS_LUA);
+    let decision: (u64, u64) = redis::Script::new(&script)
+        .key(format!("{budget}:{}", recipient.to_hex()))
+        .key(format!(
+            "{}{}",
+            crate::activity::STATE_PREFIX,
+            recipient.to_hex()
+        ))
+        .key(format!(
+            "{}{}",
+            crate::activity::ACTIVE_PREFIX,
+            recipient.to_hex()
+        ))
+        .key(format!("{generations}:{}", recipient.to_hex()))
+        .key(format!("{other_budget}:{}", recipient.to_hex()))
+        .key(format!("{other_generations}:{}", recipient.to_hex()))
+        .arg(identity)
+        .arg(settings.hourly_cap)
+        .arg(settings.daily_cap)
+        .arg(settings.min_interval_secs)
+        .arg(settings.absence_cap)
+        .arg(
+            generation
+                .map(|generation| generation.to_string())
+                .unwrap_or_default(),
+        )
         .arg(crate::activity::STATE_TTL_SECS)
-        .arg(u8::from(class == DeliveryClass::DirectMessage))
-        .invoke_async(&mut *conn).await.map_err(ServiceError::Redis)?;
+        .arg(class.policy_code())
+        .key(crate::preferences::build_preferences_key(
+            &recipient.to_hex(),
+        ))
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)?;
     let decision = match decision {
         (0, _) => BudgetDecision::Allowed,
         (1, _) => BudgetDecision::Active,
@@ -613,8 +686,9 @@ pub async fn validate_reservation(
     .await
 }
 
-/// Recheck presence and visit fencing for either class. Only nonurgent work
-/// rechecks and refreshes the shared nonurgent cooldown.
+/// Recheck presence and visit fencing for any shared class. Campaigns, and
+/// nonurgent work for a recipient in Summarized mode, also recheck the
+/// nonurgent cooldown.
 pub async fn validate_reservation_for_class(
     pool: &RedisPool,
     recipient: &PublicKey,
@@ -628,8 +702,10 @@ pub async fn validate_reservation_for_class(
         .get()
         .await
         .map_err(|error| ServiceError::Internal(error.to_string()))?;
-    redis::Script::new(
-        r#"
+    let script = r#"
+        local policy = ARGV[4]
+        local prefs_key = KEYS[6]
+        -- @bypass
         local now = tonumber(redis.call('TIME')[1])
         redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
         if redis.call('ZCARD', KEYS[3]) > 0 then return 0 end
@@ -644,7 +720,7 @@ pub async fn validate_reservation_for_class(
         end
         local reserved_generation = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
         if generation ~= reserved_generation then return 0 end
-        if ARGV[4] ~= '1' then
+        if not bypass then
           local latest = redis.call('ZREVRANGE', KEYS[1], 0, 1, 'WITHSCORES')
           for i = 1, #latest, 2 do
             if latest[i] ~= ARGV[1] and tonumber(latest[i + 1]) + tonumber(ARGV[3]) > now then
@@ -656,33 +732,37 @@ pub async fn validate_reservation_for_class(
         redis.call('EXPIRE', KEYS[1], 86400)
         redis.call('EXPIRE', KEYS[4], 86400)
         return 1
-    "#,
-    )
-    .key(format!("{budget}:{}", recipient.to_hex()))
-    .key(format!(
-        "{}{}",
-        crate::activity::STATE_PREFIX,
-        recipient.to_hex()
-    ))
-    .key(format!(
-        "{}{}",
-        crate::activity::ACTIVE_PREFIX,
-        recipient.to_hex()
-    ))
-    .key(format!("{generations}:{}", recipient.to_hex()))
-    .key(format!("{other_budget}:{}", recipient.to_hex()))
-    .arg(identity)
-    .arg(
-        generation
-            .map(|generation| generation.to_string())
-            .unwrap_or_default(),
-    )
-    .arg(settings.min_interval_secs)
-    .arg(u8::from(class == DeliveryClass::DirectMessage))
-    .arg(settings.hourly_cap)
-    .invoke_async(&mut *conn)
-    .await
-    .map_err(ServiceError::Redis)
+    "#
+    .replace("        -- @bypass\n", BYPASS_LUA);
+    redis::Script::new(&script)
+        .key(format!("{budget}:{}", recipient.to_hex()))
+        .key(format!(
+            "{}{}",
+            crate::activity::STATE_PREFIX,
+            recipient.to_hex()
+        ))
+        .key(format!(
+            "{}{}",
+            crate::activity::ACTIVE_PREFIX,
+            recipient.to_hex()
+        ))
+        .key(format!("{generations}:{}", recipient.to_hex()))
+        .key(format!("{other_budget}:{}", recipient.to_hex()))
+        .arg(identity)
+        .arg(
+            generation
+                .map(|generation| generation.to_string())
+                .unwrap_or_default(),
+        )
+        .arg(settings.min_interval_secs)
+        .arg(class.policy_code())
+        .arg(settings.hourly_cap)
+        .key(crate::preferences::build_preferences_key(
+            &recipient.to_hex(),
+        ))
+        .invoke_async(&mut *conn)
+        .await
+        .map_err(ServiceError::Redis)
 }
 
 /// Keep provider storage short so offline devices do not replay old activity.

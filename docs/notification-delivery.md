@@ -1,8 +1,23 @@
 # Notification delivery policy
 
+Each person chooses how their pushes are delivered, in the app's notification
+settings, carried as `deliveryMode` in kind 3083:
+
+- **Instant**, the default for every account that has not chosen otherwise
+  (including every account whose preferences predate the choice): a push as
+  soon as its event happens. It skips the absence allowance, the six-hour gap,
+  quiet hours, the timezone requirement and like/repost coalescing, and an
+  episode of a series the person belled is pushed even inside the per-creator
+  new-post window. It keeps foreground suppression, the hourly and daily caps,
+  the one-hour event-age cutoff, preferences, visit fencing and deduplication.
+- **Summarized**: the visit-based interruption policy below, unchanged.
+
+Campaigns always follow the Summarized rules, whatever the recipient chose.
+
 Nonurgent social pushes, like/repost digests, and campaigns share one
 per-account interruption policy, reserved atomically in Redis across replicas
-and device tokens:
+and device tokens. For a recipient in Instant mode only the shared hourly and
+daily bounds and foreground suppression apply to their social pushes:
 
 - At most two nonurgent pushes between visits (`absence_cap`) after an account
   reports authenticated activity through `POST /internal/v1/activity`. A visit
@@ -45,8 +60,9 @@ that weaken the visit policy: quiet hours must wrap midnight and cover
 21:00–06:59, the gap must be at least six hours, and the absence cap must be 1
 or 2.
 
-Quiet hours use each device's local time. Social notifications and summaries
-suppressed at night are not queued for morning. These gates only discard pushes;
+Quiet hours use each device's local time. For a recipient in Summarized mode,
+social notifications and summaries suppressed at night are not queued for
+morning; a recipient in Instant mode gets them at once on every device. These gates only discard pushes;
 they do not create inbox entries. The client inbox depends on separate backend
 notification rows, and not every category (notably bell new-post fan-out) has a
 guaranteed durable row. A suppressed or expired push can therefore be the only
@@ -66,8 +82,8 @@ Encrypted kind 3079 registration accepts optional `timezone` (IANA name) and
 without re-registration. Offsets remain supported for existing apps. Invalid
 names fall back to an offset; absent/invalid optional timezone data does not
 reject a token registration. Tokens without usable timezone data receive no
-social, direct-message, or campaign pushes, except through the staff-only
-campaign bridge described above.
+campaign pushes, except through the staff-only campaign bridge described above,
+and, for a recipient in Summarized mode, no social or direct-message pushes.
 The mobile app refreshes registration on resume after the zone or offset changes.
 Travel while an app stays closed cannot be detected by the server.
 

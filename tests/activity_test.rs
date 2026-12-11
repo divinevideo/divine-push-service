@@ -3,6 +3,7 @@ use divine_push_service::{
     notification_delivery::{
         reserve_budget_for_generation, validate_reservation, BudgetDecision, DeliverySettings,
     },
+    preferences::{self, DeliveryMode, UserPreferences},
     redis_store::{self, RedisPool},
 };
 use nostr_sdk::{Keys, PublicKey};
@@ -16,8 +17,20 @@ async fn setup_unregistered() -> (RedisPool, PublicKey) {
     )
 }
 
+/// A registered recipient in Summarized mode, the visit-based interruption
+/// policy this file covers. Instant mode bypasses the allowance and the gap.
 async fn setup() -> (RedisPool, PublicKey) {
     let (pool, owner) = setup_unregistered().await;
+    preferences::set_user_preferences(
+        &pool,
+        &owner.to_hex(),
+        &UserPreferences {
+            delivery_mode: DeliveryMode::Summarized,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     redis_store::add_or_update_token(
         &pool,
         &owner,

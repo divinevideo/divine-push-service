@@ -852,6 +852,11 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
         kinds: Option<Vec<u16>>,
         #[serde(default)]
         campaigns_enabled: bool,
+        // Belongs to the kind-list group: applied only with `kinds`, and an
+        // omitted or unknown value is Instant. Read as a loose JSON value so a
+        // non-string cannot discard the rest of the snapshot.
+        #[serde(default)]
+        delivery_mode: Option<serde_json::Value>,
         // Read leniently so malformed ticket entries cannot discard valid
         // entries or ordinary preference changes in the same snapshot.
         // `None` (omitted, null or not a list) leaves the stored set unchanged.
@@ -878,7 +883,16 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
             return Ok(());
         }
     };
-    let prefs = payload.kinds.map(|kinds| UserPreferences { kinds });
+    let delivery_mode = preferences::DeliveryMode::from_wire(
+        payload
+            .delivery_mode
+            .as_ref()
+            .and_then(serde_json::Value::as_str),
+    );
+    let prefs = payload.kinds.map(|kinds| UserPreferences {
+        kinds,
+        delivery_mode,
+    });
     // Keep enough candidates to fill the active cap after subtracting all
     // retained revocations atomically in Redis. Incoming lists are validated
     // and deduplicated here; the final active cap is applied in that script.
@@ -2585,6 +2599,14 @@ async fn send_notification_trigger_to_user(
         )
     };
 
+    // Direct messages carry no stored preferences here; their bypasses are
+    // decided by their delivery class instead.
+    let delivery_mode = prefs
+        .as_ref()
+        .map_or(preferences::DeliveryMode::Instant, |prefs| {
+            prefs.delivery_mode
+        });
+
     let mut delivery_type = notification_type;
     if let Some(prefs) = prefs.filter(|prefs| !delivery_type.is_enabled(prefs)) {
         let can_fall_back_to_bell = if trigger.kind().as_u16() == KIND_VIDEO
@@ -2647,7 +2669,19 @@ async fn send_notification_trigger_to_user(
             }
         };
 
-        if within_window {
+        // In Instant mode an episode of a series the recipient belled is
+        // always pushed; the per-creator window only spaces out other videos.
+        let belled_episode = within_window
+            && delivery_mode == preferences::DeliveryMode::Instant
+            && match series::episode_series(event) {
+                Some(episode) => {
+                    redis_store::is_series_watcher(&state.redis_pool, &episode, target_pubkey)
+                        .await?
+                }
+                None => false,
+            };
+
+        if within_window && !belled_episode {
             info!(
                 event_id = %event_id,
                 target_pubkey = %target_pubkey,
@@ -2707,10 +2741,14 @@ async fn send_notification_trigger_to_user(
     // A visit during an awaited lookup must suppress the old work, rather than
     // treating it as activity in the new account generation.
     let mut collapse_key = None;
-    if matches!(
-        delivery_type,
-        NotificationType::Like | NotificationType::Repost
-    ) {
+    // Instant delivery pushes every like and repost as it happens; only a
+    // recipient in Summarized mode has them coalesced.
+    if delivery_mode == preferences::DeliveryMode::Summarized
+        && matches!(
+            delivery_type,
+            NotificationType::Like | NotificationType::Repost
+        )
+    {
         if let Some(event) = trigger.nostr_event() {
             if state.settings.service.coalesce_immediate_limit == 0
                 && coalesce_target(event).is_none()
@@ -3523,6 +3561,26 @@ mod tests {
         );
     }
 
+    /// Store `mode` as the owner's delivery choice, keeping their stored
+    /// kinds (and with them any DM consent) unchanged.
+    async fn choose_delivery(
+        pool: &redis_store::RedisPool,
+        owner: &PublicKey,
+        mode: preferences::DeliveryMode,
+    ) {
+        let defaults = crate::config::Settings::new()
+            .unwrap()
+            .notification
+            .default_preferences;
+        let mut prefs = preferences::get_user_preferences(pool, &owner.to_hex(), &defaults)
+            .await
+            .unwrap();
+        prefs.delivery_mode = mode;
+        preferences::set_user_preferences(pool, &owner.to_hex(), &prefs)
+            .await
+            .unwrap();
+    }
+
     async fn test_redis_pool() -> Option<redis_store::RedisPool> {
         let redis_url =
             std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
@@ -3700,7 +3758,10 @@ mod tests {
         let user = Keys::generate();
         let service_keys = Keys::generate();
         let token = format!("deregistration-owner-{}", user.public_key().to_hex());
-        let expected_preferences = preferences::UserPreferences { kinds: vec![7] };
+        let expected_preferences = preferences::UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
         let settings = crate::config::Settings::new().unwrap();
 
         add_awake_test_token(&pool, &user.public_key(), &token)
@@ -3758,7 +3819,10 @@ mod tests {
             "deregistration-transfer-{}",
             first_user.public_key().to_hex()
         );
-        let expected_preferences = preferences::UserPreferences { kinds: vec![16] };
+        let expected_preferences = preferences::UserPreferences {
+            kinds: vec![16],
+            ..Default::default()
+        };
         let settings = crate::config::Settings::new().unwrap();
 
         add_awake_test_token(&pool, &first_user.public_key(), &token)
@@ -4089,7 +4153,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &user_hex,
-            &UserPreferences { kinds: vec![7] },
+            &UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -4712,7 +4779,10 @@ mod tests {
         let user = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("vanish-untagged-{}", user_hex);
-        let expected_preferences = UserPreferences { kinds: vec![7] };
+        let expected_preferences = UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
 
         add_awake_test_token(&pool, &user.public_key(), &token)
             .await
@@ -4767,7 +4837,10 @@ mod tests {
         let user = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("vanish-replay-{}", user_hex);
-        let expected_preferences = UserPreferences { kinds: vec![16] };
+        let expected_preferences = UserPreferences {
+            kinds: vec![16],
+            ..Default::default()
+        };
 
         add_awake_test_token(&pool, &user.public_key(), &token)
             .await
@@ -4838,7 +4911,10 @@ mod tests {
         let service = Keys::generate();
         let user_hex = user.public_key().to_hex();
         let token = format!("vanish-stale-{}", user_hex);
-        let expected_preferences = UserPreferences { kinds: vec![16] };
+        let expected_preferences = UserPreferences {
+            kinds: vec![16],
+            ..Default::default()
+        };
 
         add_awake_test_token(&pool, &user.public_key(), &token)
             .await
@@ -5601,6 +5677,12 @@ mod tests {
         )
         .await
         .unwrap();
+        choose_delivery(
+            &pool,
+            &user.public_key(),
+            preferences::DeliveryMode::Summarized,
+        )
+        .await;
 
         // 2. Account receives a kind-34236 video mention (sent via FCM, writing
         //    per-recipient event and video-coordinate dedup claims) and a kind-7
@@ -6250,6 +6332,12 @@ mod tests {
             matches!(outcome, redis_store::DeviceControlOutcome::Applied { .. }),
             "the re-registration restores the account"
         );
+        choose_delivery(
+            &pool,
+            &user.public_key(),
+            preferences::DeliveryMode::Summarized,
+        )
+        .await;
         // The re-registered account claims again through the same script.
         let outcome =
             redis_store::try_claim_recipient_event(&pool, &like.id, &user.public_key(), 3600)
@@ -6491,7 +6579,10 @@ mod tests {
             .custom_created_at(Timestamp::from(now - 30))
             .sign_with_keys(&user)
             .unwrap();
-        let prefs = crate::preferences::UserPreferences { kinds: vec![7] };
+        let prefs = crate::preferences::UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
         assert!(
             !crate::preferences::apply_preference_event(
                 &pool,
@@ -8955,7 +9046,10 @@ mod tests {
             preferences::set_user_preferences(
                 &pool,
                 &recipient.to_hex(),
-                &UserPreferences { kinds },
+                &UserPreferences {
+                    kinds,
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -9080,7 +9174,10 @@ mod tests {
         preferences::set_user_preferences(
             pool,
             &user.public_key().to_hex(),
-            &UserPreferences { kinds: vec![1059] },
+            &UserPreferences {
+                kinds: vec![1059],
+                ..Default::default()
+            },
         )
         .await
     }
@@ -9140,7 +9237,10 @@ mod tests {
             preferences::set_user_preferences(
                 &pool,
                 &owner.to_hex(),
-                &UserPreferences { kinds: vec![7] },
+                &UserPreferences {
+                    kinds: vec![7],
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -9273,6 +9373,7 @@ mod tests {
         )
         .await
         .unwrap();
+        choose_delivery(&pool, &recipient, preferences::DeliveryMode::Summarized).await;
         let session_id = uuid::Uuid::new_v4();
         for (sequence, state) in [
             (1, crate::activity::ActivityState::Foreground),
@@ -9430,6 +9531,7 @@ mod tests {
                     .unwrap();
                 }
             }
+            choose_delivery(&pool, &recipient, preferences::DeliveryMode::Summarized).await;
             let mock = MockFcmSender::new();
             let mut state = test_app_state(
                 crate::config::Settings::new().unwrap(),
@@ -9486,6 +9588,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instant_direct_messages_reach_quiet_and_timezone_less_devices() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        for reason in ["quiet", "unknown"] {
+            let user = Keys::generate();
+            let recipient = user.public_key();
+            let token = format!("synthetic-dm-instant-{reason}-{}", recipient.to_hex());
+            let offset = (reason == "quiet").then(|| {
+                let hour = (chrono::Utc::now().timestamp().rem_euclid(86400) / 3600) as i32;
+                ((23 - hour + 12).rem_euclid(24) - 12) * 60
+            });
+            register_dm_test_device(&pool, &user, &token, offset)
+                .await
+                .unwrap();
+            choose_delivery(&pool, &recipient, preferences::DeliveryMode::Instant).await;
+            let mock = MockFcmSender::new();
+            let mut state = test_app_state(
+                crate::config::Settings::new().unwrap(),
+                pool.clone(),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            state.settings.service.delivery = Default::default();
+            send_direct_message_notification(
+                &state,
+                test_event_id(10603),
+                &recipient,
+                DirectMessageKind::ModerationNotice,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mock.get_sent_messages().len(),
+                1,
+                "an Instant DM to a {reason} device must go out at once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn instant_likes_and_reposts_are_each_pushed_without_coalescing() {
+        let _guard = crate::coalesce::test_lock().lock().await;
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // The shipped settings: account digests for Summarized recipients.
+        let settings = crate::config::Settings::new().unwrap();
+        assert_eq!(settings.service.coalesce_immediate_limit, 0);
+        let author = Keys::generate();
+        let owner = author.public_key();
+        let token = format!("instant-likes-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        let mock = MockFcmSender::new();
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        let post = EventBuilder::new(Kind::TextNote, "a post")
+            .sign_with_keys(&author)
+            .unwrap();
+        let mut sent_ids = Vec::new();
+        for (kind, notification_type) in [
+            (Kind::Reaction, NotificationType::Like),
+            (Kind::Reaction, NotificationType::Like),
+            (Kind::Repost, NotificationType::Repost),
+        ] {
+            let event = EventBuilder::new(kind, "+")
+                .tag(Tag::event(post.id))
+                .tag(Tag::public_key(owner))
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            sent_ids.push(event.id.to_hex());
+            send_notification_to_user(
+                &state,
+                &event,
+                &owner,
+                notification_type,
+                &test_copy(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let sent = mock.get_sent_messages();
+        assert_eq!(sent.len(), 3, "each interaction is pushed as it happens");
+        assert!(
+            sent.iter()
+                .all(|(_, payload)| payload.collapse_key.is_none()),
+            "instant pushes are not coalesced"
+        );
+        let mut conn = pool.get().await.unwrap();
+        for id in &sent_ids {
+            let disposition: bool = redis::cmd("EXISTS")
+                .arg(format!("coalesce:disp:{id}:{}", owner.to_hex()))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert!(!disposition, "no coalescing state for an instant push");
+        }
+        drop(conn);
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn disabled_direct_messages_are_skipped() {
         let Some(pool) = test_redis_pool().await else {
             return;
@@ -9500,7 +9708,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &recipient.to_hex(),
-            &UserPreferences { kinds: vec![7] },
+            &UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -9540,7 +9751,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &recipient.to_hex(),
-            &UserPreferences { kinds: vec![1059] },
+            &UserPreferences {
+                kinds: vec![1059],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -10889,7 +11103,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &watcher.public_key().to_hex(),
-            &UserPreferences { kinds: vec![34236] },
+            &UserPreferences {
+                kinds: vec![34236],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -11824,6 +12041,7 @@ mod tests {
         let owner = Keys::generate().public_key();
         let device = format!("capped-like-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &device).await.unwrap();
+        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
         assert!(crate::notification_delivery::reserve_budget(
             &pool,
             &owner,
@@ -11882,6 +12100,7 @@ mod tests {
         let owner = Keys::generate().public_key();
         let device = format!("synthetic-targetless-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &device).await.unwrap();
+        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
         let mock = MockFcmSender::new();
         let mut state = test_app_state(
             crate::config::Settings::new().unwrap(),
@@ -11991,6 +12210,7 @@ mod tests {
         let owner = author.public_key();
         let token = format!("coalesce-e2e-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
 
         let mock = MockFcmSender::new();
         let state = test_app_state(
@@ -12350,7 +12570,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &subscriber.0.to_hex(),
-            &UserPreferences { kinds: vec![7] },
+            &UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -12574,6 +12797,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_series_pushes_share_the_creators_rate_limit() {
+        assert_second_series_episode_inside_the_creator_window(
+            preferences::DeliveryMode::Summarized,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn instant_delivery_pushes_every_belled_series_episode() {
+        assert_second_series_episode_inside_the_creator_window(preferences::DeliveryMode::Instant)
+            .await;
+    }
+
+    async fn assert_second_series_episode_inside_the_creator_window(
+        mode: preferences::DeliveryMode,
+    ) {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
@@ -12583,6 +12821,7 @@ mod tests {
         let other_series = test_series(&creator, "rate-limited-other-series");
         let subscriber =
             series_test_subscriber(&pool, &[], &[series.clone(), other_series.clone()]).await;
+        choose_delivery(&pool, &subscriber.0, mode).await;
         let mock = MockFcmSender::new();
         let state = series_test_state(&pool, &mock);
 
@@ -12619,15 +12858,24 @@ mod tests {
         let mut conn = pool.get().await.unwrap();
         redis::cmd("DEL")
             .arg(format!("notify_series_watchers:{}", other_series.as_str()))
+            .arg(preferences::build_preferences_key(&subscriber.0.to_hex()))
             .query_async::<()>(&mut *conn)
             .await
             .unwrap();
 
-        assert_eq!(after_first, vec![subscriber.1]);
-        assert_eq!(
-            after_second, after_first,
-            "the window is per creator, so another series of theirs is held back too"
-        );
+        assert_eq!(after_first, vec![subscriber.1.clone()]);
+        if mode == preferences::DeliveryMode::Summarized {
+            assert_eq!(
+                after_second, after_first,
+                "the window is per creator, so another series of theirs is held back too"
+            );
+        } else {
+            assert_eq!(
+                after_second,
+                vec![subscriber.1.clone(), subscriber.1],
+                "an Instant subscriber gets every episode of a belled series"
+            );
+        }
     }
 
     #[tokio::test]
@@ -12661,7 +12909,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &subscriber.0.to_hex(),
-            &UserPreferences { kinds: vec![34236] },
+            &UserPreferences {
+                kinds: vec![34236],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -13827,6 +14078,52 @@ mod tests {
             )
             .await
             .unwrap());
+        }
+
+        #[tokio::test]
+        async fn the_delivery_mode_travels_with_the_kind_list() {
+            let fixture = Fixture::new().await;
+            let owner = fixture.owner().to_hex();
+            let mode = || preferences::get_delivery_mode(&fixture.state.redis_pool, &owner);
+
+            // No choice stored yet: Instant.
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Instant);
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [7],
+                    "deliveryMode": "summarized",
+                }))
+                .await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Summarized);
+
+            // A snapshot without the kind list leaves the choice alone.
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": [] }))
+                .await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Summarized);
+
+            // A kind list without a mode, or with an unknown or non-string
+            // one, is Instant, and the rest of the snapshot still applies.
+            for unknown in [
+                serde_json::json!({ "kinds": [7, 16] }),
+                serde_json::json!({ "kinds": [7, 16], "deliveryMode": "hourly" }),
+                serde_json::json!({ "kinds": [7, 16], "deliveryMode": 3 }),
+            ] {
+                fixture
+                    .apply(serde_json::json!({
+                        "kinds": [7],
+                        "deliveryMode": "summarized",
+                    }))
+                    .await;
+                fixture.apply(unknown.clone()).await;
+                assert_eq!(
+                    mode().await.unwrap(),
+                    preferences::DeliveryMode::Instant,
+                    "{unknown}"
+                );
+                assert_eq!(fixture.stored_kinds().await, vec![7, 16], "{unknown}");
+            }
         }
 
         fn revocations(range: std::ops::Range<u64>) -> Vec<String> {

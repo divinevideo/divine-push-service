@@ -56,7 +56,7 @@ authenticated internal hook; all other rows are watched in production config.
 | Repost | 16 | Repost of user's note (p-tag) |
 | DirectMessage | 1059 | Triggered only by the authenticated internal hook. The relay listener deliberately does not ingest gift wraps because a raw wrap does not reveal whether it is chat, a sender self-copy, a reaction, or a file message |
 | NewPost | 34236 | A creator the user belled published a video, or a series the user belled got a new episode. The only type whose recipients do not come from a `p` tag on the trigger event — see [New-post subscriptions](#new-post-subscriptions-bells) |
-| activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts; replaces per-event Like and Repost pushes by default — see [Like and Repost coalescing](#like-and-repost-coalescing) |
+| activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts; replaces per-event Like and Repost pushes for a recipient in Summarized delivery mode — see [Like and Repost coalescing](#like-and-repost-coalescing) |
 
 > **Note:** Divine video comments are NIP-22 `kind:1111`, not `kind:1`. They notify both the **root author** (uppercase `P` — the video owner, so they hear about comments on their video) and the **direct parent author** (lowercase `p` — for a reply, the parent comment's author). The two coincide for a top-level comment and are deduplicated. Every such push carries the authoritative root-video coordinate (see [Routing & attribution contract](#routing--attribution-contract)), so a reply to someone else's comment still routes to the correct video instead of a guessed one. The service does not subscribe to kind-1 text notes because Divine does not surface them in the notification Inbox.
 
@@ -134,8 +134,8 @@ When the triggering event is not addressable and carries no addressable referenc
 ### Internal direct-message hook
 
 DM pushes bypass the nonurgent two-push allowance and six-hour gap. They retain
-preferences, presence, timezone/quiet-hour checks, replay deduplication and visit
-fencing. Moderation notices and report outcomes share the
+preferences, presence, replay deduplication and visit fencing, and the
+timezone/quiet-hour checks for a recipient in Summarized delivery mode. Moderation notices and report outcomes share the
 five-per-hour/twenty-per-day guardrails with other pushes; contact messages
 (`direct_message`, below) have their own guardrail and neither spend nor are
 limited by the shared one.
@@ -468,6 +468,10 @@ The `pubkey` field is present either way.
 
 ## Like and Repost coalescing
 
+Coalescing applies only to a recipient who chose Summarized delivery (kind
+3083 `deliveryMode`). In Instant mode, the default, every like and repost is
+pushed as it happens, bounded only by the shared hourly and daily caps.
+
 One popular post must not buzz its author once per like. With the default
 `coalesce_immediate_limit` of `0`, kinds 7 (Like) and 16 (Repost) buffer from
 the first interaction into one account digest per recipient, visit generation,
@@ -552,10 +556,16 @@ Users can optionally send a Kind 3083 event to control which notification types 
 {
   "kinds": [1, 7, 16, 1059],
   "campaignsEnabled": false,
+  "deliveryMode": "instant",
   "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
   "dmTicketRevokedHashes": []
 }
 ```
+
+`deliveryMode` is `"instant"` (the default, also used when it is omitted or
+unrecognized) or `"summarized"`, and is stored with `kinds`. See
+[`notification-delivery.md`](notification-delivery.md) for what each mode
+applies.
 
 Ticket registration updates can omit ordinary preferences:
 
@@ -568,8 +578,8 @@ Ticket registration updates can omit ordinary preferences:
 
 When `kinds` is omitted, the service changes only the ticket groups that are
 present. Stored notification kinds, campaign consent and their version stamp
-are untouched. `campaignsEnabled` has no effect without `kinds`. Registration
-maintenance must omit both ordinary preference fields. An explicit `kinds: []`
+are untouched. `campaignsEnabled` and `deliveryMode` have no effect without
+`kinds`. Registration maintenance must omit the ordinary preference fields. An explicit `kinds: []`
 is still an ordinary opt-out, and a payload carrying `kinds` still defaults
 omitted `campaignsEnabled` to false.
 

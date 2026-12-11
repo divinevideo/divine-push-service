@@ -1710,7 +1710,10 @@ mod tests {
             crate::preferences::apply_preference_event(
                 &pool,
                 &preference,
-                Some(&crate::preferences::UserPreferences { kinds: vec![1059] }),
+                Some(&crate::preferences::UserPreferences {
+                    kinds: vec![1059],
+                    ..Default::default()
+                }),
                 false,
                 Some(&[hash]),
                 None,
@@ -1779,7 +1782,10 @@ mod tests {
                 "consent" => crate::preferences::set_user_preferences(
                     &pool,
                     &owner.public_key().to_hex(),
-                    &crate::preferences::UserPreferences { kinds: vec![] },
+                    &crate::preferences::UserPreferences {
+                        kinds: vec![],
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap(),
