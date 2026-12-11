@@ -333,7 +333,10 @@ pub(crate) async fn apply_preference_event(
             local applied = 0
             -- The stored event applies again: during a deploy, an older version
             -- that did not know a field may have stored it first, without it.
-            if ARGV[3] ~= '' and (newer(KEYS[1]) or redis.call('GET', KEYS[1]) == stamp) then
+            -- Stored whole already, it is neither written nor reported again.
+            local again = redis.call('GET', KEYS[1]) == stamp
+                and (redis.call('GET', KEYS[2]) ~= ARGV[3] or redis.call('GET', KEYS[3]) ~= ARGV[4])
+            if ARGV[3] ~= '' and (newer(KEYS[1]) or again) then
                 redis.call('MSET', KEYS[1], stamp, KEYS[2], ARGV[3], KEYS[3], ARGV[4])
                 applied = 1
             end
