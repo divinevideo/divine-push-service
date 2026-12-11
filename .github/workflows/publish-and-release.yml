@@ -12,10 +12,11 @@
 
 name: Build, Test & Push
 
+# Only pull-request runs are grouped here, so a newer commit on a pull request
+# cancels the run for the older one. Every other run gets a group of its own at
+# this level and is serialized per job instead: see the docker and deploy jobs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Only pull-request runs are cancelled. A run on main or a version tag pushes
-  # images and dispatches a deploy, and must never be stopped partway through.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
@@ -23,11 +24,6 @@ on:
     branches: [main]
     tags:
       - 'v*'
-    # Applies to branch pushes only: GitHub does not evaluate path filters for
-    # tag pushes, so a version tag always runs. The image contains neither path.
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -43,7 +39,34 @@ env:
   GCP_REGION: us-central1
 
 jobs:
+  changes:
+    name: Detect image changes
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # A push to main that changes only README.md or docs/** builds, publishes
+      # and deploys nothing. Everything else, and any doubt, builds.
+      - name: Detect image changes
+        id: detect
+        env:
+          AFTER: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          build="$(scripts/image-build-needed.sh "$EVENT_NAME" "$REF" "$BEFORE" "$AFTER")"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Image build needed: $build" >> "$GITHUB_STEP_SUMMARY"
+
   test:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     services:
       redis:
@@ -64,7 +87,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Test deploy payload contract
-        run: scripts/deploy-payload-contract-test.sh
+        run: |
+          scripts/deploy-payload-contract-test.sh
+          scripts/image-build-needed-test.sh
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -86,9 +111,18 @@ jobs:
 
   docker:
     name: Build & Push
-    needs: test
+    needs: [changes, test]
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
+    # Registry pushes for one ref go one at a time and are never cancelled once
+    # started. GitHub keeps a single waiting job per group: a job that has not
+    # started is cancelled when a newer one queues, and that includes a waiting
+    # manual production run on main. Re-run it if that happens. A run that
+    # builds nothing gets a group of its own, so a docs-only push can never
+    # displace a waiting build.
+    concurrency:
+      group: ${{ github.workflow }}-publish-${{ needs.changes.outputs.build == 'true' && github.ref || github.run_id }}
+      cancel-in-progress: false
     permissions:
       id-token: write
       contents: read
@@ -169,6 +203,8 @@ jobs:
           repository: containers-staging
           region: ${{ env.GCP_REGION }}
 
+      # A failure here fails the job before the deploy dispatch on purpose: a
+      # tag must not reach Staging unless Production can pull it for promotion.
       - name: Push to Production
         if: steps.deploy-payload.outputs.push_production == 'true'
         uses: divinevideo/divine-github-actions/docker-push-gcp@v1
@@ -203,9 +239,14 @@ jobs:
 
   deploy:
     name: Trigger Deploy
-    needs: docker
+    needs: [changes, docker]
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
+    # Dispatches for one ref go one at a time, in the order their images were
+    # published, and are never cancelled once started.
+    concurrency:
+      group: ${{ github.workflow }}-deploy-${{ needs.changes.outputs.build == 'true' && github.ref || github.run_id }}
+      cancel-in-progress: false
     environment: staging
 
     steps:
