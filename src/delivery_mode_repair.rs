@@ -6,6 +6,15 @@
 //! from. The repair fetches that event by id and author, reads its mode, and
 //! writes it only while the record and its stamp are still the ones it read.
 //! It never creates a record.
+//!
+//! It runs at every start rather than stopping itself after a clean pass: a
+//! rollback to an older version would store records without the field again,
+//! and a "done" marker would hide them.
+//!
+//! TODO(#NNN): remove this module and its start in `nostr_listener.rs` once
+//! production has run it, its last start logged no unfilled records (or the
+//! rest are accepted), and no version from before `deliveryMode` can be
+//! deployed again.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 

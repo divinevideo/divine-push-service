@@ -257,8 +257,10 @@ impl PreferenceWrite {
 /// again when it arrives a second time, so when an older and a newer version
 /// both apply it during a deploy, the newer one fills in a field the older one
 /// dropped. [`crate::delivery_mode_repair`] fills it in for records stored
-/// before the deploy. An explicit empty active list clears registrations; an
-/// empty revoked list never removes evidence.
+/// before the deploy. TODO(#NNN): drop the same-event reapply with that
+/// module, once no version from before `deliveryMode` can run beside this one.
+/// An explicit empty active list clears registrations; an empty revoked list
+/// never removes evidence.
 ///
 /// A snapshot published at or before the account's recorded deletion instant
 /// is dropped whole — every group, the DM-ticket halves included — so relay
