@@ -9626,50 +9626,44 @@ mod tests {
     #[tokio::test]
     async fn instant_likes_and_reposts_are_each_pushed_without_coalescing() {
         let _guard = crate::coalesce::test_lock().lock().await;
-        let Some(pool) = test_redis_pool().await else {
-            return;
-        };
-        // The shipped settings: account digests for Summarized recipients.
+        let pool = test_redis_pool().await.expect("Redis required");
         let settings = crate::config::Settings::new().unwrap();
-        assert_eq!(settings.service.coalesce_immediate_limit, 0);
+        let coalesce_immediate_limit = settings.service.coalesce_immediate_limit;
+        let delivery = settings.service.delivery.clone();
         let author = Keys::generate();
         let owner = author.public_key();
         let token = format!("instant-likes-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &token).await.unwrap();
         let mock = MockFcmSender::new();
-        let state = test_app_state(
+        let mut state = test_app_state(
             settings,
             pool.clone(),
             FcmClient::new_with_impl(Box::new(mock.clone())),
         );
+        state.settings.service.coalesce_immediate_limit = coalesce_immediate_limit;
+        state.settings.service.delivery = delivery;
         let post = EventBuilder::new(Kind::TextNote, "a post")
             .sign_with_keys(&author)
             .unwrap();
         let mut sent_ids = Vec::new();
-        for (kind, notification_type) in [
-            (Kind::Reaction, NotificationType::Like),
-            (Kind::Reaction, NotificationType::Like),
-            (Kind::Repost, NotificationType::Repost),
-        ] {
+        for kind in [Kind::Reaction, Kind::Reaction, Kind::GenericRepost] {
             let event = EventBuilder::new(kind, "+")
                 .tag(Tag::event(post.id))
                 .tag(Tag::public_key(owner))
                 .sign_with_keys(&Keys::generate())
                 .unwrap();
             sent_ids.push(event.id.to_hex());
-            send_notification_to_user(
-                &state,
-                &event,
-                &owner,
-                notification_type,
-                &test_copy(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            handle_content_event(&state, &event, CancellationToken::new())
+                .await
+                .unwrap();
         }
         let sent = mock.get_sent_messages();
         assert_eq!(sent.len(), 3, "each interaction is pushed as it happens");
+        let types: Vec<_> = sent
+            .iter()
+            .map(|(_, payload)| payload.data.as_ref().unwrap()["type"].as_str())
+            .collect();
+        assert_eq!(types, ["like", "like", "repost"]);
         assert!(
             sent.iter()
                 .all(|(_, payload)| payload.collapse_key.is_none()),
