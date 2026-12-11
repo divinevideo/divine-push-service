@@ -172,12 +172,14 @@ FCM and coalescing counters. These metric labels contain no recipient
 identifiers. The quiet-hours and timezone counters count device evaluations,
 including the final send-time recheck, and `cooldown` counts each re-evaluation
 of a requeued digest, rather than distinct notifications. For a social push
-sent on its own rather than in a digest (not a direct message), the first
-recipient of each event has the budget checked before the sender lookup. That
-check's `active`, `stale_visit`, `allowance_exhausted`, `cooldown` and
-`frequency_capped` refusals are then counted before the quiet-hours and device
-checks, so those outcomes can include recipients in quiet hours or with no
-eligible device.
+sent on its own rather than in a digest (not a direct message), each recipient
+reached before the event's sender lookup has run has the budget checked first.
+That check's `active`, `stale_visit`, `allowance_exhausted`, `cooldown` and
+`frequency_capped` refusals are counted after the initial device check but
+before the final quiet-hours and device recheck, so those outcomes can include
+recipients who would have been held for quiet hours or had no eligible device at
+send time. Once the sender lookup has run, and for coalesced likes, the order is
+unchanged.
 
 The additional Redis state is:
 
