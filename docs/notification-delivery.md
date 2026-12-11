@@ -10,7 +10,7 @@ settings, carried as `deliveryMode` in kind 3083:
   episode of a series the person belled is pushed even inside the per-creator
   new-post window. It keeps foreground suppression, the hourly and daily caps,
   the one-hour event-age cutoff, preferences, visit fencing and deduplication.
-- **Summarized**: the visit-based interruption policy below, unchanged.
+- **Summarized**: applies the visit-based interruption policy below.
 
 Campaigns always follow the Summarized rules, whatever the recipient chose.
 
@@ -36,20 +36,21 @@ daily bounds and foreground suppression apply to their social pushes:
   and twenty per day. Moderation notices and report outcomes have their own
   five-per-hour, twenty-per-day bounds, counted separately: in Instant mode
   social pushes can reach their caps within an hour, and a moderation notice
-  refused by a full shared cap would never be sent. DM preferences,
-  timezone/quiet-hour checks, replay deduplication, visit fencing, and final
-  provider preflight still apply.
+  refused by a full shared cap would never be sent. DM preferences, replay
+  deduplication, visit fencing, and final provider preflight apply in both
+  modes. Summarized also checks device timezone and quiet hours.
 - Contact direct messages (`direct_message`, authorized by the recipient's push
   ticket) are the exception: they have their own bound of 60 per rolling hour
   and one decision per recipient and ticket every 30 seconds, and neither spend
-  nor are limited by the five/twenty bounds. Presence, visit fencing and
-  quiet hours still apply. See the developer guide's contact-messages section.
+  nor are limited by the five/twenty bounds. Presence and visit fencing apply
+  in both modes. Summarized also checks device timezone and quiet hours. See
+  the developer guide's contact-messages section.
 
 Retries reuse their identity and keep their allowance and visit generation;
 failed or ambiguous provider attempts conservatively keep their slot. Work
 captured before a visit is dropped rather than sent after it. A comment,
 mention, new-post, or direct-message push refused by this policy is dropped,
-not queued. Likes and reposts buffer from the first interaction into one
+not queued. In Summarized mode, likes and reposts buffer from the first interaction into one
 `activityDigest` push per account, visit, and two-hour bucket; a digest refused
 only by the six-hour gap is requeued for the remaining gap, and one refused for
 any other reason is dropped. Counts describe the selected two-hour bucket;
@@ -90,8 +91,9 @@ and, for a recipient in Summarized mode, no social or direct-message pushes.
 The mobile app refreshes registration on resume after the zone or offset changes.
 Travel while an app stays closed cannot be detected by the server.
 
-Social events older than one hour are not newly pushed. Existing coalesced groups
-retain their configured logical lifetime. All sends request immediate provider
+Social events older than one hour are not newly pushed. Already buffered digests
+retain their configured lifetime and can still flush after a switch to Instant.
+All sends request immediate provider
 delivery (`android.ttl=0s`, `apns-expiration=0`) rather than storing alerts for an
 offline device and replaying them later. This intentionally trades offline push
 catch-up for timely alerts; it does not remove existing inbox rows. Provider transport

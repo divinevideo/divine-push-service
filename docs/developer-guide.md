@@ -469,8 +469,8 @@ The `pubkey` field is present either way.
 ## Like and Repost coalescing
 
 Coalescing applies only to a recipient who chose Summarized delivery (kind
-3083 `deliveryMode`). In Instant mode, the default, every like and repost is
-pushed as it happens, bounded only by the shared hourly and daily caps.
+3083 `deliveryMode`). In Instant mode, the default, eligible likes and
+reposts are sent individually within the shared hourly and daily caps.
 
 One popular post must not buzz its author once per like. With the default
 `coalesce_immediate_limit` of `0`, kinds 7 (Like) and 16 (Repost) buffer from
