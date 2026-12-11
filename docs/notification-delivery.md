@@ -144,7 +144,7 @@ background warming, receipt-to-open thumbnail reuse, foreground/background/
 terminated delivery, offline delivery, and changed timezone on resume. OS-denied
 background execution must leave the normal notification tap path usable.
 Monitor `push_delivery_policy_total` outcomes (`quiet_hours`,
-`timezone_unknown`, `expired`, `missing_activity_target`, `active`,
+`timezone_unknown`, `expired`, `muted`, `missing_activity_target`, `active`,
 `stale_visit`, `allowance_exhausted`, `cooldown`, `frequency_capped`) and
 `push_activity_total` outcomes (`visit`, `renewed_or_stale`, `session_limit`) alongside existing
 FCM and coalescing counters. These metric labels contain no recipient

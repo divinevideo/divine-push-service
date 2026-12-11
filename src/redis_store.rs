@@ -1801,6 +1801,7 @@ pub async fn gate_account_purge(
           and redis.call('EXISTS', KEYS[25]) == 0
           and redis.call('EXISTS', KEYS[26]) == 0
           and redis.call('EXISTS', KEYS[27]) == 0
+          and redis.call('EXISTS', KEYS[28]) == 0
         if not empty then
           write_record()
         end
@@ -1871,6 +1872,7 @@ pub async fn gate_account_purge(
             crate::notification_delivery::CONTACT_GENERATIONS_PREFIX,
             hex
         ))
+        .key(crate::mute_list::stamp_key(pubkey))
         .arg(lock_secs)
         .arg(claim_secs)
         .arg(event_id.to_hex())

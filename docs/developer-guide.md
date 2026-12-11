@@ -39,6 +39,7 @@ sequenceDiagram
 | 3083 | Client → Relay → Service | Update notification preferences (optional) |
 | 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges every account-scoped record it holds for the signer — see [Account deletion](#account-deletion) |
 | 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions: creators as `p` tags and series as `a` tags (a Divine extension). Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
+| 10000 | Client → Relay → Service | NIP-51 mute list: the public `p` tags name people whose actions must not push the list's owner — see [Muted and blocked people](#muted-and-blocked-people) |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
 
@@ -709,6 +710,8 @@ every account-scoped key the service holds for the signer:
   watcher sets of series the account authored — swept member-by-member, so
   subscribers whose bell lists postdate the vanish survive and mark a
   restored series creator whose author claims are preserved
+- the account's own mute list, unless it postdates the vanish; other
+  people's lists that name the account are theirs and stay
 - like/repost coalescing state: emission window, throttle, pending groups and
   per-event dispositions
 - per-recipient delivery claims (`dedup:{event-id}:{recipient}` and the
@@ -998,12 +1001,13 @@ because a relay may answer a REQ with only its newest stored events, or with
 fewer than the page size while still holding older ones — one unbounded query
 could silently omit every older vanish, and a short page is therefore not an
 exit. NIP-01's `until` is inclusive, so a page boundary re-offers the previous
-page's oldest event: a page that yields nothing new steps the cursor below
-the boundary second and warns — the one lossy case is a boundary second
-holding more events than the page size, which only a larger page reaches —
-and a cursor that cannot advance at all, a relay answering every query
-identically, ends the walk instead of spinning. The walk is also bounded by a
-page cap, so a flood of kind-62 events cannot keep one fetch paging and
+page's oldest event: a page that goes no further back than the boundary second
+steps the cursor below it and warns — the one lossy case is a second holding
+more events than the page size, which only a larger page reaches — and a
+cursor that cannot advance at all, because the relay ignores `until`, ends the
+walk instead of spinning. A complete walk also warns at its last step, so the
+warning alone does not mean that anything was missed. The walk is also bounded
+by a page cap, so a flood of kind-62 events cannot keep one fetch paging and
 enqueueing indefinitely. A deletion published during a relay
 outage longer than the one-hour live lookback is therefore recovered at the
 next reconnect, and one published while the service was down is recovered at
@@ -1062,10 +1066,10 @@ Two properties are load-bearing:
   historical query is likewise unbounded by `since` and pages backward with
   `until`, using `notify_list_history_limit` as the per-page size valve.
   Because NIP-01's `until` is inclusive, a page boundary re-offers the
-  previous page's oldest event; a page that yields nothing new steps the
-  cursor back a second and keeps paging rather than stopping, so a relay
-  that answers with only its newest events cannot strand same-second peers
-  below the boundary.
+  previous page's oldest event; a page that goes no further back than that
+  second steps the cursor below it, warns, and keeps paging rather than
+  stopping, so neither a relay that answers with only its newest events nor
+  a busy second can strand the older lists.
   Without historical replay, a restart against a fresh Redis silently drops
   every bell until each user republishes.
 - **Notify lists are idempotent without an event claim.**
@@ -1291,6 +1295,51 @@ not get its old bells back from history; its first *new* list applies (it
 postdates the tombstone) and restores the account (see
 [Account deletion](#account-deletion)).
 
+## Muted and blocked people
+
+Divine's apps publish a mute and a block the same way: a public `p` tag on the
+account's NIP-51 mute list (kind 10000). Nothing a listed person does sends the
+list's owner a push: not a comment, reply, mention, like, repost, or a new post
+from a bell the owner set on them or on one of their series. `src/mute_list.rs`
+holds the whole feature.
+
+**What is not affected.** Moderation notices, report outcomes and campaigns come
+from Divine rather than from a person, so no list can stop them. Contact direct
+messages carry no sender identity; the apps revoke that person's push ticket
+instead. Muted hashtags, words and threads, and entries encrypted in `content`,
+are not read.
+
+**Where it is checked.** Once per push in `send_notification_trigger_to_user`,
+for recipients with an eligible device, before the event is claimed, counted or
+charged to a budget. Queued new-post pages and retries go through the same
+function, so they see a mute made while they waited. A like/repost digest is
+checked again when it goes out: each counted action keeps a hash of who acted,
+and the ones from people muted since are subtracted. A per-post summary
+(`coalesce_immediate_limit` above 0) keeps only its first actor, so it is dropped
+whole when that person has been muted since.
+
+**Ingestion** follows notify lists: exempt from the replay horizon, no event
+claim, loaded from history at startup before the live subscription opens, and
+ordered by `created_at` then lowest id. The startup load differs in one way: it
+stores each list directly as it arrives, in smaller pages, instead of queueing
+it. A list that cannot be stored is logged by event id and skipped, so
+it takes effect at the next restart or when a newer one is published. Lists are
+stored for everyone, registered or not, so a person who registers a device later
+is already covered. Only the newest 2000 people are kept, which is the most tags
+the relay accepts on one event.
+
+**If the list cannot be read**, the push is not sent, the same as when the
+preferences cannot be read. Nothing has been claimed by then, so queued new posts
+and digests are retried; the push for a comment, reply or mention being sent
+directly is lost.
+
+**Privacy.** The service does not log that a push was skipped over a mute or who
+is on a list, and no metric label names either person. Skips are counted as
+`push_delivery_policy_total{outcome="muted"}` and, for a digest left with nothing
+to report, `push_coalesce_skipped_total` with reason `muted_people`. The lists
+themselves are public events: with debug logging on, the relay client prints each
+one it receives, as it does every other event.
+
 ## Redis Keys
 
 The canonical registration and removal rules live in the push specification's
@@ -1326,8 +1375,10 @@ The canonical registration and removal rules live in the push specification's
 | `notify_series_subs:{subscriber}` | Set | Canonical `30005:<creator>:<d-tag>` series coordinates this user has belled, from the notify list's `a` tags. Diffed against each incoming replacement list in the same script as `notify_subs`, bounded by `notify_list_max_series`, and removed with the bell list by the account purge under the same ordering-stamp restore guard. |
 | `notify_series_watchers:{coordinate}` | Set | Subscribers watching one series. Walked with paged `SSCAN` reads after `notify_watchers:{author}` when a video is an episode of the series. The apply indexes it with the same deletion-record checks as the creator sets — a series whose creator's record stands and predates the list is skip-and-strip — and the account purge removes the deleted account's memberships and sweeps the watcher sets of series it authored, keeping subscribers whose bell lists postdate the vanish. |
 | `notify_rate:{subscriber}:{creator}` | String | New-post rate-limit window marker, TTL `new_post_rate_limit_secs` (one hour by default). |
+| `mute_list:{pubkey}` | Set | Hashes of the people this account has muted or blocked, from the public `p` tags of its current kind-10000 list. The newest 2000 are kept. No TTL; removed by the account purge |
+| `mute_list_ts:{pubkey}` | String | `created_at:event_id` of the last applied mute list, ordered like `notify_subs_ts`. Kept when a list is emptied, so an older list cannot come back |
 | `coalesce:g:{type}:{owner}:{target}:{bucket}` | Hash | One bucket's like/repost group: deadline, pending and immediate counts, first buffered actor/event, latest timestamp, routing reference fields, and the current flush lease token. TTL `coalesce_window_secs + coalesce_logical_expiry_grace_secs` |
-| `coalesce:g:activity:{owner}:{generation}:{bucket}` | Hash | One account digest: deadline, `generation`, `likes`/`reposts` counts and their `_lower_bound` flags, up to 1024 hashed action identities per category, first event, latest timestamp, and the flush lease token. Its dispositions live as long as the group, because a cooldown can hold it past its bucket |
+| `coalesce:g:activity:{owner}:{generation}:{bucket}` | Hash | One account digest: deadline, `generation`, `likes`/`reposts` counts and their `_lower_bound` flags, up to 1024 hashed action identities per category, each with a hash of who acted, first event, latest timestamp, and the flush lease token. Its dispositions live as long as the group, because a cooldown can hold it past its bucket |
 | `coalesce:hll:{type}:{owner}:{target}:{bucket}` | HyperLogLog | Distinct buffered actors for the group. Same TTL as the group |
 | `coalesce:disp:{event_id}:{recipient}` | String | Per-event ingest disposition, `i:{group}` (immediate) or `b:{group}` (buffered), so a replay reproduces the original decision and collapse id. Same TTL as the group |
 | `coalesce:due` | Sorted Set | Bucket groups due for flush, scored by deadline. `{target}` is `e:{event-id}` or `a:{kind:pubkey:d-tag}` |

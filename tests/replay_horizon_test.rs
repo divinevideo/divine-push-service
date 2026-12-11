@@ -108,6 +108,18 @@ fn test_recent_notify_list_is_kept() {
 }
 
 #[test]
+fn test_mute_list_survives_the_replay_horizon() {
+    // Also replaceable: whoever was muted 90 days ago is still muted.
+    let list = EventBuilder::new(Kind::from(10000u16), "")
+        .tag(Tag::public_key(Keys::generate().public_key()))
+        .custom_created_at(Timestamp::now() - Duration::from_secs(90 * 24 * 60 * 60))
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+
+    assert!(!event_handler::is_beyond_replay_horizon(&list));
+}
+
+#[test]
 fn test_old_content_events_are_still_dropped() {
     let old_video = EventBuilder::new(Kind::from(34236u16), "video")
         .tag(Tag::identifier("vid-1"))

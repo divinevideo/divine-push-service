@@ -17,6 +17,7 @@ pub mod health;
 pub mod live_activity;
 pub mod metrics;
 pub mod models;
+pub mod mute_list;
 pub mod nostr_listener;
 pub mod notification_delivery;
 pub(crate) mod preference_replay;

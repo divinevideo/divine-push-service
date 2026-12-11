@@ -29,6 +29,8 @@
 //!   series bells with it: the series forward set, every series watcher set
 //!   it is a member of, and the watcher sets of the series it authored
 //!   (`redis_store::remove_notify_subscriptions`)
+//! - the account's own mute list and its ordering stamp (`mute_list::remove`);
+//!   other people's lists that name this account are theirs and stay
 //! - like/repost coalescing state: emission window, throttle, pending groups
 //!   and per-event dispositions (`coalesce::purge_recipient_state`)
 //! - per-recipient delivery claims
@@ -155,6 +157,7 @@ use crate::activity;
 use crate::coalesce;
 use crate::error::Result;
 use crate::live_activity;
+use crate::mute_list;
 use crate::notification_delivery;
 use crate::preferences;
 use crate::redis_store::{self, RedisPool};
@@ -178,6 +181,8 @@ pub struct PurgeSummary {
     /// Bell subscription keys and reverse-index memberships removed,
     /// creator bells and series bells together.
     pub subscriptions: u64,
+    /// Mute list keys deleted.
+    pub mute_list: u64,
     /// Coalescing keys deleted for this account.
     pub coalescing: u64,
     /// Per-recipient delivery claims deleted.
@@ -197,7 +202,7 @@ pub struct PurgeSummary {
 /// window — see the module docs — so this purge runs once per deletion.
 /// Each stateful family keeps the instant of the write that last
 /// applied it — the registration fence for tokens, the preference version,
-/// the bell list's ordering stamp, the Live Activity's `last_at` — and a
+/// the bell and mute lists' ordering stamps, the Live Activity's `last_at` — and a
 /// family whose stored instant postdates the vanish is *newer* state: a
 /// historical vanish fetched after the account re-registered must not
 /// delete the restore, and a live signer's write landing while the purge
@@ -259,6 +264,7 @@ pub async fn purge_account(
     };
     let subscriptions =
         redis_store::remove_notify_subscriptions(pool, pubkey, vanish_created_at).await?;
+    let mute_list = mute_list::remove(pool, pubkey, vanish_created_at).await?;
     // A restored author is one whose audience survived the bell sweep:
     // followers (or series subscribers) whose bell lists postdate the
     // vanish re-belled the account after it re-registered, so its
@@ -271,7 +277,8 @@ pub async fn purge_account(
         || preferences > 0
         || delivery_state > 0
         || activity_state > 0
-        || subscriptions.removed > 0;
+        || subscriptions.removed > 0
+        || mute_list > 0;
     let author_claims = redis_store::delete_author_delivery_claims(
         pool,
         pubkey,
@@ -289,6 +296,7 @@ pub async fn purge_account(
         delivery_state,
         activity_state,
         subscriptions: subscriptions.removed,
+        mute_list,
         coalescing,
         delivery_claims,
         author_claims,

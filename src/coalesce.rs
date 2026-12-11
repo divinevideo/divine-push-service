@@ -34,6 +34,7 @@ use crate::config::ServiceSettings;
 use crate::error::{Result, ServiceError};
 use crate::fcm_sender::FcmError;
 use crate::models::FcmPayload;
+use crate::mute_list;
 use crate::preferences::{self, NotificationType};
 use crate::redis_store::{self, RedisPool};
 use crate::state::AppState;
@@ -56,6 +57,9 @@ const ACCOUNT_DIGEST_GROUP_TYPE: &str = "activity";
 /// Exact identities retained per category in one digest. At saturation the
 /// count remains a proven lower bound instead of growing Redis without limit.
 const MAX_ACTIONS_PER_CATEGORY: u64 = 1024;
+
+/// Why a group left with nothing to report after a mute was dropped.
+const MUTED_PEOPLE: &str = "muted_people";
 
 /// Expired leases reconciled in one claim call. Bounded so one claim cannot
 /// stall Redis behind an unbounded recovery pass.
@@ -159,6 +163,9 @@ pub struct GroupSnapshot {
     pub reposts: u64,
     pub likes_lower_bound: bool,
     pub reposts_lower_bound: bool,
+    /// `(type, actor hash)` of each counted like and repost in an account
+    /// digest. Entries from a build that did not keep the actor hold `1`.
+    pub actions: Vec<(String, String)>,
     pub first_actor: Option<String>,
     pub first_event: Option<String>,
     pub last_at: Option<u64>,
@@ -445,6 +452,7 @@ pub async fn ingest_for_generation(
         local emitted_ttl = tonumber(ARGV[27])
         local action_limit = tonumber(ARGV[28])
         local action_hash = ARGV[29]
+        local actor_hash = ARGV[31]
         local generation = redis.call('HGET', activity_key, 'generation') or '0'
         if generation ~= ARGV[30] then return {4, ''} end
 
@@ -525,7 +533,7 @@ pub async fn ingest_for_generation(
             end
             local total = tonumber(redis.call('HGET', gkey, category) or '0')
             if total < action_limit then
-              redis.call('HSET', gkey, action_field, 1)
+              redis.call('HSET', gkey, action_field, actor_hash)
               redis.call('HINCRBY', gkey, category, 1)
             else
               -- Bounded exact storage: do not retain more identities or claim
@@ -660,6 +668,7 @@ pub async fn ingest_for_generation(
         .arg(MAX_ACTIONS_PER_CATEGORY)
         .arg(action_hash)
         .arg(expected_generation)
+        .arg(mute_list::actor_hash(ingest.actor))
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
@@ -1041,6 +1050,13 @@ pub async fn load_group(pool: &RedisPool, group_id: &str) -> Result<Option<Group
         reposts: number("reposts"),
         likes_lower_bound: number("likes_lower_bound") != 0,
         reposts_lower_bound: number("reposts_lower_bound") != 0,
+        actions: fields
+            .iter()
+            .filter_map(|(name, actor)| {
+                let (action, _) = name.strip_prefix("action:")?.split_once(':')?;
+                Some((action.to_string(), actor.clone()))
+            })
+            .collect(),
         first_actor: get("first_actor"),
         first_event: get("first_event"),
         last_at: get("last_at").and_then(|value| value.parse::<u64>().ok()),
@@ -1465,6 +1481,36 @@ pub(crate) async fn flush_group(
         });
     }
 
+    // Someone muted after their like or repost was buffered must not be counted
+    // or named in what goes out now.
+    let muted = mute_list::muted_actor_hashes(&state.redis_pool, &owner).await?;
+    for (action, actor) in &snapshot.actions {
+        if muted.contains(actor) {
+            let count = match action.as_str() {
+                "like" => &mut snapshot.likes,
+                _ => &mut snapshot.reposts,
+            };
+            *count = count.saturating_sub(1);
+        }
+    }
+    let only_muted_people = if activity_digest {
+        snapshot.likes == 0 && snapshot.reposts == 0
+    } else {
+        // A per-post summary keeps only its first actor's name and an
+        // approximate count of the rest, so there is no one to subtract.
+        snapshot
+            .first_actor
+            .as_deref()
+            .is_some_and(|actor| muted.contains(&mute_list::actor_hash(actor)))
+    };
+    if only_muted_people {
+        complete_group(&state.redis_pool, claim, None).await?;
+        crate::metrics::coalesce_skipped(MUTED_PEOPLE, 1);
+        return Ok(FlushOutcome::Suppressed {
+            reason: MUTED_PEOPLE,
+        });
+    }
+
     if token.is_cancelled() {
         return Err(ServiceError::Cancelled);
     }
@@ -1841,6 +1887,11 @@ pub async fn run_coalesce_flush(state: Arc<AppState>, token: CancellationToken) 
                     tokio::time::timeout(flush_timeout, flush_group(&state, &claim, &token)).await;
 
                 match flushed {
+                    // Not logged: the group id names the recipient, and other
+                    // debug lines tie each event in the group to it.
+                    Ok(Ok(FlushOutcome::Suppressed {
+                        reason: MUTED_PEOPLE,
+                    })) => {}
                     Ok(Ok(outcome)) => {
                         tracing::debug!(
                             group_id = %claim.group_id,
@@ -2155,6 +2206,7 @@ mod tests {
             reposts: 0,
             likes_lower_bound: false,
             reposts_lower_bound: false,
+            actions: Vec::new(),
             first_actor: Some("a".repeat(64)),
             first_event: Some("b".repeat(64)),
             last_at: Some(1_699_999_999),
