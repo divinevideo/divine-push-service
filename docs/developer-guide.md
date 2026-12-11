@@ -568,6 +568,26 @@ unrecognized) or `"summarized"`, and is stored with `kinds`. See
 [`notification-delivery.md`](notification-delivery.md) for what each mode
 applies.
 
+A service version from before `deliveryMode` stores the kinds without it. Every
+version that knows the field writes it, so each start looks for stored
+preferences without one. Their version stamp names the event they came from.
+The service fetches those events from the relay by id and author, in batches of
+100, and writes each one's mode only while the record and its stamp are
+unchanged. It never creates preferences, and a newer choice wins. A batch
+counts as answered only when the relay ends it with end-of-stored-events; a
+refusal, a timeout or a dropped connection fails the pass. A pass that leaves
+records whose event the relay did not return runs again after 30 seconds, then
+after a wait that doubles, six answered passes in all, fetching only the records
+still missing their mode. What is left, whether the relay lost those events or
+withheld them, is logged as a warning, reads as Instant, and is looked up again
+at the next start. A failed pass doesn't count toward the six: it is retried on
+the same backoff, capped at an hour, until the relay answers. The keyspace is
+read with `SCAN`, so Redis is not held.
+
+When two versions run at once during a deploy, both apply the same live event.
+The stored event applies again when it arrives a second time, so the newer
+version fills in the mode even after the older one stored it first.
+
 Ticket registration updates can omit ordinary preferences:
 
 ```json

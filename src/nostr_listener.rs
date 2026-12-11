@@ -898,6 +898,12 @@ impl NostrListener {
                 }
             })
         });
+        // Started with live delivery, so a choice arriving meanwhile is applied
+        // through the usual path, and the repair's guarded write leaves it.
+        let repair = tokio::spawn(crate::delivery_mode_repair::run(
+            self.state.clone(),
+            replay_cancel.clone(),
+        ));
         let result = run_live_loop(
             notifications,
             event_tx,
@@ -908,6 +914,7 @@ impl NostrListener {
         )
         .await;
         replay_cancel.cancel();
+        let _ = repair.await;
         if let Some(replay) = replay {
             let _ = replay.await;
         }

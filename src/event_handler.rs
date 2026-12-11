@@ -14266,6 +14266,56 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        async fn the_same_event_again_fills_in_a_mode_an_older_version_dropped() {
+            let fixture = Fixture::new().await;
+            let pool = &fixture.state.redis_pool;
+            let owner = fixture.owner().to_hex();
+            let mode = || preferences::get_delivery_mode(pool, &owner);
+            let choice = fixture.preference_event(
+                serde_json::json!({ "kinds": [7], "deliveryMode": "summarized" }),
+            );
+            fixture.apply_event(&choice).await;
+            // During a deploy, an older version stores the same live event and
+            // stamp without the mode.
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(preferences::build_preferences_key(&owner))
+                .arg(r#"{"kinds":[7]}"#)
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Instant);
+
+            fixture.apply_event(&choice).await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Summarized);
+
+            // A later choice still wins over this event arriving again.
+            fixture.apply(serde_json::json!({ "kinds": [7] })).await;
+            fixture.apply_event(&choice).await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Instant);
+        }
+
+        #[tokio::test]
+        async fn the_same_event_again_writes_nothing_when_nothing_is_missing() {
+            let fixture = Fixture::new().await;
+            let pool = &fixture.state.redis_pool;
+            let choice = fixture.preference_event(
+                serde_json::json!({ "kinds": [7], "deliveryMode": "summarized" }),
+            );
+            let prefs = preferences::UserPreferences {
+                kinds: vec![7],
+                delivery_mode: preferences::DeliveryMode::Summarized,
+            };
+            let apply = || {
+                preferences::apply_preference_event(pool, &choice, Some(&prefs), false, None, None)
+            };
+            assert!(apply().await.unwrap().preferences);
+            // Every start replays the last week of choices: one already stored
+            // whole is not written or reported again.
+            assert!(!apply().await.unwrap().preferences);
+        }
+
         fn revocations(range: std::ops::Range<u64>) -> Vec<String> {
             range.map(|seed| hash_of(&ticket(seed))).collect()
         }
