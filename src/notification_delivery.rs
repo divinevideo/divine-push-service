@@ -128,6 +128,10 @@ impl BudgetDecision {
 
 /// Direct messages always bypass the nonurgent allowance and cooldown;
 /// nonurgent pushes bypass them for a recipient in Instant mode.
+///
+/// Each class counts the hourly and daily caps against its own reservations
+/// only. Instant delivery lets social pushes reach those caps within an hour,
+/// so a moderation notice sharing them could be refused and never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryClass {
     /// Social pushes and like/repost summaries. Subject to the allowance and
@@ -136,35 +140,25 @@ pub enum DeliveryClass {
     /// Campaigns. Share the nonurgent budget and are always subject to its
     /// allowance and cooldown, whatever the recipient's delivery mode.
     Campaign,
-    /// Moderation notices and report outcomes. Shares the hourly and daily
-    /// guardrails with nonurgent pushes.
+    /// Moderation notices and report outcomes. Has its own hourly and daily
+    /// guardrails: the same caps as nonurgent pushes, counted separately, so
+    /// social pushes can neither use them up nor be limited by them.
     DirectMessage,
     /// A contact's `direct_message`, authorized by the recipient's push
     /// ticket. Has its own hourly guardrail and per-ticket decision window,
-    /// reserved through [`reserve_contact_message`]; it neither spends nor is
-    /// limited by the shared guardrails.
+    /// reserved through [`reserve_contact_message`].
     ContactMessage,
 }
 
-/// Per-class key prefixes. Each class owns its own budget and generation
-/// hashes and shares the other class's under the shared hourly/daily caps:
-/// `(own budget, own generations, other budget, other generations)`.
+/// Per-class key prefixes: `(budget, generations)`. Campaigns share the
+/// nonurgent pair, so they spend and are bounded by the same reservations.
 impl DeliveryClass {
-    /// Budget keys for the classes that share the hourly and daily bounds.
-    fn budget_prefixes(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    /// Budget keys for the classes reserved through
+    /// [`reserve_budget_for_class`].
+    fn budget_prefixes(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Nonurgent | Self::Campaign => Some((
-                "delivery_budget",
-                "delivery_generations",
-                "delivery_dm_budget",
-                "delivery_dm_generations",
-            )),
-            Self::DirectMessage => Some((
-                "delivery_dm_budget",
-                "delivery_dm_generations",
-                "delivery_budget",
-                "delivery_generations",
-            )),
+            Self::Nonurgent | Self::Campaign => Some((BUDGET_PREFIX, GENERATIONS_PREFIX)),
+            Self::DirectMessage => Some((DM_BUDGET_PREFIX, DM_GENERATIONS_PREFIX)),
             Self::ContactMessage => None,
         }
     }
@@ -199,9 +193,12 @@ const BYPASS_LUA: &str = r#"
         end
 "#;
 
-fn shared_budget_prefixes(
-    class: DeliveryClass,
-) -> Result<(&'static str, &'static str, &'static str, &'static str)> {
+const BUDGET_PREFIX: &str = "delivery_budget";
+const GENERATIONS_PREFIX: &str = "delivery_generations";
+const DM_BUDGET_PREFIX: &str = "delivery_dm_budget";
+const DM_GENERATIONS_PREFIX: &str = "delivery_dm_generations";
+
+fn class_budget_prefixes(class: DeliveryClass) -> Result<(&'static str, &'static str)> {
     class.budget_prefixes().ok_or_else(|| {
         ServiceError::Internal("contact messages reserve through reserve_contact_message".into())
     })
@@ -482,16 +479,11 @@ async fn validate_contact_check(
 /// account's windows.
 pub async fn delete_delivery_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
     let owner = recipient.to_hex();
-    // The nonurgent class's prefixes already name both shared classes: its own
-    // budget and generations plus the direct-message class's, so deleting the
-    // four shared keys clears both. The contact class owns its own pair.
-    let (budget, generations, other_budget, other_generations) =
-        shared_budget_prefixes(DeliveryClass::Nonurgent)?;
     let mut keys: Vec<String> = [
-        budget,
-        generations,
-        other_budget,
-        other_generations,
+        BUDGET_PREFIX,
+        GENERATIONS_PREFIX,
+        DM_BUDGET_PREFIX,
+        DM_GENERATIONS_PREFIX,
         CONTACT_BUDGET_PREFIX,
         CONTACT_GENERATIONS_PREFIX,
     ]
@@ -541,8 +533,9 @@ pub async fn reserve_budget_for_generation(
     .await
 }
 
-/// Reserve a class-specific identity while sharing hourly/daily bounds. Direct
-/// messages never spend nonurgent allowance or advance its cooldown.
+/// Reserve a class-specific identity within that class's hourly and daily
+/// bounds. Direct messages never spend nonurgent allowance or advance its
+/// cooldown.
 pub async fn reserve_budget_for_class(
     pool: &RedisPool,
     recipient: &PublicKey,
@@ -551,7 +544,7 @@ pub async fn reserve_budget_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<BudgetDecision> {
-    let (budget, generations, other_budget, other_generations) = shared_budget_prefixes(class)?;
+    let (budget, generations) = class_budget_prefixes(class)?;
     let mut conn = pool
         .get()
         .await
@@ -559,25 +552,22 @@ pub async fn reserve_budget_for_class(
     let script = r#"
         local now = tonumber(redis.call('TIME')[1])
         local policy = ARGV[8]
-        local prefs_key = KEYS[7]
+        local prefs_key = KEYS[5]
         -- @bypass
-        for _, pair in ipairs({{KEYS[1], KEYS[4]}, {KEYS[5], KEYS[6]}}) do
-          local expired = redis.call('ZRANGEBYSCORE', pair[1], '-inf', now - 86400)
-          for _, id in ipairs(expired) do redis.call('HDEL', pair[2], id) end
-          redis.call('ZREMRANGEBYSCORE', pair[1], '-inf', now - 86400)
-        end
+        local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
+        for _, id in ipairs(expired) do redis.call('HDEL', KEYS[4], id) end
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 86400)
         redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
         local generation = tonumber(redis.call('HGET', KEYS[2], 'generation') or '0')
         if ARGV[6] ~= '' and tonumber(ARGV[6]) ~= generation then return {2, 0} end
         if redis.call('ZCARD', KEYS[3]) > 0 then return {1, 0} end
         local hour_count = redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf')
-          + redis.call('ZCOUNT', KEYS[5], '(' .. (now - 3600), '+inf')
         local previous_score = redis.call('ZSCORE', KEYS[1], ARGV[1])
         if previous_score then
           local reserved_generation = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
           if reserved_generation ~= generation then return {2, 0} end
           -- Reusing a current-hour identity is free. Moving an older one
-          -- into this hour must still fit the shared hourly bound.
+          -- into this hour must still fit the class's hourly bound.
           if tonumber(previous_score) <= now - 3600 and hour_count >= tonumber(ARGV[2]) then return {5, 0} end
           -- Nonurgent retries cannot jump a newer nonurgent notification.
           -- Refresh their attempt time so subsequent sends wait a full gap.
@@ -606,7 +596,7 @@ pub async fn reserve_budget_for_class(
             if remaining > 0 then return {4, remaining} end
           end
         end
-        if redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[5]) >= tonumber(ARGV[3]) then return {5, 0} end
+        if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then return {5, 0} end
         if hour_count >= tonumber(ARGV[2]) then return {5, 0} end
         redis.call('ZADD', KEYS[1], now, ARGV[1])
         redis.call('EXPIRE', KEYS[1], 86400)
@@ -632,8 +622,6 @@ pub async fn reserve_budget_for_class(
             recipient.to_hex()
         ))
         .key(format!("{generations}:{}", recipient.to_hex()))
-        .key(format!("{other_budget}:{}", recipient.to_hex()))
-        .key(format!("{other_generations}:{}", recipient.to_hex()))
         .arg(identity)
         .arg(settings.hourly_cap)
         .arg(settings.daily_cap)
@@ -686,7 +674,7 @@ pub async fn validate_reservation(
     .await
 }
 
-/// Recheck presence and visit fencing for any shared class. Campaigns, and
+/// Recheck presence and visit fencing for any budgeted class. Campaigns, and
 /// nonurgent work for a recipient in Summarized mode, also recheck the
 /// nonurgent cooldown.
 pub async fn validate_reservation_for_class(
@@ -697,14 +685,14 @@ pub async fn validate_reservation_for_class(
     generation: Option<u64>,
     class: DeliveryClass,
 ) -> Result<bool> {
-    let (budget, generations, other_budget, _) = shared_budget_prefixes(class)?;
+    let (budget, generations) = class_budget_prefixes(class)?;
     let mut conn = pool
         .get()
         .await
         .map_err(|error| ServiceError::Internal(error.to_string()))?;
     let script = r#"
         local policy = ARGV[4]
-        local prefs_key = KEYS[6]
+        local prefs_key = KEYS[5]
         -- @bypass
         local now = tonumber(redis.call('TIME')[1])
         redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
@@ -715,7 +703,6 @@ pub async fn validate_reservation_for_class(
         if not score or tonumber(score) <= now - 86400 then return 0 end
         if tonumber(score) <= now - 3600 then
           local hour_count = redis.call('ZCOUNT', KEYS[1], '(' .. (now - 3600), '+inf')
-            + redis.call('ZCOUNT', KEYS[5], '(' .. (now - 3600), '+inf')
           if hour_count >= tonumber(ARGV[5]) then return 0 end
         end
         local reserved_generation = tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or '0')
@@ -747,7 +734,6 @@ pub async fn validate_reservation_for_class(
             recipient.to_hex()
         ))
         .key(format!("{generations}:{}", recipient.to_hex()))
-        .key(format!("{other_budget}:{}", recipient.to_hex()))
         .arg(identity)
         .arg(
             generation

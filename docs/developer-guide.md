@@ -135,10 +135,10 @@ When the triggering event is not addressable and carries no addressable referenc
 
 DM pushes bypass the nonurgent two-push allowance and six-hour gap. They retain
 preferences, presence, replay deduplication and visit fencing, and the
-timezone/quiet-hour checks for a recipient in Summarized delivery mode. Moderation notices and report outcomes share the
-five-per-hour/twenty-per-day guardrails with other pushes; contact messages
-(`direct_message`, below) have their own guardrail and neither spend nor are
-limited by the shared one.
+timezone/quiet-hour checks for a recipient in Summarized delivery mode. Moderation notices and report outcomes have their
+own five-per-hour/twenty-per-day guardrails, separate from the ones social pushes
+share, so a busy hour of likes in Instant mode cannot block them; contact
+messages (`direct_message`, below) have their own guardrail too.
 
 Trusted senders request a generic direct-message push with
 `POST /internal/v1/direct-message` and a bearer token. Two tokens are accepted:
@@ -245,8 +245,8 @@ after checking that the requester created that wrap.
 Contact messages are their own delivery class:
 
 - **Guardrail:** 60 per rolling hour per recipient
-  (`NOSTR_PUSH__DM__CONTACT_HOURLY_CAP`), outside the shared five/twenty
-  budget. The 61st is dropped and counted as `dm_contact_capped`.
+  (`NOSTR_PUSH__DM__CONTACT_HOURLY_CAP`), outside the five/twenty
+  budgets. The 61st is dropped and counted as `dm_contact_capped`.
 - **Decision window:** one decision per recipient and ticket every 30 seconds
   (`NOSTR_PUSH__DM__CONTACT_WINDOW_SECS`, at most 86400; a longer window
   fails startup). The first wrap owns the window; a
