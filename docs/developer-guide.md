@@ -568,6 +568,17 @@ unrecognized) or `"summarized"`, and is stored with `kinds`. See
 [`notification-delivery.md`](notification-delivery.md) for what each mode
 applies.
 
+A service version from before `deliveryMode` stores the kinds without it. Every
+version that knows the field writes it, so each start looks for stored
+preferences without one. Their version stamp names the event they came from.
+The service fetches those events from the relay by id and author, in batches of
+100, and writes each one's mode only while the record and its stamp are
+unchanged. It never creates preferences, and a newer choice wins. An event the
+relay no longer has leaves its record as it was, which reads as Instant, and
+is looked up again at the next start. The keyspace is read with `SCAN`, so
+Redis is not held. A pass that fails is retried after 30 seconds, then after a
+wait that doubles up to an hour.
+
 Ticket registration updates can omit ordinary preferences:
 
 ```json
