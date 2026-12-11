@@ -579,6 +579,10 @@ is looked up again at the next start. The keyspace is read with `SCAN`, so
 Redis is not held. A pass that fails is retried after 30 seconds, then after a
 wait that doubles up to an hour.
 
+When two versions run at once during a deploy, both apply the same live event.
+The stored event applies again when it arrives a second time, so the newer
+version fills in the mode even after the older one stored it first.
+
 Ticket registration updates can omit ordinary preferences:
 
 ```json
