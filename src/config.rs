@@ -36,6 +36,98 @@ pub struct Settings {
     pub campaign_delivery: CampaignDeliverySettings,
     #[serde(default)]
     pub live_activity: LiveActivitySettings,
+    #[serde(default)]
+    pub dm: DmSettings,
+}
+
+/// Contact direct-message pushes gated by the recipient's push tickets.
+///
+/// Env override: `NOSTR_PUSH__DM__<FIELD>`, e.g.
+/// `NOSTR_PUSH__DM__CONTACT_ENABLED=true`.
+#[derive(Deserialize, Clone)]
+pub struct DmSettings {
+    /// Rollout switch for `direct_message` requests. Off by default: every
+    /// contact request is acknowledged and delivers nothing.
+    #[serde(default)]
+    pub contact_enabled: bool,
+    /// HMAC key for the per-ticket collapse pseudonym. Contact pushes are
+    /// refused while it is unset; the raw ticket hash is never used instead.
+    #[serde(default)]
+    pub collapse_secret: Option<String>,
+    /// Contact pushes one recipient may receive per rolling hour.
+    #[serde(default = "default_contact_hourly_cap")]
+    pub contact_hourly_cap: u64,
+    /// One decision per recipient and ticket within this many seconds.
+    #[serde(default = "default_contact_window_secs")]
+    pub contact_window_secs: u64,
+}
+
+/// Shortest accepted collapse secret: a full 256-bit HMAC key.
+const MIN_COLLAPSE_SECRET_BYTES: usize = 32;
+
+/// Longest accepted decision window: the one-day lifetime of the contact
+/// reservation that owns it. Redis also rejects a far larger expiry at send
+/// time, after the reservation was already charged.
+const MAX_CONTACT_WINDOW_SECS: u64 = 86_400;
+
+fn default_contact_hourly_cap() -> u64 {
+    60
+}
+
+fn default_contact_window_secs() -> u64 {
+    30
+}
+
+impl Default for DmSettings {
+    fn default() -> Self {
+        Self {
+            contact_enabled: false,
+            collapse_secret: None,
+            contact_hourly_cap: default_contact_hourly_cap(),
+            contact_window_secs: default_contact_window_secs(),
+        }
+    }
+}
+
+impl std::fmt::Debug for DmSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmSettings")
+            .field("contact_enabled", &self.contact_enabled)
+            .field(
+                "collapse_secret",
+                &self.collapse_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("contact_hourly_cap", &self.contact_hourly_cap)
+            .field("contact_window_secs", &self.contact_window_secs)
+            .finish()
+    }
+}
+
+impl DmSettings {
+    /// Rejects values that would silently disable or unbound contact pushes.
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .collapse_secret
+            .as_deref()
+            .is_some_and(|secret| secret.len() < MIN_COLLAPSE_SECRET_BYTES)
+        {
+            return Err(format!(
+                "dm.collapse_secret must be at least {MIN_COLLAPSE_SECRET_BYTES} bytes when configured"
+            ));
+        }
+        if self.contact_hourly_cap == 0 {
+            return Err("dm.contact_hourly_cap must be greater than 0".to_string());
+        }
+        if self.contact_window_secs == 0 {
+            return Err("dm.contact_window_secs must be greater than 0".to_string());
+        }
+        if self.contact_window_secs > MAX_CONTACT_WINDOW_SECS {
+            return Err(format!(
+                "dm.contact_window_secs must be at most {MAX_CONTACT_WINDOW_SECS}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// iOS Live Activity updates for a just-published post.
@@ -318,6 +410,40 @@ pub struct ServiceSettings {
     pub private_key_hex: Option<String>,
     #[serde(default = "default_process_window_days")]
     pub process_window_days: i64,
+    /// How far back the startup and reconnect fetches look for NIP-62 vanish
+    /// requests, in days.
+    ///
+    /// Longer than the control-event window on purpose: a vanish is a one-shot
+    /// deletion signal that never goes stale, the purge is idempotent, and an
+    /// outage that outlasts the window is the only way a deletion can be
+    /// permanently missed. The handler exempts kind 62 from the replay
+    /// horizon to match, so fetched events are honored whatever their age.
+    #[serde(default = "default_account_deletion_window_days")]
+    pub account_deletion_window_days: i64,
+    /// How many account purges may start per hour, across every replica.
+    ///
+    /// Each purge walks the keyspace several times on the single-threaded
+    /// handler loop. The per-account gate bounds repeated vanishes from one
+    /// signer, but not a flood of vanish events from unlimited fresh keys;
+    /// this global fixed-window limit does. Only admitted purges are
+    /// counted, so a flood of denials cannot saturate the window and starve
+    /// real deletions. A denied event is left unclaimed, and the listener's
+    /// hourly vanish refetch, every relay reconnect, and every restart
+    /// re-fetch the same vanish window, so a legitimate event retried under
+    /// a flood still completes once budget frees up. Raise it for a planned
+    /// mass-deletion run.
+    #[serde(default = "default_account_purge_max_per_hour")]
+    pub account_purge_max_per_hour: u64,
+    /// Page size for vanish requests pulled during the deletion-window fetch.
+    ///
+    /// The fetch pages backward through the window with `until` and this
+    /// page size, mirroring the notify-list replay: a relay may cap a REQ
+    /// to its newest N events, so one unbounded query over a 30-day window
+    /// can silently omit every older vanish, and the hourly refetch would
+    /// keep repeating the same newest page forever. This is also the safety
+    /// valve on memory and queue depth against a flood of kind-62 events.
+    #[serde(default = "default_account_deletion_history_limit")]
+    pub account_deletion_history_limit: usize,
     #[serde(default = "default_processed_event_ttl")]
     pub processed_event_ttl_secs: u64,
     /// Retention for successful per-recipient video-coordinate deliveries.
@@ -431,6 +557,30 @@ pub struct ServiceSettings {
 
 fn default_process_window_days() -> i64 {
     7
+}
+
+fn default_account_deletion_window_days() -> i64 {
+    30
+}
+
+impl ServiceSettings {
+    /// The account-deletion fetch window in seconds: how long a published
+    /// vanish stays fetchable by the listener's windowed backfills.
+    ///
+    /// The registration-fence retention and the vanish completion claim
+    /// are sized from this, so a vanish fetched at any point inside the
+    /// window still meets the state it needs to purge correctly.
+    pub fn account_deletion_window_secs(&self) -> u64 {
+        self.account_deletion_window_days.max(0) as u64 * 24 * 60 * 60
+    }
+}
+
+fn default_account_purge_max_per_hour() -> u64 {
+    60
+}
+
+fn default_account_deletion_history_limit() -> usize {
+    500
 }
 
 fn default_processed_event_ttl() -> u64 {
@@ -606,21 +756,42 @@ fn default_token_max_age() -> i64 {
     90
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct ServerSettings {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
-    /// Bearer token for trusted internal notification requests.
+    /// Bearer token for trusted internal requests: every direct-message type,
+    /// and the only token `/internal/v1/activity` accepts.
     ///
-    /// The internal endpoint is unavailable when this is unset.
+    /// The direct-message hook is unavailable when neither this nor
+    /// `relay_notify_token` is set; the activity endpoint is unavailable
+    /// whenever this one is unset.
     #[serde(default)]
     pub internal_api_token: Option<String>,
+    /// Bearer token scoped to the relay's contact-DM alerts: accepted on the
+    /// direct-message hook only for `messageType: direct_message`.
+    ///
+    /// Env override: `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN`.
+    #[serde(default)]
+    pub relay_notify_token: Option<String>,
+}
+
+impl std::fmt::Debug for ServerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |token: &Option<String>| token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("ServerSettings")
+            .field("listen_addr", &self.listen_addr)
+            .field("internal_api_token", &redacted(&self.internal_api_token))
+            .field("relay_notify_token", &redacted(&self.relay_notify_token))
+            .finish()
+    }
 }
 
 fn default_server_settings() -> ServerSettings {
     ServerSettings {
         listen_addr: default_listen_addr(),
         internal_api_token: None,
+        relay_notify_token: None,
     }
 }
 
@@ -743,7 +914,7 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 24] = [
+        let must_be_positive: [(&str, u64, &str); 27] = [
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -758,6 +929,21 @@ impl Settings {
                 "service.processed_event_ttl_secs",
                 self.service.processed_event_ttl_secs,
                 "the event claim errors, so no claimed event is ever processed",
+            ),
+            (
+                "service.account_deletion_window_days",
+                self.service.account_deletion_window_days.max(0) as u64,
+                "the vanish replay fetches nothing, so deletions published while the service was down are never honored",
+            ),
+            (
+                "service.account_purge_max_per_hour",
+                self.service.account_purge_max_per_hour,
+                "no vanish could ever be purged, even the legitimate ones",
+            ),
+            (
+                "service.account_deletion_history_limit",
+                self.service.account_deletion_history_limit as u64,
+                "each vanish fetch asks for a page of zero events",
             ),
             (
                 "service.video_coordinate_dedup_ttl_secs",
@@ -908,6 +1094,31 @@ impl Settings {
             ));
         }
 
+        if let Some(relay) = self.server.relay_notify_token.as_deref() {
+            if relay.is_empty() {
+                return Err(ConfigError::Message(
+                    "server.relay_notify_token must not be empty when configured".to_string(),
+                ));
+            }
+            // Trailing whitespace never arrives in a header, so such a token
+            // would get 401 on every request; a secret written from a file
+            // with a trailing newline is the usual cause. Leading whitespace
+            // is refused as the same kind of mistake.
+            if relay.trim() != relay {
+                return Err(ConfigError::Message(
+                    "server.relay_notify_token must not have surrounding whitespace".to_string(),
+                ));
+            }
+            // A shared value would authenticate as the internal token and
+            // silently lift the relay's direct_message-only scope.
+            if self.server.internal_api_token.as_deref() == Some(relay) {
+                return Err(ConfigError::Message(
+                    "server.relay_notify_token must differ from server.internal_api_token"
+                        .to_string(),
+                ));
+            }
+        }
+
         // The bypass skips the kind 3083 consent and quiet-hours checks for
         // every recipient, so it is only safe narrowed to known staff. An
         // empty allowlist means "no restriction", which would let a campaign
@@ -924,6 +1135,13 @@ impl Settings {
         self.live_activity
             .validate()
             .map_err(ConfigError::Message)?;
+
+        self.dm.validate().map_err(ConfigError::Message)?;
+        if self.dm.contact_enabled && self.dm.collapse_secret.is_none() {
+            tracing::warn!(
+                "dm.contact_enabled is set without dm.collapse_secret; contact DM pushes will be refused"
+            );
+        }
 
         Ok(())
     }
@@ -1055,7 +1273,7 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 24] = [
+        let cases: [ZeroCase; 27] = [
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1064,6 +1282,15 @@ mod tests {
             }),
             ("service.processed_event_ttl_secs", |s| {
                 s.service.processed_event_ttl_secs = 0
+            }),
+            ("service.account_deletion_window_days", |s| {
+                s.service.account_deletion_window_days = 0
+            }),
+            ("service.account_purge_max_per_hour", |s| {
+                s.service.account_purge_max_per_hour = 0
+            }),
+            ("service.account_deletion_history_limit", |s| {
+                s.service.account_deletion_history_limit = 0
             }),
             ("service.video_coordinate_dedup_ttl_secs", |s| {
                 s.service.video_coordinate_dedup_ttl_secs = 0
@@ -1160,6 +1387,57 @@ mod tests {
     }
 
     #[test]
+    fn relay_notify_token_accepts_the_documented_environment_override() {
+        const NAME: &str = "NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN";
+        let _guard = EnvVarGuard(NAME);
+        std::env::set_var(NAME, "relay-environment-token");
+
+        let settings = Settings::new().unwrap();
+
+        assert_eq!(
+            settings.server.relay_notify_token.as_deref(),
+            Some("relay-environment-token")
+        );
+    }
+
+    #[test]
+    fn relay_notify_token_must_be_non_empty_and_distinct() {
+        let mut settings = load_runtime_settings("settings.yaml");
+        assert!(settings.server.relay_notify_token.is_none());
+        settings.server.relay_notify_token = Some(String::new());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("server.relay_notify_token"));
+        for padded in ["synthetic-relay\n", " synthetic-relay"] {
+            settings.server.relay_notify_token = Some(padded.into());
+            assert!(
+                settings
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("surrounding whitespace"),
+                "{padded:?}"
+            );
+        }
+        settings.server.internal_api_token = Some("synthetic-internal".into());
+        settings.server.relay_notify_token = Some("synthetic-internal".into());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("must differ"));
+        settings.server.relay_notify_token = Some("synthetic-relay".into());
+        assert!(settings.validate().is_ok());
+        let rendered = format!("{:?}", settings.server);
+        assert!(
+            !rendered.contains("synthetic-internal") && !rendered.contains("synthetic-relay"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn test_empty_internal_api_token_is_rejected() {
         let mut settings = load_runtime_settings("settings.yaml");
         settings.server.internal_api_token = Some(String::new());
@@ -1168,6 +1446,57 @@ mod tests {
             .validate()
             .expect_err("empty token must be rejected");
         assert!(error.to_string().contains("server.internal_api_token"));
+    }
+
+    #[test]
+    fn contact_dm_switch_defaults_off_and_accepts_the_documented_override() {
+        for filename in ["settings.yaml", "settings.development.yaml"] {
+            let settings = load_runtime_settings(filename);
+            assert!(!settings.dm.contact_enabled, "{filename}");
+            assert!(settings.dm.collapse_secret.is_none(), "{filename}");
+            assert_eq!(settings.dm.contact_hourly_cap, 60);
+            assert_eq!(settings.dm.contact_window_secs, 30);
+        }
+        const NAME: &str = "NOSTR_PUSH__DM__CONTACT_ENABLED";
+        let _guard = EnvVarGuard(NAME);
+        std::env::set_var(NAME, "true");
+        assert!(Settings::new().unwrap().dm.contact_enabled);
+    }
+
+    #[test]
+    fn contact_dm_settings_reject_a_short_secret_and_out_of_range_bounds() {
+        let mut settings = load_runtime_settings("settings.yaml");
+        settings.dm.collapse_secret = Some(String::new());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("dm.collapse_secret"));
+        settings.dm.collapse_secret = Some("s".repeat(31));
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("at least 32 bytes"));
+        settings.dm.collapse_secret = Some("s".repeat(32));
+        assert!(settings.validate().is_ok(), "32 bytes is enough");
+        settings.dm.collapse_secret = Some("synthetic-secret-0123456789abcdef".into());
+        settings.dm.contact_hourly_cap = 0;
+        assert!(settings.validate().is_err());
+        settings.dm.contact_hourly_cap = 60;
+        settings.dm.contact_window_secs = 0;
+        assert!(settings.validate().is_err());
+        settings.dm.contact_window_secs = u64::MAX;
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("dm.contact_window_secs must be at most 86400"));
+        settings.dm.contact_window_secs = 86_400;
+        assert!(settings.validate().is_ok(), "one day is the longest window");
+        settings.dm.contact_window_secs = 30;
+        assert!(settings.validate().is_ok());
+        assert!(!format!("{:?}", settings.dm).contains("synthetic-secret"));
     }
 
     #[test]

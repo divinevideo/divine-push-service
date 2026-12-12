@@ -34,6 +34,7 @@ use crate::config::ServiceSettings;
 use crate::error::{Result, ServiceError};
 use crate::fcm_sender::FcmError;
 use crate::models::FcmPayload;
+use crate::mute_list;
 use crate::preferences::{self, NotificationType};
 use crate::redis_store::{self, RedisPool};
 use crate::state::AppState;
@@ -49,9 +50,16 @@ pub const LEASES_KEY: &str = "coalesce:leases";
 pub const THROTTLE_PREFIX: &str = "coalesce:throttle:";
 pub const EMITTED_PREFIX: &str = "coalesce:emitted:";
 const ACTIVITY_DIGEST: &str = "activityDigest";
+/// The group-id type segment the ingest script writes for account digests
+/// (`gid = 'activity:' .. owner .. ':…'`). Distinct from the hash's `type`
+/// field, which stores [`ACTIVITY_DIGEST`].
+const ACCOUNT_DIGEST_GROUP_TYPE: &str = "activity";
 /// Exact identities retained per category in one digest. At saturation the
 /// count remains a proven lower bound instead of growing Redis without limit.
 const MAX_ACTIONS_PER_CATEGORY: u64 = 1024;
+
+/// Why a group left with nothing to report after a mute was dropped.
+const MUTED_PEOPLE: &str = "muted_people";
 
 /// Expired leases reconciled in one claim call. Bounded so one claim cannot
 /// stall Redis behind an unbounded recovery pass.
@@ -155,6 +163,9 @@ pub struct GroupSnapshot {
     pub reposts: u64,
     pub likes_lower_bound: bool,
     pub reposts_lower_bound: bool,
+    /// `(type, actor hash)` of each counted like and repost in an account
+    /// digest. Entries from a build that did not keep the actor hold `1`.
+    pub actions: Vec<(String, String)>,
     pub first_actor: Option<String>,
     pub first_event: Option<String>,
     pub last_at: Option<u64>,
@@ -441,6 +452,7 @@ pub async fn ingest_for_generation(
         local emitted_ttl = tonumber(ARGV[27])
         local action_limit = tonumber(ARGV[28])
         local action_hash = ARGV[29]
+        local actor_hash = ARGV[31]
         local generation = redis.call('HGET', activity_key, 'generation') or '0'
         if generation ~= ARGV[30] then return {4, ''} end
 
@@ -521,7 +533,7 @@ pub async fn ingest_for_generation(
             end
             local total = tonumber(redis.call('HGET', gkey, category) or '0')
             if total < action_limit then
-              redis.call('HSET', gkey, action_field, 1)
+              redis.call('HSET', gkey, action_field, actor_hash)
               redis.call('HINCRBY', gkey, category, 1)
             else
               -- Bounded exact storage: do not retain more identities or claim
@@ -656,6 +668,7 @@ pub async fn ingest_for_generation(
         .arg(MAX_ACTIONS_PER_CATEGORY)
         .arg(action_hash)
         .arg(expected_generation)
+        .arg(mute_list::actor_hash(ingest.actor))
         .invoke_async(&mut *conn)
         .await
         .map_err(ServiceError::Redis)?;
@@ -922,6 +935,71 @@ pub async fn oldest_due_age_seconds(pool: &RedisPool) -> Result<u64> {
         .unwrap_or(0))
 }
 
+/// Deletes an account's like/repost coalescing state.
+///
+/// Part of the account-deletion purge. Removes the recipient's emission window
+/// and throttle bucket, every pending group it owns (with its actor counter,
+/// due and lease membership), and the per-event dispositions that name it as
+/// the recipient.
+///
+/// Deleting a group a flush currently holds is safe: the flush reads the
+/// missing hash, completes as `missing_group` without writing, and the lease
+/// member removed here keeps reconciliation from re-adding anything. Returns
+/// the number of keys and queue memberships removed.
+pub async fn purge_recipient_state(pool: &RedisPool, recipient: &PublicKey) -> Result<u64> {
+    let owner = recipient.to_hex();
+    let mut deleted =
+        redis_store::delete_keys_matching(pool, &format!("{EMITTED_PREFIX}{owner}")).await?;
+    deleted +=
+        redis_store::delete_keys_matching(pool, &format!("{THROTTLE_PREFIX}{owner}")).await?;
+
+    // Group ids put the owner in the second segment, right after the type. One
+    // anchored pattern per type keeps the glob from matching a group whose
+    // target's `d` tag merely happens to equal this pubkey: `*` spans `:`, so
+    // only the exact `{type}:{owner}:` prefix is accepted.
+    let mut group_ids: Vec<String> = Vec::new();
+    for group_type in [
+        ACCOUNT_DIGEST_GROUP_TYPE,
+        NotificationType::Like.display_name(),
+        NotificationType::Repost.display_name(),
+    ] {
+        for key in
+            redis_store::scan_keys_matching(pool, &format!("{GROUP_PREFIX}{group_type}:{owner}:*"))
+                .await?
+        {
+            if let Some(group_id) = key.strip_prefix(GROUP_PREFIX) {
+                group_ids.push(group_id.to_string());
+            }
+        }
+    }
+
+    if !group_ids.is_empty() {
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| ServiceError::Internal(format!("Failed to get Redis connection: {e}")))?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for group_id in &group_ids {
+            pipe.del(format!("{GROUP_PREFIX}{group_id}"));
+            pipe.del(format!("{HLL_PREFIX}{group_id}"));
+        }
+        pipe.zrem(DUE_KEY, &group_ids);
+        pipe.zrem(LEASES_KEY, &group_ids);
+        let results: Vec<i64> = pipe
+            .query_async(&mut *conn)
+            .await
+            .map_err(ServiceError::Redis)?;
+        deleted += results.iter().sum::<i64>().max(0) as u64;
+    }
+
+    // Dispositions key the event first and the recipient last, so the suffix
+    // glob cannot match another recipient's disposition.
+    deleted += redis_store::delete_keys_matching(pool, &format!("{DISP_PREFIX}*:{owner}")).await?;
+
+    Ok(deleted)
+}
+
 /// Read one group's buffered state plus its distinct-actor count.
 ///
 /// The two reads are not atomic, but a group cannot change after its bucket
@@ -972,6 +1050,13 @@ pub async fn load_group(pool: &RedisPool, group_id: &str) -> Result<Option<Group
         reposts: number("reposts"),
         likes_lower_bound: number("likes_lower_bound") != 0,
         reposts_lower_bound: number("reposts_lower_bound") != 0,
+        actions: fields
+            .iter()
+            .filter_map(|(name, actor)| {
+                let (action, _) = name.strip_prefix("action:")?.split_once(':')?;
+                Some((action.to_string(), actor.clone()))
+            })
+            .collect(),
         first_actor: get("first_actor"),
         first_event: get("first_event"),
         last_at: get("last_at").and_then(|value| value.parse::<u64>().ok()),
@@ -1396,6 +1481,36 @@ pub(crate) async fn flush_group(
         });
     }
 
+    // Someone muted after their like or repost was buffered must not be counted
+    // or named in what goes out now.
+    let muted = mute_list::muted_actor_hashes(&state.redis_pool, &owner).await?;
+    for (action, actor) in &snapshot.actions {
+        if muted.contains(actor) {
+            let count = match action.as_str() {
+                "like" => &mut snapshot.likes,
+                _ => &mut snapshot.reposts,
+            };
+            *count = count.saturating_sub(1);
+        }
+    }
+    let only_muted_people = if activity_digest {
+        snapshot.likes == 0 && snapshot.reposts == 0
+    } else {
+        // A per-post summary keeps only its first actor's name and an
+        // approximate count of the rest, so there is no one to subtract.
+        snapshot
+            .first_actor
+            .as_deref()
+            .is_some_and(|actor| muted.contains(&mute_list::actor_hash(actor)))
+    };
+    if only_muted_people {
+        complete_group(&state.redis_pool, claim, None).await?;
+        crate::metrics::coalesce_skipped(MUTED_PEOPLE, 1);
+        return Ok(FlushOutcome::Suppressed {
+            reason: MUTED_PEOPLE,
+        });
+    }
+
     if token.is_cancelled() {
         return Err(ServiceError::Cancelled);
     }
@@ -1772,6 +1887,11 @@ pub async fn run_coalesce_flush(state: Arc<AppState>, token: CancellationToken) 
                     tokio::time::timeout(flush_timeout, flush_group(&state, &claim, &token)).await;
 
                 match flushed {
+                    // Not logged: the group id names the recipient, and other
+                    // debug lines tie each event in the group to it.
+                    Ok(Ok(FlushOutcome::Suppressed {
+                        reason: MUTED_PEOPLE,
+                    })) => {}
                     Ok(Ok(outcome)) => {
                         tracing::debug!(
                             group_id = %claim.group_id,
@@ -1859,16 +1979,26 @@ mod tests {
     use std::sync::Arc;
 
     async fn test_pool() -> Option<RedisPool> {
-        let base_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        let mut redis_url = url::Url::parse(&base_url).ok()?;
-        // Keep this suite's global indexes out of every other test's keyspace.
-        redis_url.set_path("/15");
-        let pool = redis_store::create_pool(redis_url.as_str(), 3).await.ok()?;
-        let mut conn = pool.get().await.ok()?;
-        let pong: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut *conn).await;
-        drop(conn);
-        pong.ok().map(|_| pool)
+        // One pool for the whole suite: every test holds `test_lock` for its
+        // whole body, so the pool never has more than one user at a time, and
+        // the dedicated database keeps its connections out of every other
+        // test's keyspace. Building it once keeps dozens of sequential
+        // connection setups out of this serialized queue.
+        static POOL: tokio::sync::OnceCell<Option<RedisPool>> = tokio::sync::OnceCell::const_new();
+        POOL.get_or_init(|| async {
+            let base_url =
+                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+            let mut redis_url = url::Url::parse(&base_url).ok()?;
+            // Keep this suite's global indexes out of every other test's keyspace.
+            redis_url.set_path("/15");
+            let pool = redis_store::create_pool(redis_url.as_str(), 3).await.ok()?;
+            let mut conn = pool.get().await.ok()?;
+            let pong: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut *conn).await;
+            drop(conn);
+            pong.ok().map(|_| pool)
+        })
+        .await
+        .clone()
     }
 
     fn test_settings() -> ServiceSettings {
@@ -2076,6 +2206,7 @@ mod tests {
             reposts: 0,
             likes_lower_bound: false,
             reposts_lower_bound: false,
+            actions: Vec::new(),
             first_actor: Some("a".repeat(64)),
             first_event: Some("b".repeat(64)),
             last_at: Some(1_699_999_999),
@@ -2520,7 +2651,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &state.redis_pool,
             &owner.to_hex(),
-            &preferences::UserPreferences { kinds: vec![16] },
+            &preferences::UserPreferences {
+                kinds: vec![16],
+                ..Default::default()
+            },
             false,
         )
         .await
@@ -2560,7 +2694,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &state.redis_pool,
             &owner.to_hex(),
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             false,
         )
         .await
@@ -2588,7 +2725,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &state.redis_pool,
             &owner.to_hex(),
-            &preferences::UserPreferences { kinds: vec![] },
+            &preferences::UserPreferences {
+                kinds: vec![],
+                ..Default::default()
+            },
             false,
         )
         .await
@@ -2720,6 +2860,18 @@ mod tests {
         settings.service.allowed_pubkeys.clear();
         settings.service.coalesce_immediate_limit = 0;
         let owner = Keys::generate().public_key();
+        // Account digests belong to Summarized delivery; Instant recipients
+        // are never coalesced and skip the cooldown these tests cover.
+        crate::preferences::set_user_preferences(
+            &pool,
+            &owner.to_hex(),
+            &crate::preferences::UserPreferences {
+                delivery_mode: crate::preferences::DeliveryMode::Summarized,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let actor = random_actor();
         let target = CoalesceTarget::event("6".repeat(64));
         let CoalesceDecision::Buffered { group_id } = ingest_one(
@@ -3002,7 +3154,18 @@ mod tests {
         .await;
         assert!(matches!(second, CoalesceDecision::Buffered { .. }));
 
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // The refill is computed from the bucket's stored timestamp against
+        // the Redis clock, so backdating that timestamp is exactly the state
+        // a waited-out refill interval produces, without sleeping through it.
+        // The margin absorbs client/server clock skew the way the future-dated
+        // timestamps elsewhere in this suite do.
+        set_throttle_state(
+            &pool,
+            &owner,
+            0.0,
+            (Timestamp::now().as_secs() * 1000).saturating_sub(5000),
+        )
+        .await;
 
         let third = ingest_one(
             &pool,
@@ -3137,7 +3300,19 @@ mod tests {
         assert_eq!(claim.group_id, group_id);
 
         // Crash after the claim: the lease expires with the work unfinished.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // The claim script reconciles leases against the Redis clock, so
+        // backdating the lease member's score is exactly the state a
+        // waited-out lease reaches, without sleeping through the second.
+        {
+            let mut conn = pool.get().await.unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(LEASES_KEY)
+                .arg(0)
+                .arg(&group_id)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+        }
         let recovered = claim_due_group(&pool, 30)
             .await
             .unwrap()

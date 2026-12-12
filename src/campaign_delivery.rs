@@ -588,12 +588,13 @@ async fn deliver(
         );
     }
 
-    match crate::notification_delivery::reserve_budget_for_generation(
+    match crate::notification_delivery::reserve_budget_for_class(
         &state.redis_pool,
         &recipient,
         &format!("campaign:{}", delivery.idempotency_key),
         &state.settings.service.delivery,
         Some(visit_generation),
+        crate::notification_delivery::DeliveryClass::Campaign,
     )
     .await
     {
@@ -612,12 +613,13 @@ async fn deliver(
     }
     let mut payload = campaign_payload(delivery, &recipient);
     crate::notification_delivery::immediate_delivery(&mut payload);
-    match crate::notification_delivery::validate_reservation(
+    match crate::notification_delivery::validate_reservation_for_class(
         &state.redis_pool,
         &recipient,
         &format!("campaign:{}", delivery.idempotency_key),
         &state.settings.service.delivery,
         Some(visit_generation),
+        crate::notification_delivery::DeliveryClass::Campaign,
     )
     .await
     {
@@ -1728,7 +1730,10 @@ mod tests {
             preferences::set_user_preferences_with_campaign_consent(
                 &pool,
                 &base.recipient_pubkey,
-                &preferences::UserPreferences { kinds: vec![] },
+                &preferences::UserPreferences {
+                    kinds: vec![],
+                    ..Default::default()
+                },
                 consent,
             )
             .await
@@ -2553,7 +2558,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &pending.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -2565,6 +2573,38 @@ mod tests {
         let with_consent = deliver(&state, &pending, noon, TEST_LEASE_SECS).await;
         assert_eq!(with_consent.status, DeliveryStatus::Delivered);
         assert_eq!(working.get_sent_messages().len(), 1);
+    }
+
+    /// A campaign comes from Divine, not from a person, so a mute list never
+    /// stops one: the campaign opt-in above is the control for that.
+    #[tokio::test]
+    async fn test_campaign_delivery_ignores_the_recipients_mute_list() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let (pending, token) = registered_delivery(&pool, "mute-list").await;
+        let recipient = PublicKey::from_str(&pending.recipient_pubkey).unwrap();
+        redis_store::add_or_update_token_with_timezone(&pool, &recipient, &token, Some(0))
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.unwrap();
+        let _: () = redis::cmd("SADD")
+            .arg(format!("mute_list:{}", pending.recipient_pubkey))
+            .arg(crate::mute_list::actor_hash(&pending.recipient_pubkey))
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let noon = chrono::DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z")
+            .unwrap()
+            .timestamp();
+        let fcm = MockFcmSender::new();
+        let state = sending_state(pool.clone(), fcm.clone());
+
+        let result = deliver(&state, &pending, noon, TEST_LEASE_SECS).await;
+
+        assert_eq!(result.status, DeliveryStatus::Delivered);
+        assert_eq!(fcm.get_sent_messages().len(), 1);
     }
 
     /// A deferral is not a delivery: it has to come back with the instant the
@@ -2583,7 +2623,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &pending.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -2620,7 +2663,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &pending.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -2718,7 +2764,10 @@ mod tests {
         preferences::set_user_preferences_with_campaign_consent(
             &pool,
             &quiet.recipient_pubkey,
-            &preferences::UserPreferences { kinds: vec![7] },
+            &preferences::UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
             true,
         )
         .await

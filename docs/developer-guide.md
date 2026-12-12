@@ -37,7 +37,9 @@ sequenceDiagram
 | 3079 | Client → Relay → Service | Register FCM push token (NIP-44 encrypted) |
 | 3080 | Client → Relay → Service | Deregister push token (NIP-44 encrypted) |
 | 3083 | Client → Relay → Service | Update notification preferences (optional) |
+| 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges every account-scoped record it holds for the signer — see [Account deletion](#account-deletion) |
 | 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions: creators as `p` tags and series as `a` tags (a Divine extension). Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
+| 10000 | Client → Relay → Service | NIP-51 mute list: the public `p` tags name people whose actions must not push the list's owner — see [Muted and blocked people](#muted-and-blocked-people) |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
 
@@ -55,7 +57,7 @@ authenticated internal hook; all other rows are watched in production config.
 | Repost | 16 | Repost of user's note (p-tag) |
 | DirectMessage | 1059 | Triggered only by the authenticated internal hook. The relay listener deliberately does not ingest gift wraps because a raw wrap does not reveal whether it is chat, a sender self-copy, a reaction, or a file message |
 | NewPost | 34236 | A creator the user belled published a video, or a series the user belled got a new episode. The only type whose recipients do not come from a `p` tag on the trigger event — see [New-post subscriptions](#new-post-subscriptions-bells) |
-| activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts; replaces per-event Like and Repost pushes by default — see [Like and Repost coalescing](#like-and-repost-coalescing) |
+| activityDigest | 7, 16 | One push summarizing buffered likes and reposts across posts; replaces per-event Like and Repost pushes for a recipient in Summarized delivery mode — see [Like and Repost coalescing](#like-and-repost-coalescing) |
 
 > **Note:** Divine video comments are NIP-22 `kind:1111`, not `kind:1`. They notify both the **root author** (uppercase `P` — the video owner, so they hear about comments on their video) and the **direct parent author** (lowercase `p` — for a reply, the parent comment's author). The two coincide for a top-level comment and are deduplicated. Every such push carries the authoritative root-video coordinate (see [Routing & attribution contract](#routing--attribution-contract)), so a reply to someone else's comment still routes to the correct video instead of a guessed one. The service does not subscribe to kind-1 text notes because Divine does not surface them in the notification Inbox.
 
@@ -133,13 +135,36 @@ When the triggering event is not addressable and carries no addressable referenc
 ### Internal direct-message hook
 
 DM pushes bypass the nonurgent two-push allowance and six-hour gap. They retain
-preferences, presence, timezone/quiet-hour checks, replay deduplication and visit
-fencing, and share the five-per-hour/twenty-per-day guardrails with other pushes.
+preferences, presence, replay deduplication and visit fencing, and the
+timezone/quiet-hour checks for a recipient in Summarized delivery mode. Moderation notices and report outcomes have their
+own five-per-hour/twenty-per-day guardrails, separate from the ones social pushes
+share, so a busy hour of likes in Instant mode cannot block them; contact
+messages (`direct_message`, below) have their own guardrail too.
 
 Trusted senders request a generic direct-message push with
-`POST /internal/v1/direct-message` and the bearer token configured through
-`NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN`. The endpoint is unavailable when the
-token is unset.
+`POST /internal/v1/direct-message` and a bearer token. Two tokens are accepted:
+
+| Token | Accepted for | Typical caller |
+|---|---|---|
+| `NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN` | Every `messageType`, and `/internal/v1/activity` | Moderation and support tooling |
+| `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN` (optional) | `direct_message` only | The Divine relay's contact-DM alerts |
+
+- A request bearing the relay token whose body parses with any other
+  `messageType` gets the same `401 {"error":"Unauthorized"}` as a wrong token,
+  before its fields are validated or anything is delivered. A body that does
+  not parse is rejected by the JSON extractor first, as with the internal
+  token.
+- If the relay token is unset, nothing changes: the internal token is still
+  accepted for `direct_message`, so single-token setups keep working. Giving
+  the relay its own token limits what a leaked relay credential can send.
+- The relay token must differ from the internal token (startup fails
+  otherwise), since a shared value would authenticate with full scope. It must
+  also have no surrounding whitespace: trailing whitespace never arrives in a
+  header, so such a token would get `401` on every request, and leading
+  whitespace is refused as the same kind of mistake.
+- Both tokens are compared in constant time and never logged; `Debug` output of
+  the server settings redacts them.
+- The endpoint is unavailable (`503`) only when neither token is set.
 
 ```json
 {
@@ -149,16 +174,116 @@ token is unset.
 }
 ```
 
-`messageType` accepts `moderation_notice`, `report_outcome`, and `creator_recap`. This explicit
-classification is the reason the hook can trigger a message push while the raw
-kind-1059 relay stream cannot. The event id supplies replay deduplication; none
-of the request fields add sender or content metadata to the FCM payload.
-Manual moderator replies and automated community warnings remain outside the
-classified hook until their message classes are added to both services.
+`messageType` accepts `moderation_notice`, `report_outcome` and
+`direct_message`. This explicit classification is the reason the hook can
+trigger a message push while the raw kind-1059 relay stream cannot. The event id
+supplies replay deduplication; none of the request fields add sender or content
+metadata to the FCM payload.
 
-For `creator_recap`, wait for an inbox relay to acknowledge the recipient’s gift wrap, then pass that wrap’s ID as `eventId`. A tap opens Messages, where the app uses the ID to find the recap after it verifies and imports the wrap.
+`direct_message` requires a `ticket`, and the other types reject one. A missing,
+unexpected or malformed ticket is a `400` whose body never echoes the value.
 
-All message types require explicit account opt-in and a capable device.
+```json
+{
+  "eventId": "<gift-wrap event id>",
+  "recipientPubkey": "<recipient hex pubkey>",
+  "messageType": "direct_message",
+  "ticket": "<64 lowercase hex characters>"
+}
+```
+
+#### Contact messages and push tickets
+
+A person is alerted to a DM only from a contact holding a push ticket they
+issued. The recipient's app registers hashes of its issued tickets in the
+encrypted kind-3083 preferences (see [User Preferences](#user-preferences)). A
+`direct_message` delivers only when all of these hold:
+
+- the rollout switch `NOSTR_PUSH__DM__CONTACT_ENABLED` is on (default `false`);
+- `NOSTR_PUSH__DM__COLLAPSE_SECRET` is set, at least 32 bytes (the raw ticket
+  hash is never used in its place; a shorter secret fails startup);
+- durable preference replay is ready (see below);
+- the explicit 1059 consent and `directMessageRouting` device gates below pass;
+- the account has not reached its permanent 2400-revocation contact-alert stop;
+- the ticket's hash is in the recipient's registered set and not in their
+  revoked set. This is checked before any per-ticket delivery state is written
+  and again in the same Redis snapshot as consent. An unregistered ticket never
+  creates per-ticket state; an already full revoked set may persist the account
+  stop when checked.
+
+The ticket hash is the unpadded base64url encoding of the first 16 bytes of
+SHA-256 over the 32 decoded ticket bytes (not over the hex string). The mobile
+client pins the same vectors: ticket `"0"*64` hashes to
+`Zmh6rfhivXdsj8GLjp-OIA`, and `"ab"*32` to `mi2y4j8VBM0FZgZVOsBJxQ`.
+
+Any other outcome returns the hook's normal `204`, the same status as a
+delivered push, so the status alone does not reveal the recipient's tickets.
+Timing still can: only a registered ticket goes on to delivery, which takes
+longer and can return `5xx` during a provider failure. The caller must not
+pass this hook's status or latency back to the sender. The refusal is counted on
+`push_delivery_policy_total` as `dm_contact_disabled` (switch off),
+`dm_contact_not_ready` (preference replay incomplete), `dm_contact_unconfigured`
+(secret unset) or `dm_ticket_rejected` (unknown or revoked ticket, or an account
+at the 2400-revocation stop). The ticket is checked in the same Redis snapshot
+as consent and device capability, both before the delivery claim and again
+before the budget is reserved, and once more with the reservation just before
+sending starts. The final check runs for each device after OAuth and after its turn in
+the device queue. It validates ordinary consent, ticket eligibility, reservation,
+visit fencing, routing capability, and current token ownership together. A
+revocation applied before that check stops the push for that device, counted
+as `dm_dispatch_suppressed`; the wrap keeps its claim, budget charge and
+window, so it is not retried unless another device's send failed retryably. A
+provider request that has
+already started cannot be recalled. Every readiness close increments a dispatch
+revision: a positive Redis result that spans a pause and reopening is rejected,
+even when readiness is true again.
+
+The delivery claim on event id and recipient is taken after the registration
+check but before the per-ticket window and cap decision, and a coalesced or
+capped wrap keeps it. The caller must therefore forward a `direct_message` only
+after checking that the requester created that wrap.
+
+Contact messages are their own delivery class:
+
+- **Guardrail:** 60 per rolling hour per recipient
+  (`NOSTR_PUSH__DM__CONTACT_HOURLY_CAP`), outside the five/twenty
+  budgets. The 61st is dropped and counted as `dm_contact_capped`.
+- **Decision window:** one decision per recipient and ticket every 30 seconds
+  (`NOSTR_PUSH__DM__CONTACT_WINDOW_SECS`, at most 86400; a longer window
+  fails startup). The first wrap owns the window; a
+  different wrap on the same ticket inside it is coalesced (`dm_coalesced`).
+  Separate tickets for one contact occupy separate windows.
+- **Retries:** when no device received the push and at least one failed
+  retryably, through an FCM 5xx or 429 or a Redis failure in the per-device
+  dispatch check (counted as `dm_dispatch_check_failed`), the claim is released
+  and the hook returns `5xx`. A retry of the owning wrap resumes its
+  decision without charging the budget again, and counts in the hour it is
+  sent: a retry of a reservation more than an hour old must still fit the
+  hourly guardrail. The retry re-opens its window,
+  or restarts it if it is still open, so a different wrap still cannot push
+  within 30 seconds of the retry's push.
+  Ambiguous sends keep the claim, as for every other push.
+- **Collapse:** the push carries a transport collapse identity, mapped to
+  `android.collapse_key` and `apns-collapse-id`: the unpadded base64url
+  HMAC-SHA256 of the 32 recipient bytes followed by the 16 hash bytes, keyed by
+  the collapse secret. The provider sees a stable pseudonym only while the
+  secret is unchanged. Collapse is best-effort: FCM keeps up to four pending
+  collapse keys per token, so server-side coalescing is the guarantee.
+- **Payload:** identical to the moderation payload (`type: directMessage`,
+  generic "New message" / "You have a new message"), with no sender, ticket or
+  hash.
+
+No ticket, hash or collapse pseudonym is written to logs, traces or metric
+labels. `push_internal_dm_requests_total` carries a bounded `message_type`
+label (`moderation_notice`, `report_outcome`, `direct_message`, or `unknown`
+when the request was refused before its body was read).
+
+The contract covers automated moderation notices, report outcomes, and contact
+messages authorized by a push ticket. Manual moderator replies and automated
+community warnings remain outside the classified hook until their message
+classes are added to both services.
+
+Every message type requires explicit account opt-in and a capable device.
 The recipient's stored kind-3083 preference list must include kind `1059`. Each receiving
 device must advertise the boolean `"directMessageRouting": true` in its
 encrypted kind-3079 registration alongside `token`. The service checks both
@@ -344,6 +469,10 @@ The `pubkey` field is present either way.
 
 ## Like and Repost coalescing
 
+Coalescing applies only to a recipient who chose Summarized delivery (kind
+3083 `deliveryMode`). In Instant mode, the default, eligible likes and
+reposts are sent individually within the shared hourly and daily caps.
+
 One popular post must not buzz its author once per like. With the default
 `coalesce_immediate_limit` of `0`, kinds 7 (Like) and 16 (Repost) buffer from
 the first interaction into one account digest per recipient, visit generation,
@@ -406,15 +535,177 @@ a partial failure without resending recipients that already succeeded.
 
 Control events keep a coarse per-event claim because each mutates one
 event-scoped record. Notify lists (kind 30000, `d=notify`) are idempotent through
-their atomic replacement script and take no claim.
+their atomic replacement script and take no claim. Vanish requests (kind 62)
+run under a different scheme, built for a purge that must survive crashes: a
+short per-account in-progress lock covers the purge itself, and the
+`dedup:{event_id}` claim is written only once the purge succeeds. Any purge
+that did not complete — crashed, errored, or whose completion record failed to
+land — therefore stays replayable, while a completed one stays suppressed: the
+same event by its claim, a distinct event older than the recorded deletion,
+and any repeat whose account still holds nothing in the families the gate
+probes — the probe runs before every admission, so a vanish minted from a
+fresh key never reaches the keyspace walks at all. A global hourly budget
+(`account_purge:rate`) defers vanish events that exceed it, unclaimed, so a
+flood of fresh keys cannot force unbounded keyspace walks (see
+[Account deletion](#account-deletion)).
 
 ## User Preferences
 
 Users can optionally send a Kind 3083 event to control which notification types they receive. The decrypted content is:
 
 ```json
-{ "kinds": [1, 7, 16], "campaignsEnabled": false }
+{
+  "kinds": [1, 7, 16, 1059],
+  "campaignsEnabled": false,
+  "deliveryMode": "instant",
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
 ```
+
+`deliveryMode` is `"instant"` (the default, also used when it is omitted or
+unrecognized) or `"summarized"`, and is stored with `kinds`. See
+[`notification-delivery.md`](notification-delivery.md) for what each mode
+applies.
+
+A service version from before `deliveryMode` stores the kinds without it. Every
+version that knows the field writes it, so each start looks for stored
+preferences without one. Their version stamp names the event they came from.
+The service fetches those events from the relay by id and author, in batches of
+100, and writes each one's mode only while the record and its stamp are
+unchanged. It never creates preferences, and a newer choice wins. A batch
+counts as answered only when the relay ends it with end-of-stored-events; a
+refusal, a timeout or a dropped connection fails the pass. A pass that leaves
+records whose event the relay did not return runs again after 30 seconds, then
+after a wait that doubles, six answered passes in all, fetching only the records
+still missing their mode. What is left, whether the relay lost those events or
+withheld them, is logged as a warning, reads as Instant, and is looked up again
+at the next start. A failed pass doesn't count toward the six: it is retried on
+the same backoff, capped at an hour, until the relay answers. The keyspace is
+read with `SCAN`, so Redis is not held.
+
+When two versions run at once during a deploy, both apply the same live event.
+The stored event applies again when it arrives a second time, so the newer
+version fills in the mode even after the older one stored it first.
+
+Ticket registration updates can omit ordinary preferences:
+
+```json
+{
+  "dmTicketHashes": ["Zmh6rfhivXdsj8GLjp-OIA"],
+  "dmTicketRevokedHashes": []
+}
+```
+
+When `kinds` is omitted, the service changes only the ticket groups that are
+present. Stored notification kinds, campaign consent and their version stamp
+are untouched. `campaignsEnabled` and `deliveryMode` have no effect without
+`kinds`. Registration maintenance must omit the ordinary preference fields. An explicit `kinds: []`
+is still an ordinary opt-out, and a payload carrying `kinds` still defaults
+omitted `campaignsEnabled` to false.
+
+Deploy this service support before clients begin publishing ticket-only
+updates. Older service versions ignore payloads without `kinds`.
+
+`dmTicketHashes` lists the hashes of the push tickets the account has issued
+(see [Contact messages and push tickets](#contact-messages-and-push-tickets)).
+An omitted active list leaves its stored set unchanged; an explicit `[]`
+clears it. A present list replaces the active registrations only when its
+`created_at` is newer, with the lower event id winning a same-second tie.
+
+`dmTicketRevokedHashes` contributes revocation evidence. Every valid hash in a
+semantically valid, signed and service-targeted preference update is added to
+the retained set, including evidence in older or concurrently received events. Omitting that list, sending `[]`, or sending malformed entries
+never removes retained revocations. A revoked hash is removed from the active
+set even when the event omits its active list. An update dated more than 300
+seconds in the future, such as one from a device with a fast clock, still
+contributes its revocations without advancing any version stamp. Its kind list
+and active list are ignored while it is that far ahead. The readiness replay
+does not fetch it until its time is within 300 seconds either, so after a loss
+of Redis state its revocations are restored only from then. Active candidates are filtered
+against all retained revocations before the 2000-registration cap is applied,
+in the client's order. Overflow is counted as
+`push_dm_ticket_hashes_dropped_total{reason="overflow"}`.
+
+The server retains at most **2400 distinct revoked hashes**. At exactly that
+limit it permanently stops **contact DM alerts for that account** and stores
+`dm_ticket_limit_reached:{pubkey}`. Preference writes clear active registrations
+once that stop is set. Further
+ticket updates and ordinary preference changes cannot undo that stop. The
+revocations and stop marker have no TTL; they must be preserved by Redis
+persistence and backups. There is no automatic or preference-based recovery:
+a future explicit ticket-rotation protocol is required. Classified DM notices,
+ordinary message delivery and other push classes are unaffected.
+
+Contact-alert readiness starts closed on every service process restart. While
+`NOSTR_PUSH__DM__CONTACT_ENABLED` is off the replay below does not run and
+readiness stays closed; turning the switch on takes a restart, which replays.
+While the switch is on, a separate service-targeted kind-3083 subscription has
+no age cutoff and requests zero stored events, so newly arriving old-timestamp
+controls still apply. Before opening contact delivery, the service replays all
+available targeted preference history dated no more than 300 seconds ahead,
+including controls older than the ordinary event replay horizon. Both
+history pages and live controls observed during replay require successful event
+handler acknowledgments. Ordinary preference and active-list version fences
+still apply; old revocations contribute independently of those fences.
+
+Replay uses explicit matching relay EOSE messages, rather than the SDK's
+potentially partial event-fetch result. Pages begin at 128 events and grow to at
+most 512, never above the configured trusted relay's advertised NIP-11
+`limitation.max_limit`. A byte-limited partial page shrinks the next request at the same inclusive
+cursor, down to one event if needed; it cannot establish completeness. Each
+stored page and pending live batch is limited to 8 MiB;
+relay metadata is limited to 64 KiB. This relies on the configured relay honoring
+its advertised query cap, complete EOSE, and durable retention of these
+nonreplaceable controls. It also relies on the relay applying its filters
+before its limit: a page shorter than the requested limit is read as the end of
+history, so a relay that drops events from a page after applying the limit can
+end replay early and open readiness without them. The cursor retains the inclusive timestamp boundary and
+never skips an unresolved same-second bucket. A full tied bucket at the page
+bound, missing EOSE, disconnect, lost notifications, or failed application keeps
+contact alerts closed and retries after 30 seconds. A known disconnect or
+subscription recovery closes readiness; an obsolete replay generation cannot
+reopen it. These are recoverable service readiness failures, separate from the
+permanent account stop at 2400 revocations.
+
+Operators can inspect the payload-free `push_contact_replay_ready` gauge and
+static replay-reason diagnostics. A history or relay outage can pause contact DM
+alerts until a complete replay succeeds. After readiness opens, each live
+service-targeted kind-3083 update, from any account, also pauses contact alerts
+for every account until the handler has applied it. A contact alert that meets
+a pause is refused, as `dm_contact_not_ready` at the hook or
+`dm_dispatch_suppressed` at the final check, and is not retried unless another
+device's send failed retryably. Neither kind of pause affects ordinary message
+delivery, classified notices, or other push classes. Preserve relay history and
+Redis persistence together; this protocol has no expiry or revocation reset.
+Ordinary kind-3083 history and live ingestion remain independent of replay
+readiness and relay metadata availability, including while contact delivery is
+disabled. Only the two ordinary subscription IDs can mark the ordinary live
+watchdog healthy; replay and unrelated queries cannot do so. Kind-3083 ordinary
+copies use raw relay messages with canonical event-ID and Schnorr-signature
+verification, so SDK seen-ID suppression on another subscription cannot discard
+an ordinary preference update. Their first-seen Pool Event duplicates are ignored;
+other event kinds retain their existing ingestion path.
+
+Malformed preference diagnostics report only parser category and position,
+without including payload values. Wrong JSON types for ordinary `kinds` or
+`campaignsEnabled` reject the entire update, including its ticket fields; a valid
+signature alone does not make a malformed preferences object valid.
+
+The ordinary preference group and active list keep independent ordering stamps,
+advanced only when their fields are present. The revoked-list stamp records the
+newest contributing snapshot for metadata only; it never gates older revocation
+evidence. The union, active filtering, cap and permanent stop are applied in one
+atomic Redis operation. Existing full revoked sets also persist the stop marker
+when checked for contact delivery.
+
+Only canonical 22-character hashes contribute to the limits. Duplicates do not
+consume capacity. Malformed entries are counted as `reason="invalid"` or
+`reason="revoked_invalid"` without failing ordinary preference changes or valid
+revocations in the same event. Input beyond the revoked-list bound is counted as
+`reason="revoked_overflow"`; reaching the bound already stops all contact alerts.
+A missing key, `null`, or any value other than an array leaves that ticket group
+unchanged.
 
 These values are notification preference categories, not necessarily trigger event kinds. Category `1` controls comments and mentions triggered by supported kinds such as 1111, 30023, and 34236; it does not enable kind-1 text-note pushes. If no preferences are set, the service uses `[1, 7, 16, 30023, 34236]`. Kind 3 contact lists are not notification triggers in this service.
 
@@ -422,6 +713,338 @@ These values are notification preference categories, not necessarily trigger eve
 false when absent. Campaign delivery also requires the device UTC offset sent
 in its encrypted kind-3079 registration and defers during 21:00–06:59 local
 time.
+
+## Account deletion
+
+Deleting a Divine account publishes a NIP-62 request to vanish (kind 62). The
+event is signed by the account's own key, and that signature is the
+authorization: `handle_account_deletion` purges, through `src/account_purge.rs`,
+every account-scoped key the service holds for the signer:
+
+- every registered device token and its entries in the shared per-device hashes
+- every Live Activity the signer owns: each is ended through the store's finish
+  script, dropping its stored FCM token, its device entry and owner-set
+  membership and unscheduling it from the worker, and its activity-token
+  binding is deleted
+- notification preferences, the preference version stamp, campaign consent,
+  and the DM push-ticket state — active registrations, monotonic revocations,
+  the permanent contact stop, and both halves' ordering stamps, each half
+  kept or dropped by its own stamp when a snapshot postdates the vanish
+- delivery budgets and visit generations for every delivery class — the
+  contact class's reservations and open per-ticket decision windows included
+- visit state, presence, per-session records and work-generation markers
+- bell subscriptions, including the account's membership in every
+  `notify_watchers:{creator}` set and its own set as a creator
+  (`notify_watchers:{deleted-pubkey}`), and its series bells with them: the
+  series forward set, its membership in every series watcher set, and the
+  watcher sets of series the account authored — swept member-by-member, so
+  subscribers whose bell lists postdate the vanish survive and mark a
+  restored series creator whose author claims are preserved
+- the account's own mute list, unless it postdates the vanish; other
+  people's lists that name the account are theirs and stay
+- like/repost coalescing state: emission window, throttle, pending groups and
+  per-event dispositions
+- per-recipient delivery claims (`dedup:{event-id}:{recipient}` and the
+  video-coordinate variants that name the account as recipient)
+- delivery claims that name the account as the *author* of a video — the
+  `dedup:{kind}:{type}:{owner}:{d-tag}:{recipient}` keys, which otherwise
+  survive for the coordinate's one-year TTL and keep naming the deleted
+  pubkey. Video-coordinate claims are indexed in the `author_video_claims:{owner}`
+  ZSET as `"{event_created_at}:{claim_key}"` scored by `expires_at` (with
+  bounded expired-entry pruning on write) so the purge removes pre-vanish
+  claims (`<= vanish_created_at`) directly in bounded batches without scanning
+  `dedup:*` while preserving post-vanish claims (`> vanish_created_at`) even
+  when a restored author holds no push tokens or watchers; a legacy
+  `SCAN dedup:*` fallback runs only for un-restored accounts that held direct
+  state in Redis, never for sweep-only fresh keys. The fallback streams its
+  pages — filter and delete per `SCAN` page, never a collected vector of the
+  keyspace's matches — and carries two accepted residuals, both pinned by
+  tests: it never runs for probe-empty accounts, so unindexed claims naming
+  them survive until the coordinate TTL; and because an unindexed key carries
+  no `created_at`, the walk cannot date what it finds and takes the matching
+  unindexed claims wholesale — an unindexed post-vanish straggler from an
+  older replica included, with one duplicate new-post push per affected video
+  as the bounded re-spam surface. Content-event notification
+  fanout (including durable new-post fanout pages) checks the author's
+  `account_purge:vanish_at:{blake3(pubkey)}` horizon (falling back to
+  `account_purge:tombstone:{blake3(pubkey)}` when absent) and drops events with
+  `created_at <= vanish_at` as pre-deletion history without retroactively
+  dropping post-restore content or queued fan-out pages published before a
+  historical vanish backfill finishes
+- orphaned per-device entries: fields in the shared hashes
+  (`token_to_pubkey`, timezone, campaign targeting, release metadata, DM
+  routing) and `stale_tokens` members that name the deleted account with no
+  `user_tokens` membership pointing at them — from crashed registrations, a
+  lost set, or state predating the purge itself. The purge walks
+  `token_to_pubkey` once — it is a field-per-token hash, so the orphan fields
+  cannot be named directly — collects the fields whose value is the account,
+  and re-checks current set membership and ownership inside the same atomic
+  script as the removal, so a restore the token walk kept is not mistaken
+  for an orphan, leaving every other owner's entries untouched
+- the mention-parser's cached copy of the account's public kind-0 profile
+  (`profile_cache:{pubkey}`)
+
+Deliberately kept, with the reason:
+
+- the bare `dedup:{event-id}` processing claims (event-scoped replay
+  suppression that names no account, expiring with the replay horizon — a
+  vanish's own completion claim lasts the deletion fetch window instead, so
+  a completed vanish cannot be re-admitted while the listener can still
+  fetch it) and the `device_registration_order:*` fences (replay ordering for
+  the removed tokens, expiring with the deletion fetch window — at minimum
+  the replay horizon — so a vanish fetched late still finds the fence that
+  says whether a device registered before or after the deletion);
+- the timestamp-less recipient bookkeeping of an account the purge itself
+  judged **restored** — a post-vanish device token or Live Activity
+  survived, so the account re-registered from a deletion that was fetched
+  late: its delivery budgets and generations, coalescing groups, and
+  per-recipient claims are kept as one unit, because wiping dedup claims,
+  coalescing state, or delivery budgets while live endpoints remain would
+  cause replayed lookback and NIP-33 video edits to re-send pushes the
+  account already received. The visit state is deliberately not part of
+  that keep: the owner decided (option (a)) that
+  `notification_activity:{pubkey}` — with presence, the session records
+  and the work-generation markers — is deleted on every purge, restored
+  account or not, so a restore is treated like a fresh account and its
+  pre-deletion visit history never survives a deletion;
+- the Live Activity **tombstones**: ending an activity keeps `state = ended`,
+  with the owner pubkey but no tokens, until `windowEndsAt` + 30 minutes, so a
+  replayed `active` registration cannot restart a card for the deleted account;
+- the deletion tombstone itself, `account_purge:tombstone:{blake3(pubkey)}`:
+  relay history replays forever, so the record that keeps replays and late
+  pre-deletion writes from rebuilding the account's state can never expire.
+  It is keyed on a preimage-resistant hash and holds only a timestamp — the
+  vanish's publication instant clamped to the then-current Redis time when
+  the purge starts, the finish time when it completes. The hash is
+  enumeration resistance, not anonymity: anyone holding the pubkey can hash
+  it and confirm the record is theirs, which is fine because the record
+  reveals nothing the vanish does not — the NIP-62 request is a public
+  event signed by the account's own key and already names the account. What
+  the hash keeps is a never-expiring key that cannot serve as a directory
+  of deleted accounts; the record's indefinite retention is a deliberate
+  design point for the owner to sign off on;
+- the `live_activity_token_owner` bindings of activities that ended *before*
+  the purge: ending erases the id from the owner set and the token from the
+  hash, so the purge's walk over the account's records cannot name their key,
+  and deleting a binding at end time would free a still-secret activity token
+  for another signer before its horizon. They hold only the owner's pubkey and
+  expire at their activity's horizon, a few hours after the vanished account's
+  last post at most.
+
+The purge itself runs under the per-account in-progress lock taken by
+`redis_store::gate_account_purge`, and the `dedup:{event-id}`
+completion claim is written only after the purge succeeds — last, inside the
+completion script, so a partial failure can never claim the event without the
+protection the rest of the record provides. A vanish's claim lasts the
+deletion fetch window plus the future skew, outliving every window that can
+still fetch the event: a vanish stamped into the skew is never subsumed by
+the deletion record (its stamp sits above the record forever), so the claim
+is the only thing standing between a completed purge and the hourly refetch.
+A crash mid-purge, a purge error,
+or a failure while recording the completion all leave the event unclaimed, so
+the next replay retries the idempotent purge; only a purge that finished ever
+suppresses the event. Passing the gate's stale check writes the durable
+deletion record (`account_purge:tombstone:{blake3(pubkey)}`) before the
+budget decision whenever the family probe finds direct account state —
+stamped with the vanish's publication instant clamped to the current Redis
+time — so an event dated into the allowed future skew cannot leave the record
+in the future and stall a live signer's restores — minus one second, so the
+event's own replay after a failed purge is not subsumed by its own record;
+and never lowered when a record already stands, so a start write cannot
+reopen the window a previous completion closed. Completing the
+purge raises the record to the Redis-time finish. The record is never cleared,
+and it is what keeps every deletion guarantee honest at once: a vanish event
+whose `created_at` is not newer than the record asks for a deletion that
+already happened, so it is claimed and skipped — even after the account
+re-registered, so an old event fetched late cannot purge the re-registered
+data — while a genuinely newer vanish (a real second deletion) purges again.
+
+The same gate keeps the purge's cost out of an attacker's hands, and bounds
+the deletion record's growth by *when* it is written: an account the probe
+found holding direct state gets the record before the budget check — so a
+rate-denied deferral still fences that account's replayed pre-deletion
+history, which a delayed or replayed registration, preference snapshot, or
+bell list would otherwise rebuild while the deferral's narrow retry window
+suppresses the only purge replay — while a probe-empty account gets the
+record only at admission. A flood of vanish events minted from fresh keys
+that is rate-denied therefore writes no durable key at all, and the sweep
+budget already bounds the records admitted probe-empty purges create. That
+split leaves one documented, deliberate gap: a probe-empty deferral is
+unfenced, so a replayed pre-deletion write could rebuild direct state while
+the event waits for budget — but the account held no direct state for such a
+write to rebuild, whatever accumulates in the scan-reachable families is
+swept by the eventual admitted purge (the event stays unclaimed and is
+refetched hourly), and the write gates take over from admission. The purge
+runs several full-keyspace scans, and the scan-swept families — delivery
+claims, coalescing groups — are reachable only through those scans, so the
+probe decides *which budget* a purge bills, not whether it runs: a vanish for
+an account whose directly probeable families are all empty still runs the full purge, and
+it bills the sweep budget instead of the real-deletion budget. Every family
+with a single account-scoped key is probed — tokens, preferences, campaign consent, the
+DM push-ticket sets with their permanent contact stop, the bell list with its
+ordering stamp (an applied empty list writes the stamp too) and its reverse
+index, the series bell set, Live Activities, the visit and activity keys, the
+delivery budgets and generations of every delivery class, and
+`author_video_claims:{pubkey}`. The shapes deliberately outside the probe are
+the ones with no O(1) account key: the per-session activity records,
+work-generation markers, and per-ticket contact decision windows are
+pattern-keyed; the account's memberships in other creators' watcher sets —
+and the watcher sets of series the account authored — are keyed by the far
+side of the relationship; and the mention parser's `profile_cache:{pubkey}`
+is written for any pubkey a mention names, so it is not evidence the account
+holds push state. An account holding only those is classified probe-empty —
+the sweep budget, the documented probe-empty tradeoff, and an admitted purge
+whose scans still remove them — so an account that re-registered
+without a device token — a Live Activity card, a preference snapshot, a bell
+list, a recent visit — or an author with indexed video claims still bills the real-deletion budget, while a flood of
+vanish events minted from fresh keys is capped at the sweep window and can
+never consume the budget a real deletion needs or trigger full-keyspace
+`SCAN dedup:*` walks for author claims. Two global fixed-window
+counters (`account_purge:rate` and `account_purge:sweep_rate`, both
+`service.account_purge_max_per_hour`) count only admitted purges, so a
+sustained flood of denials cannot saturate either window. A rate-denied event
+stays unclaimed — its record already stands when the probe found state — and
+is retried by the live loop's hourly vanish refetch, by the next relay
+reconnect, and by every restart. Every deferral warns and increments the
+`push_account_purges_deferred_total` counter, so a deletion that stays
+deferred through every retry is visible instead of silent; vanishes that age
+out of the fetch window entirely are not per-event detectable — the listener
+stops offering them without naming one — so the counter covers what the
+handler can see. The lock expires on its own if a replica
+dies mid-purge.
+
+The deletion record also fences the *writes* a deleted account's history still
+carries. The check lives inside the same atomic Redis scripts that apply the
+writes — the device-control script, the preference replacement, and the Live
+Activity upsert — not only in the early read-only gate the handler consults
+first: a kind-3079 or kind-3083 event whose early gate passed *before* a purge
+wrote the record would otherwise execute its write after `purge_account` had
+already walked the tokens or preferences, and the completion claim would
+suppress the only purge replay. Because the record and the write are checked
+and applied inside one script, the race is closed by Redis's own
+single-threaded script ordering: a write that ran before the record write is
+swept by the walk that follows it, and a write that runs after is dropped by
+the record it can now see. A write published after the recorded instant can
+only be signed by a live signer: it applies, because it postdates the deletion
+— that is the restore — and the record deliberately stays, so the account's
+replayed pre-deletion history keeps being dropped and a stale distinct vanish
+keeps being subsumed. (For Live Activities the atomic finalize loop in
+`live_activity::store::purge_owner` additionally keeps a late-arriving card's
+set membership from being deleted out from under it.)
+
+The purge itself honors the same ordering when the deletion is *fetched
+late*: a vanish that sat unfetched on a relay through an outage — or on a
+fresh Redis — can arrive after the account has already re-registered, and the
+gate's stale check sees no record because the vanish was never processed
+before. `purge_account` therefore receives the vanish's publication instant
+and compares it with the instant each stateful family last applied: a device
+token whose registration fence, a preference snapshot whose version, a bell
+list whose ordering stamp, or a Live Activity whose `last_at` postdates the
+vanish is *newer* state, and the purge keeps it — the deletion cannot delete
+a restore. The same rule covers the account's audience: a follower whose own
+list was published after the vanish and names the deleted account as a
+creator keeps its `notify_watchers` membership, while followers whose lists
+predate the vanish are removed. The comparisons live inside the same atomic scripts as the
+removals, so a write racing the purge is kept or removed as a unit. The
+TTL'd recipient bookkeeping families — delivery budgets, coalescing groups,
+and per-recipient delivery claims — have no per-write instant and are
+removed only when zero live post-vanish tokens or Live Activities survive:
+wiping them while live endpoints remain would cause reconnect lookback and
+NIP-33 video edits to re-send duplicate pushes. The visit state is the
+owner-decided exception: `notification_activity:{pubkey}` and its family
+are deleted on every purge, restored account or not, so a restored account
+starts its visit history fresh. Author-side video claims are likewise
+preserved when post-vanish endpoints or watchers survive so editing an
+existing `d-tag` video cannot re-spam followers. A genuinely newer vanish — a
+real second deletion — still purges everything, including the restore.
+
+Delivery state for a deleted account stops accumulating at the claim itself:
+`redis_store::try_claim_recipient_event` refuses a recipient whose deletion
+record stands and who holds no device tokens, inside the same atomic script
+that would take the claim, because the claim and the coalescing ingest behind
+it exist to suppress duplicate pushes and a recipient with no tokens can
+never receive one. A like, comment, or mention arriving after the purge
+therefore leaves no per-recipient claim and no coalescing group naming the
+deleted pubkey. The refusal keys off the tokens rather than the record alone,
+because the record never expires: a re-registered account holds tokens and
+claims again normally.
+
+The record never expires, because relay history replays forever and a
+bounded record would let a replay rebuild the deleted account's bells after
+expiry; it is keyed on `blake3(pubkey)` rather than the raw pubkey, the same
+convention the device ordering fences use, so the one record the account
+asked to have forgotten holds no identifier that anyone without the pubkey
+can use. Its indefinite retention is a deliberate design point for the owner
+to sign off on.
+
+The record is also what keeps the deletion from being undone by replay:
+notify lists are re-derived from relay history on every startup and refetched
+live on reconnects, so the notify-list replacement consults it and drops any
+list published at or before the recorded deletion instant, and skips any
+creator whose recorded deletion predates the list — removing a stale
+`notify_watchers:{deleted-pubkey}` membership rather than merely declining to
+re-add it — so no replay can rebuild or keep that set. A belled series gets
+the identical treatment through its creator: the list's `a` tags hold
+canonical `30005:<creator>:<d-tag>` coordinates, the apply indexes them into
+`notify_series_subs:{subscriber}` and
+`notify_series_watchers:{coordinate}` beside the p-tag sets, and a series
+whose creator's record stands and predates the list is skipped and stripped
+reverse-index first — so a replayed pre-deletion list cannot rebuild the
+series bells of a deleted creator any more than it can rebuild
+`notify_watchers` for one. A list published
+after the recorded instant can only be signed by a live signer, so it applies
+and the account's bells work again: a same-key account that re-registers
+after deleting is restored, through its own new list, without its pre-deletion
+history coming back with it. The creator filter compares the list's
+publication instant with the creator's recorded deletion for the same reason:
+a list published *after* a creator's recorded deletion is a live lister naming
+a creator it wants bells from — a restored creator included — so it applies,
+and only the replayed pre-deletion lists are filtered. At
+startup the notify-list replay runs *before* the vanish fetch, so on a fresh
+Redis — where the record cannot pre-exist, because the wipe took it too —
+the replayed lists land first and the purge removes them last. The purge's
+notify leg also sweeps stray `notify_rate:{subscriber}:*` markers by
+pattern, since a marker for a creator unbelled before the deletion is not
+reachable through the bell list, and removes the mention-parser's cached
+`profile_cache:{pubkey}` copy of the account's public profile; the cache
+write compares the kind-0's publication instant with the record, so a
+deleted account's replayed pre-deletion metadata is never re-cached while a
+restored account's newer kind-0 is.
+
+Fetching honors the deletion guarantee across outages: kind 62 is fetched over
+its own, longer window (`service.account_deletion_window_days`, 30 days by
+default) rather than the control kinds' seven days, the same fetch runs again
+after every relay reconnect, and the handler exempts vanish requests from the
+seven-day replay horizon — but only the ones NIP-62 addresses to this
+service: a vanish is honored when a `relay` tag carries `ALL_RELAYS` or this
+service's configured relay URL, and one tagged only with another relay's URL
+is neither exempted from the horizon nor purged, because it deletes that
+other relay's copies and not this service's push data. The live loop also
+re-fetches the window on an
+hourly timer while the connection is healthy, so a rate-denied vanish —
+deliberately left unclaimed so the retry is cheap — cannot wait out the
+window on an otherwise stable connection; the refetch runs as its own task,
+because a flood of kind-62 events inside it must not stall the delivery of
+live notifications. The fetch pages backward through the window with a bounded
+page size (`service.account_deletion_history_limit`) and an `until` cursor,
+because a relay may answer a REQ with only its newest stored events, or with
+fewer than the page size while still holding older ones — one unbounded query
+could silently omit every older vanish, and a short page is therefore not an
+exit. NIP-01's `until` is inclusive, so a page boundary re-offers the previous
+page's oldest event: a page that goes no further back than the boundary second
+steps the cursor below it and warns — the one lossy case is a second holding
+more events than the page size, which only a larger page reaches — and a
+cursor that cannot advance at all, because the relay ignores `until`, ends the
+walk instead of spinning. A complete walk also warns at its last step, so the
+warning alone does not mean that anything was missed. The walk is also bounded
+by a page cap, so a flood of kind-62 events cannot keep one fetch paging and
+enqueueing indefinitely. A deletion published during a relay
+outage longer than the one-hour live lookback is therefore recovered at the
+next reconnect, and one published while the service was down is recovered at
+the next restart for as long as the configured window reaches. Beyond that
+window a vanish is unreachable by any fetch; such an account's tokens then
+age out through the inactivity sweep and its activity state expires after
+the 90-day window.
 
 ## New-post subscriptions ("bells")
 
@@ -472,6 +1095,11 @@ Two properties are load-bearing:
   set, so `is_notify_list` carves it out of the `is_event_too_old` check. The
   historical query is likewise unbounded by `since` and pages backward with
   `until`, using `notify_list_history_limit` as the per-page size valve.
+  Because NIP-01's `until` is inclusive, a page boundary re-offers the
+  previous page's oldest event; a page that goes no further back than that
+  second steps the cursor below it, warns, and keeps paging rather than
+  stopping, so neither a relay that answers with only its newest events nor
+  a busy second can strand the older lists.
   Without historical replay, a restart against a fresh Redis silently drops
   every bell until each user republishes.
 - **Notify lists are idempotent without an event claim.**
@@ -541,8 +1169,9 @@ Because the script runs as one blocking unit and Redis is single-threaded, the
 creator list is bounded by `notify_list_max_creators`, and the series list by
 `notify_list_max_series`, before it reaches Redis —
 otherwise one user with an absurd number of bells stalls the instance for
-everyone. Excess creators are dropped with a warning rather than the whole list
-being rejected, so the user keeps the bells that fit instead of losing all of
+everyone. Excess creators and series are dropped with a warning rather than
+the whole list being rejected, so the user keeps the bells that fit instead
+of losing all of
 them.
 
 Atomicity here is not theoretical: production runs more than one replica, and the
@@ -550,6 +1179,25 @@ event-level claim (`try_claim_event`) only stops two replicas processing *the sa
 event — it does nothing about two different list events from the same subscriber
 landing concurrently. Within a single replica the handler loop is sequential, so
 this is purely a cross-replica concern.
+
+One more guard lives in the same script: the account-deletion record. A
+purge writes `account_purge:tombstone:{blake3(pubkey)}` — when it starts, and
+again with its completion time when it finishes — and the apply drops any
+list published at or before the recorded instant — the purge removed the
+subscriber's bells, and replayed history
+would otherwise rebuild them on every startup — plus it filters any creator
+whose recorded deletion predates the list, removing any stale
+`notify_watchers:{deleted}` membership rather than merely declining to write
+a new one, so no replay can rebuild or keep that set. A list published after
+the recorded instant applies — that is how a same-key account that
+re-registered after deleting works again — and the creator comparison uses
+the same instant rule: a list published after a creator's recorded deletion
+is a live lister naming a creator it wants bells from, a restored creator
+included, so it applies. The record deliberately stays,
+so the account's replayed pre-deletion lists keep being dropped. The startup
+ordering that keeps this
+true on a fresh Redis, and the reason the record must be durable, are in
+[Account deletion](#account-deletion).
 
 The script writes `notify_watchers:*` keys that are not declared in `KEYS`, so it
 is **not Redis Cluster safe**. This deployment uses single-instance Redis; moving
@@ -598,7 +1246,9 @@ the original and dropped from an edit would be told "posted a new vine" about a
 video they were already pushed about.
 
 Delivery is capped at one push per (subscriber, creator) per
-`new_post_rate_limit_secs`. The window is opened only on a *delivered* push
+`new_post_rate_limit_secs`. The exception is an episode of a series the person
+belled, when they use Instant delivery: the window does not stop it, but the
+hourly and daily caps still can. The window is opened only on a *delivered* push
 (check-then-set-on-success, mirroring the video-coordinate dedup) so a failed FCM
 send does not burn the user's hour. The cost is that two replicas handling
 different videos from the same creator in the same instant can both pass the
@@ -666,6 +1316,62 @@ notify-list replay that would rebuild them runs only at startup. Deregistration
 cleanup therefore belongs with rebuild-on-registration, and both are tracked in
 the fan-out follow-up rather than done by halves here.
 
+Account deletion is different, but not because it is exempt from the trap —
+because it resolves it on the other side. A NIP-62 vanish request removes the
+subscriptions outright, and replayed lists stay harmless: the notify-list
+replacement consults the deletion tombstone a completed purge records, so no
+replayed list can rebuild what the purge removed, and the startup replay runs
+before the vanish fetch so even a fresh Redis ends with the bells purged. The
+same rule does mean a same-key account that re-registers after deleting does
+not get its old bells back from history; its first *new* list applies (it
+postdates the tombstone) and restores the account (see
+[Account deletion](#account-deletion)).
+
+## Muted and blocked people
+
+Divine's apps publish a mute and a block the same way: a public `p` tag on the
+account's NIP-51 mute list (kind 10000). Nothing a listed person does sends the
+list's owner a push: not a comment, reply, mention, like, repost, or a new post
+from a bell the owner set on them or on one of their series. `src/mute_list.rs`
+holds the whole feature.
+
+**What is not affected.** Moderation notices, report outcomes and campaigns come
+from Divine rather than from a person, so no list can stop them. Contact direct
+messages carry no sender identity; the apps revoke that person's push ticket
+instead. Muted hashtags, words and threads, and entries encrypted in `content`,
+are not read.
+
+**Where it is checked.** Once per push in `send_notification_trigger_to_user`,
+for recipients with an eligible device, before the event is claimed, counted or
+charged to a budget. Queued new-post pages and retries go through the same
+function, so they see a mute made while they waited. A like/repost digest is
+checked again when it goes out: each counted action keeps a hash of who acted,
+and the ones from people muted since are subtracted. A per-post summary
+(`coalesce_immediate_limit` above 0) keeps only its first actor, so it is dropped
+whole when that person has been muted since.
+
+**Ingestion** follows notify lists: exempt from the replay horizon, no event
+claim, loaded from history at startup before the live subscription opens, and
+ordered by `created_at` then lowest id. The startup load differs in one way: it
+stores each list directly as it arrives, in smaller pages, instead of queueing
+it. A list that cannot be stored is logged by event id and skipped, so
+it takes effect at the next restart or when a newer one is published. Lists are
+stored for everyone, registered or not, so a person who registers a device later
+is already covered. Only the newest 2000 people are kept, which is the most tags
+the relay accepts on one event.
+
+**If the list cannot be read**, the push is not sent, the same as when the
+preferences cannot be read. Nothing has been claimed by then, so queued new posts
+and digests are retried; the push for a comment, reply or mention being sent
+directly is lost.
+
+**Privacy.** The service does not log that a push was skipped over a mute or who
+is on a list, and no metric label names either person. Skips are counted as
+`push_delivery_policy_total{outcome="muted"}` and, for a digest left with nothing
+to report, `push_coalesce_skipped_total` with reason `muted_people`. The lists
+themselves are public events: with debug logging on, the relay client prints each
+one it receives, as it does every other event.
+
 ## Redis Keys
 
 The canonical registration and removal rules live in the push specification's
@@ -676,20 +1382,35 @@ The canonical registration and removal rules live in the push specification's
 | `user_tokens:{pubkey}` | Set | FCM tokens registered for a pubkey |
 | `token_to_pubkey` | Hash | Reverse mapping from token to owner pubkey |
 | `stale_tokens` | Sorted Set | Last time each token was known good, for cleanup. Scored at registration and refreshed on every delivered push, so the sweep deletes devices that have gone quiet rather than devices that merely registered a long time ago. The refresh is `ZADD XX GT`: `XX` never re-creates a token deregistered between the send and the refresh, `GT` never lowers a score |
-| `dedup:{event_id}` | String | Per-event processing claim with TTL for registration, deregistration, and preference control events. Not taken for notify lists, which are idempotent by `created_at` and would be lost for the TTL if a failed handler left a claim standing |
+| `dedup:{event_id}` | String | Per-event processing claim with TTL for registration, deregistration, and preference control events. Not taken for notify lists, which are idempotent by `created_at` and would be lost for the TTL if a failed handler left a claim standing. For vanish requests the claim is written only after the purge completes, under the gate below, and lasts the deletion fetch window plus the future skew so a completed vanish — including one whose future stamp keeps it above the deletion record forever — cannot be re-admitted while the listener can still fetch it |
 | `dedup:{event_id}:{recipient}` | String | Per-recipient content-delivery claim with TTL. Acquired before FCM, retained after any successful or ambiguous delivery, and released after confirmed retryable failure |
 | `dedup:34236:{type}:{owner}:{d-tag}:{recipient}` | String | Per-recipient video delivery decision, retained for the configured coordinate TTL (one year by default). `{type}` is the notification type (`newPost`, `mention`), so a bell and a mention for the same video coordinate keep independent records. A delivered mention writes both records, since naming the video already tells the recipient it exists; a delivered or rate-limited bell writes its own |
+| `account_purge:inprogress:{pubkey}` | String | Short-lived lock held while one replica purges a vanished account; the value is the vanish event id. Expires on its own if the replica dies mid-purge, so a replay retries. Serializes concurrent purges of one account |
+| `account_purge:tombstone:{blake3(pubkey)}` | String | Durable deletion record, keyed on a preimage-resistant hash so the never-expiring key holds no raw identifier, and never cleared: written before the budget check when the family probe finds direct account state — so a rate-denied deferral of a real account's purge still fences its history — and at admission for a probe-empty account, so a flood of vanish events from fresh keys that is rate-denied writes no durable key at all; stamped with the vanish's publication instant clamped to the current Redis time, minus a second so the event's own retry after a failed purge is not subsumed, never lowered when a record already stands, and raised to the Redis-time completion when the purge finishes. The vanish gate claims and skips vanish events older than the record (a distinct stale event can never purge re-registered data, even after a restore); the family probe decides only which hourly budget the purge bills, with every family that has a single account-scoped key probed — tokens, preferences, consent, the DM push-ticket sets and their permanent contact stop, the bell list and its stamp, the reverse index, the series bell set, Live Activities, visit and activity state, delivery budgets and generations of every delivery class — while the families with no O(1) account key are deliberately not probed: per-session activity records, work-generation markers, and per-ticket contact decision windows are pattern-keyed, the account's memberships in other creators' watcher sets and the coordinate-keyed watcher sets of series the account authored are keyed by the far side of the relationship, and the mention parser's `profile_cache` is written for any mentioned pubkey so it is not evidence of push state; an account holding only those is classified probe-empty, bills the sweep budget, and relies on the admitted purge's scans. The notify-list replacement drops lists published before it and filters creators — and series coordinates naming them — whose recorded deletion predates the list, the device-control, preference, and Live Activity write scripts drop writes published before it inside the same atomic script as the write, and the recipient delivery claim refuses a recipient with no tokens; a write published after it applies because it postdates the deletion — that is the restore |
+| `account_purge:rate` | String | Global fixed-window counter of purges admitted this hour for accounts with direct state, TTL one hour; the limit is `service.account_purge_max_per_hour`. Only admitted purges consume budget, so a flood of denials cannot saturate the window, and denied vanish events stay unclaimed and retry on the next fetch |
+| `account_purge:sweep_rate` | String | The same window and limit for purges of accounts the family probe found empty of direct state: a probe-empty account still runs the full purge — the scan-swept families (delivery claims, coalescing groups) are reachable only through its keyspace scans — but bills this counter, so a flood of vanish events from fresh keys cannot consume the budget real deletions need |
 | `fanout:enqueued:{event_id}` | String | Initial new-post fan-out enqueue marker with the processed-event TTL |
 | `new_post_fanout_jobs` | Sorted Set | Durable new-post page jobs. The score is the next availability time or active lease deadline |
 | `user_preferences:{pubkey}` | String | JSON notification preferences |
+| `profile_cache:{pubkey}` | String | Mention-parser's cached copy of the account's public kind-0 profile (JSON), TTL from settings. Written on mention-parse cache misses unless the kind-0's publication instant is at or before the recorded deletion instant; removed by the account purge |
+| `user_preference_version:{pubkey}` | String | Version of the kind-3083 snapshot whose kind list and campaign consent are stored: its `created_at` zero-padded to 20 digits, followed directly by its event id (no separator) |
+| `dm_ticket_hashes:{pubkey}` | Set | Registered DM ticket hashes, replaced by a newer kind-3083 snapshot that carries `dmTicketHashes` (in the same atomic write as the preferences). Revocations from any snapshot, older ones included, also remove hashes from it, and it is deleted once the 2400-revocation stop is set |
+| `dm_ticket_hashes_version:{pubkey}` | String | Version of the snapshot that last replaced `dm_ticket_hashes:{pubkey}`, in the same 20-digit `created_at` plus event id form |
+| `dm_ticket_revoked_hashes:{pubkey}` | Set | Monotonic union of canonical revoked hashes from every signed snapshot, capped at 2400 with no TTL. Reaching the limit stops contact DM alerts |
+| `dm_ticket_revoked_hashes_version:{pubkey}` | String | Newest observed revoked-list snapshot stamp, in the same 20-digit `created_at` plus event id form; a snapshot dated more than 300 s ahead does not advance it. Metadata only; older revocations still contribute |
+| `dm_ticket_limit_reached:{pubkey}` | String | Permanent stop for account contact DM alerts at 2400 retained revocations. No TTL or preference reset; other delivery classes are unaffected. The account purge removes it with the revoked set behind it |
+| `delivery_contact_budget:{pubkey}`, `delivery_contact_generations:{pubkey}` | Sorted Set, Hash | Contact-message reservations (one member per wrap) for the 60-per-hour guardrail, and the visit generation each was reserved under. Removed by the account purge with the other delivery classes' state |
+| `delivery_contact_window:{pubkey}:{pseudonym}` | String | The wrap that owns a ticket's 30-second decision window. Keyed by the HMAC pseudonym, never the ticket hash. Swept by the account purge through a pattern scan |
 | `notify_subs:{subscriber}` | Set | Creators this user has belled. Diffed against each incoming replacement list. |
 | `notify_subs_ts:{subscriber}` | String | `created_at:event_id` of the last applied notify list. Guards against out-of-order relay delivery of a replaceable event, and carries the id so a `created_at` tie resolves by NIP-01's lowest-id rule. Exact-id replays apply idempotently for repair. A bare integer written by an earlier build is read as a timestamp with no known id, which only makes the guard more conservative. |
 | `notify_watchers:{creator}` | Set | Subscribers watching this creator. The hot read path walks this set with paged `SSCAN` reads. |
-| `notify_series_subs:{subscriber}` | Set | Series coordinates (`30005:<creator>:<d-tag>`) this user has belled. Diffed against each incoming list in the same script as `notify_subs`. |
-| `notify_series_watchers:{coordinate}` | Set | Subscribers watching this series. Walked with paged `SSCAN` reads after `notify_watchers:{author}` when a video is an episode of the series. |
+| `notify_series_subs:{subscriber}` | Set | Canonical `30005:<creator>:<d-tag>` series coordinates this user has belled, from the notify list's `a` tags. Diffed against each incoming replacement list in the same script as `notify_subs`, bounded by `notify_list_max_series`, and removed with the bell list by the account purge under the same ordering-stamp restore guard. |
+| `notify_series_watchers:{coordinate}` | Set | Subscribers watching one series. Walked with paged `SSCAN` reads after `notify_watchers:{author}` when a video is an episode of the series. The apply indexes it with the same deletion-record checks as the creator sets — a series whose creator's record stands and predates the list is skip-and-strip — and the account purge removes the deleted account's memberships and sweeps the watcher sets of series it authored, keeping subscribers whose bell lists postdate the vanish. |
 | `notify_rate:{subscriber}:{creator}` | String | New-post rate-limit window marker, TTL `new_post_rate_limit_secs` (one hour by default). |
+| `mute_list:{pubkey}` | Set | Hashes of the people this account has muted or blocked, from the public `p` tags of its current kind-10000 list. The newest 2000 are kept. No TTL; removed by the account purge |
+| `mute_list_ts:{pubkey}` | String | `created_at:event_id` of the last applied mute list, ordered like `notify_subs_ts`. Kept when a list is emptied, so an older list cannot come back |
 | `coalesce:g:{type}:{owner}:{target}:{bucket}` | Hash | One bucket's like/repost group: deadline, pending and immediate counts, first buffered actor/event, latest timestamp, routing reference fields, and the current flush lease token. TTL `coalesce_window_secs + coalesce_logical_expiry_grace_secs` |
-| `coalesce:g:activity:{owner}:{generation}:{bucket}` | Hash | One account digest: deadline, `generation`, `likes`/`reposts` counts and their `_lower_bound` flags, up to 1024 hashed action identities per category, first event, latest timestamp, and the flush lease token. Its dispositions live as long as the group, because a cooldown can hold it past its bucket |
+| `coalesce:g:activity:{owner}:{generation}:{bucket}` | Hash | One account digest: deadline, `generation`, `likes`/`reposts` counts and their `_lower_bound` flags, up to 1024 hashed action identities per category, each with a hash of who acted, first event, latest timestamp, and the flush lease token. Its dispositions live as long as the group, because a cooldown can hold it past its bucket |
 | `coalesce:hll:{type}:{owner}:{target}:{bucket}` | HyperLogLog | Distinct buffered actors for the group. Same TTL as the group |
 | `coalesce:disp:{event_id}:{recipient}` | String | Per-event ingest disposition, `i:{group}` (immediate) or `b:{group}` (buffered), so a replay reproduces the original decision and collapse id. Same TTL as the group |
 | `coalesce:due` | Sorted Set | Bucket groups due for flush, scored by deadline. `{target}` is `e:{event-id}` or `a:{kind:pubkey:d-tag}` |

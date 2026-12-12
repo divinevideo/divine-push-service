@@ -602,6 +602,7 @@ dependencies = [
  "futures-util",
  "gcp_auth",
  "hex",
+ "hmac",
  "metrics",
  "metrics-exporter-prometheus",
  "nostr-relay-builder",

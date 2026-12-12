@@ -71,7 +71,10 @@ async fn test_preferences_roundtrip() {
     assert!(prefs.kinds.contains(&16));
 
     // Set custom preferences - only likes and reposts
-    let custom_prefs = UserPreferences { kinds: vec![7, 16] };
+    let custom_prefs = UserPreferences {
+        kinds: vec![7, 16],
+        ..Default::default()
+    };
 
     preferences::set_user_preferences(&pool, &pubkey, &custom_prefs)
         .await
@@ -101,7 +104,10 @@ async fn test_preferences_delete() {
     let pubkey = format!("{}_delete", test_pubkey());
 
     // Set preferences with no kinds (notifications disabled)
-    let prefs = UserPreferences { kinds: vec![] };
+    let prefs = UserPreferences {
+        kinds: vec![],
+        ..Default::default()
+    };
 
     preferences::set_user_preferences(&pool, &pubkey, &prefs)
         .await
@@ -133,7 +139,10 @@ async fn test_notification_type_filtering_with_kinds() {
     // Test that NotificationType.is_enabled correctly filters based on kinds
 
     // Only likes (kind 7) and reposts (kind 16) enabled
-    let prefs = UserPreferences { kinds: vec![7, 16] };
+    let prefs = UserPreferences {
+        kinds: vec![7, 16],
+        ..Default::default()
+    };
 
     assert!(NotificationType::Like.is_enabled(&prefs)); // kind 7 ✓
     assert!(!NotificationType::Comment.is_enabled(&prefs)); // kind 1 ✗
@@ -147,11 +156,17 @@ async fn test_comment_and_mention_share_kind_1() {
     // Both Comment and Mention are kind 1
     // Enabling kind 1 enables both, disabling disables both
 
-    let prefs_with_kind_1 = UserPreferences { kinds: vec![1, 7] };
+    let prefs_with_kind_1 = UserPreferences {
+        kinds: vec![1, 7],
+        ..Default::default()
+    };
     assert!(NotificationType::Comment.is_enabled(&prefs_with_kind_1));
     assert!(NotificationType::Mention.is_enabled(&prefs_with_kind_1));
 
-    let prefs_without_kind_1 = UserPreferences { kinds: vec![7, 16] };
+    let prefs_without_kind_1 = UserPreferences {
+        kinds: vec![7, 16],
+        ..Default::default()
+    };
     assert!(!NotificationType::Comment.is_enabled(&prefs_without_kind_1));
     assert!(!NotificationType::Mention.is_enabled(&prefs_without_kind_1));
 }
@@ -170,6 +185,7 @@ async fn test_preferences_update() {
     // Set initial preferences - all kinds enabled
     let initial = UserPreferences {
         kinds: vec![1, 7, 16, 30023],
+        ..Default::default()
     };
 
     preferences::set_user_preferences(&pool, &pubkey, &initial)
@@ -177,7 +193,10 @@ async fn test_preferences_update() {
         .expect("Should set initial preferences");
 
     // Update to fewer kinds
-    let updated = UserPreferences { kinds: vec![7, 16] };
+    let updated = UserPreferences {
+        kinds: vec![7, 16],
+        ..Default::default()
+    };
 
     preferences::set_user_preferences(&pool, &pubkey, &updated)
         .await
@@ -231,6 +250,7 @@ fn test_notification_type_kind_values() {
 fn test_user_preferences_is_kind_enabled() {
     let prefs = UserPreferences {
         kinds: vec![1, 7, 30023],
+        ..Default::default()
     };
 
     assert!(prefs.is_kind_enabled(1));
@@ -243,7 +263,10 @@ fn test_user_preferences_is_kind_enabled() {
 
 #[test]
 fn test_empty_preferences_disables_all() {
-    let prefs = UserPreferences { kinds: vec![] };
+    let prefs = UserPreferences {
+        kinds: vec![],
+        ..Default::default()
+    };
 
     assert!(!NotificationType::Like.is_enabled(&prefs));
     assert!(!NotificationType::Comment.is_enabled(&prefs));
@@ -256,6 +279,7 @@ fn test_empty_preferences_disables_all() {
 fn test_json_serialization() {
     let prefs = UserPreferences {
         kinds: vec![1, 7, 16],
+        ..Default::default()
     };
 
     let json = serde_json::to_string(&prefs).unwrap();

@@ -109,6 +109,7 @@ pub async fn handle(
         UpsertOutcome::OverOwnerCap => "over_owner_cap",
         UpsertOutcome::OverTotalCap => "over_total_cap",
         UpsertOutcome::TokenOwnedElsewhere => "token_owned_elsewhere",
+        UpsertOutcome::DeletedAccount => "deleted_account",
     };
     match &outcome {
         UpsertOutcome::OverOwnerCap | UpsertOutcome::OverTotalCap => {
@@ -117,7 +118,7 @@ pub async fn handle(
         UpsertOutcome::TokenOwnedElsewhere => {
             warn!(%event_id, pubkey = %owner, activity_token_prefix = %activity_prefix, outcome = label, "Refused Live Activity whose token is bound to another pubkey");
         }
-        UpsertOutcome::Stale | UpsertOutcome::Tombstoned => {
+        UpsertOutcome::Stale | UpsertOutcome::Tombstoned | UpsertOutcome::DeletedAccount => {
             debug!(%event_id, pubkey = %owner, activity_token_prefix = %activity_prefix, outcome = label, "Ignored Live Activity registration");
         }
         UpsertOutcome::Superseded { previous_id } => {

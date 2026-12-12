@@ -3,6 +3,7 @@
 //! Handles Nostr events and routes them to appropriate notification handlers.
 //! Supports:
 //! - Token registration/deregistration (kinds 3079/3080)
+//! - Account deletion (NIP-62 request to vanish, kind 62)
 //! - Notification types: likes, comments, mentions, reposts, direct messages,
 //!   and new posts
 
@@ -12,6 +13,7 @@ use crate::{
     error::Result,
     fcm_sender, live_activity,
     models::FcmPayload,
+    mute_list::{self, KIND_MUTE_LIST},
     preferences::{self, NotificationType, UserPreferences},
     redis_store,
     series::{self, SeriesCoordinate},
@@ -33,6 +35,8 @@ use tracing::{debug, error, info, instrument, trace, warn};
 pub enum EventContext {
     /// Historical event being replayed (e.g., during startup or reconnection)
     Historical,
+    /// Durable preference replay, acknowledged after its Redis application.
+    PreferenceReplay(u64),
     /// Live event received in real-time
     Live,
 }
@@ -41,6 +45,10 @@ pub enum EventContext {
 const KIND_REGISTRATION: u16 = 3079;
 const KIND_DEREGISTRATION: u16 = 3080;
 const KIND_PREFERENCES_UPDATE: u16 = 3083;
+/// NIP-62 request to vanish: the signer asks for everything held about their
+/// key to be erased. divine-mobile publishes one when a user deletes their
+/// Divine account, and this service answers it by purging the account's data.
+const KIND_ACCOUNT_DELETE: u16 = 62;
 const KIND_VIDEO: u16 = 34236;
 const MAX_FANOUT_ATTEMPTS: u16 = 12;
 
@@ -70,13 +78,103 @@ pub fn is_notify_list(event: &Event) -> bool {
     event.kind.as_u16() == KIND_NOTIFY_LIST && event.tags.identifier() == Some(NOTIFY_LIST_D_TAG)
 }
 
-/// Whether the handler loop should drop this event as beyond the replay horizon.
+/// Whether this event is a NIP-62 request to vanish that this service must
+/// honor: kind 62 with a `relay` tag naming `ALL_RELAYS` (the NIP's global
+/// form) or the configured relay URL itself.
 ///
-/// Extracted from `run()` so the exemption is covered by a test. Getting this
-/// composition wrong is silent: bells set more than `REPLAY_HORIZON_DAYS` ago
-/// simply never rebuild, and nothing logs an error.
+/// NIP-62 scopes a vanish to the relays it tags: one addressed only to some
+/// other relay deletes that relay's copies, not this service's push data, and
+/// must be ignored here. The relay-side subscription cannot filter on the
+/// multi-letter `relay` tag, so the scoping runs client-side.
+///
+/// Checked here and again in `handle_account_deletion`, for the same reason
+/// `is_notify_list` checks the `d` tag: the relay-side filter should already
+/// guarantee the shape, but a buggy or hostile relay can send any kind 62 it
+/// likes, and the replay-horizon exemption below should cover exactly the
+/// events it exists for.
+pub fn is_account_delete(event: &Event, relay_url: &str) -> bool {
+    event.kind.as_u16() == KIND_ACCOUNT_DELETE
+        && event
+            .tags
+            .iter()
+            .any(|tag| relay_tag_targets(tag, relay_url))
+}
+
+/// Whether one `relay` tag addresses this service's relay: the NIP-62 global
+/// marker `ALL_RELAYS` (the NIP requires it in exactly that uppercase form),
+/// or the configured relay URL — compared ignoring a trailing slash, the one
+/// spelling difference a client's tag and this service's config can carry
+/// for the same relay.
+fn relay_tag_targets(tag: &Tag, relay_url: &str) -> bool {
+    if tag.kind() != TagKind::Relay {
+        return false;
+    }
+    let Some(value) = tag.content() else {
+        return false;
+    };
+    let value = value.trim();
+    value == "ALL_RELAYS" || value.trim_end_matches('/') == relay_url.trim().trim_end_matches('/')
+}
+
+/// Whether a kind 62 carries any non-empty `relay` tag at all — the shape
+/// NIP-62 requires of a vanish request, with no relay of its own attached.
+fn has_any_relay_tag(event: &Event) -> bool {
+    event.tags.iter().any(|tag| {
+        tag.kind() == TagKind::Relay && tag.content().is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+/// Whether the handler loop should drop this event as beyond the replay
+/// horizon.
+///
+/// Extracted from `run()` so the exemptions are covered by a test. Getting
+/// this composition wrong is silent: bells set more than
+/// `REPLAY_HORIZON_DAYS` ago simply never rebuild, a preference snapshot
+/// arriving late never lands, and a vanish published during a long outage
+/// never purges, and nothing logs an error.
+///
+/// Notify lists and mute lists are exempt because they are replaceable state
+/// that never goes stale. Preference updates are exempt because a snapshot
+/// orders against its stored version and the contact-alert replay depends on
+/// landing every one.
+/// Vanish requests are exempt because they are one-shot deletion
+/// signals: the account is gone whatever the event's age, the purge is
+/// idempotent, and aging the event out would permanently strand whatever the
+/// service still holds for the signer. The listener gives kind 62 its own,
+/// longer fetch window (`account_deletion_window_days`) and re-fetches it on
+/// every reconnect, so the exemption is paired with a path that can actually
+/// deliver old events.
+///
+/// This unscoped form treats every `relay`-tagged kind 62 as exempt, whatever
+/// relay the tag names. The handler loop uses the relay-scoped form
+/// [`is_beyond_replay_horizon_scoped`], which exempts only the vanishes
+/// NIP-62 addresses to this service; this signature and its semantics are the
+/// base-compatible surface the overlaid `tests/` files compile against — the
+/// parent verification that demonstrates this change behaviorally rebuilds
+/// the base commit with the changed `tests/` files, so those files can only
+/// call what the base library already exports (see the convention note in
+/// `src/account_purge_tests.rs`).
 pub fn is_beyond_replay_horizon(event: &Event) -> bool {
-    is_event_too_old(event) && !is_notify_list(event)
+    is_event_too_old(event)
+        && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_MUTE_LIST
+        && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
+        && !(event.kind.as_u16() == KIND_ACCOUNT_DELETE && has_any_relay_tag(event))
+}
+
+/// The relay-scoped replay-horizon check the handler loop applies: identical
+/// to [`is_beyond_replay_horizon`] except that a kind 62 is exempt only when
+/// `is_account_delete` accepts it — a vanish NIP-62 addresses to this service
+/// (`ALL_RELAYS` or `relay_url`, the configured relay URL). One tagged only
+/// with another relay's URL is not this service's to honor, so it ages out
+/// like any other event instead of being routed just to be ignored, and a
+/// fresh copy is still turned away by the handler's own scoping check.
+pub fn is_beyond_replay_horizon_scoped(event: &Event, relay_url: &str) -> bool {
+    is_event_too_old(event)
+        && !is_notify_list(event)
+        && event.kind.as_u16() != KIND_MUTE_LIST
+        && event.kind.as_u16() != KIND_PREFERENCES_UPDATE
+        && !is_account_delete(event, relay_url)
 }
 
 /// Whether the handler loop should claim this event before routing it.
@@ -87,6 +185,14 @@ pub fn is_beyond_replay_horizon(event: &Event) -> bool {
 /// FCM, so a failed or interrupted recipient cannot consume every recipient
 /// behind it. Notify lists remain idempotent through their atomic replacement
 /// script, and unrelated event kinds do no work here.
+///
+/// Vanish requests (kind 62) also claim inside their own handler instead of
+/// here, but in the opposite direction: the completion claim is written only
+/// after the purge succeeds, while the handler holds a short per-account
+/// in-progress lock. A replay therefore retries any purge that did not
+/// complete, while a completed one stays suppressed even if the account
+/// re-registered in the meantime, and a repeat vanish that would find nothing
+/// is throttled away without re-walking the keyspace.
 pub fn requires_event_claim(event: &Event) -> bool {
     matches!(event.kind.as_u16(), KIND_REGISTRATION | KIND_DEREGISTRATION)
 }
@@ -145,7 +251,7 @@ pub async fn run(
                 // Notify lists are exempt: they are replaceable subscription
                 // state, not a timely trigger, so age says nothing about
                 // whether they are current.
-                if is_beyond_replay_horizon(&event) {
+                if is_beyond_replay_horizon_scoped(&event, &state.settings.nostr.relay_url) {
                     debug!(event_id = %event_id, created_at = %event.created_at, "Ignoring old event beyond replay horizon");
                     continue;
                 }
@@ -183,6 +289,10 @@ pub async fn run(
 
                 // Route the event based on its type
                 let handler_result = route_event(&state, &event, context, token.clone()).await;
+
+                if let EventContext::PreferenceReplay(generation) = context {
+                    state.fcm_client.contact_readiness().applied(generation, handler_result.is_ok());
+                }
 
                 match handler_result {
                     Ok(_) => {
@@ -227,6 +337,23 @@ async fn route_event(
         return handle_notify_list_update(state, event).await;
     }
 
+    // Mute lists are the same: published to the world, and loaded from history
+    // as well as live.
+    if kind_num == KIND_MUTE_LIST {
+        let applied = mute_list::apply(&state.redis_pool, event).await?;
+        debug!(event_id = %event_id, applied, "Handled a mute list update");
+        return Ok(());
+    }
+
+    // A vanish request is addressed to relays, not to this service, so like
+    // notify lists it is routed before the control-event block and outside its
+    // p-tag gate. It is also processed in the historical path: a deletion
+    // published while the service was down must still purge on the next
+    // startup replay.
+    if kind_num == KIND_ACCOUNT_DELETE {
+        return handle_account_deletion(state, event).await;
+    }
+
     // Check for push notification management events (3079/3080/3083)
     let is_control_event = kind_num == KIND_REGISTRATION
         || kind_num == KIND_DEREGISTRATION
@@ -259,7 +386,10 @@ async fn route_event(
     }
 
     // Skip notification processing for historical events
-    if matches!(context, EventContext::Historical) {
+    if matches!(
+        context,
+        EventContext::Historical | EventContext::PreferenceReplay(_)
+    ) {
         debug!(event_id = %event_id, "Skipping notification processing for historical event");
         return Ok(());
     }
@@ -289,6 +419,30 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
             return Ok(());
         }
     };
+
+    // A recorded deletion outranks anything the account published before it:
+    // a delayed delivery or relay replay of a pre-deletion registration would
+    // otherwise rebuild the token state the purge removed, and the completed
+    // vanish's claim suppresses the only purge replay, so the recreation
+    // would survive. The record exists from the moment a purge starts, so a
+    // registration racing a running purge is fenced too. A registration
+    // published *after* the recorded instant can only come from the signer
+    // being alive again — it applies, and it is the account's restore; the
+    // record deliberately stays, so the account's replayed pre-deletion
+    // history stays dropped and stale vanishes stay subsumed. The Live
+    // Activity route is gated here too: its card writes carry the device's
+    // FCM token independent of `user_tokens`, so the purge has to fence them
+    // as well.
+    if redis_store::gate_account_write(&state.redis_pool, &event.pubkey, event.created_at.as_secs())
+        .await?
+        == redis_store::AccountWriteGate::DeletedAccount
+    {
+        debug!(
+            event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+            "Dropping registration published before the account's recorded deletion"
+        );
+        return Ok(());
+    }
 
     // Decrypt the NIP-44 content
     let (token_payload, route) =
@@ -348,6 +502,10 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
         event,
         &token_payload,
         release_metadata.as_ref(),
+        // Fence retention must cover the vanish fetch window, so a
+        // late-fetched deletion can still tell a restored device's
+        // registration from residue the registration predates.
+        state.settings.service.account_deletion_window_secs(),
     )
     .await
     {
@@ -371,6 +529,14 @@ async fn handle_registration(state: &AppState, event: &Event) -> Result<()> {
             | redis_store::DeviceControlOutcome::NotOwner { .. },
         ) => {
             debug!(event_id = %event.id, "Ignored superseded device registration");
+        }
+        // The registration lost the race with a purge: the deletion record
+        // appeared between the handler's early gate and this script.
+        Ok(redis_store::DeviceControlOutcome::DeletedAccount) => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey, created_at = %event.created_at,
+                "Dropping registration raced by the account's deletion record"
+            );
         }
         Err(e) => {
             return Err(e);
@@ -422,7 +588,14 @@ async fn handle_deregistration(state: &AppState, event: &Event) -> Result<()> {
         return Ok(());
     }
 
-    match redis_store::apply_device_deregistration(&state.redis_pool, event, fcm_token).await? {
+    match redis_store::apply_device_deregistration(
+        &state.redis_pool,
+        event,
+        fcm_token,
+        state.settings.service.account_deletion_window_secs(),
+    )
+    .await?
+    {
         redis_store::DeviceControlOutcome::Applied {
             previous_owner: Some(_),
         } => {
@@ -449,12 +622,204 @@ async fn handle_deregistration(state: &AppState, event: &Event) -> Result<()> {
         redis_store::DeviceControlOutcome::InvalidTimestamp => {
             warn!(event_id = %event.id, pubkey = %event.pubkey, "Rejected device deregistration outside accepted time window");
         }
+        // The deletion-record check inside the control script is
+        // register-only — a deregistration removes state and can never
+        // rebuild a deleted account's — so this arm is unreachable for
+        // deregistrations and exists only to satisfy the match.
+        redis_store::DeviceControlOutcome::DeletedAccount => {
+            debug!(event_id = %event.id, "Ignored deregistration against a deleted account");
+        }
     }
 
     // Preferences are identity-scoped, while deregistration removes one device token.
     // Keep the account's choices so signing out or switching accounts cannot reset them.
 
     Ok(())
+}
+
+/// How long the per-account in-progress purge lock is held. It must
+/// comfortably outlast one purge — a bounded walk of the keyspace's SCAN
+/// pages plus a bounded set of per-token and per-activity writes. A purge
+/// that somehow outlives it only risks a second concurrent purge of the same
+/// account, which is idempotent; a crashed replica's lock always expires,
+/// which is what lets a replay retry.
+const ACCOUNT_PURGE_LOCK_SECS: u64 = 600;
+
+/// Handle an account deletion (NIP-62 request to vanish, kind 62).
+///
+/// divine-mobile publishes a kind 62 vanish request when a user deletes their
+/// Divine account, and the signer is the account being deleted, so the
+/// signature is the authorization. NIP-62 scopes a vanish to the relays its
+/// `relay` tags name, so only a request tagging `ALL_RELAYS` or this
+/// service's configured relay URL is honored; a kind 62 addressed only to
+/// some other relay is ignored.
+///
+/// Claim lifecycle: the purge runs under the short per-account in-progress
+/// lock that `redis_store::gate_account_purge` takes, and the seven-day
+/// `dedup:{event.id}` completion claim is written only after the purge
+/// succeeds — last, inside the completion script, so a partial failure can
+/// never claim the event without the protection the rest of the record
+/// provides. A crash mid-purge, a purge error, or a failure while recording
+/// the completion all leave the event unclaimed, so the next replay retries
+/// the idempotent purge; only a purge that finished ever suppresses the
+/// event. Passing the gate's stale check writes the durable deletion record
+/// immediately — before the probe and the budgets decide anything else, so
+/// an empty-account admission and a rate-denied deferral fence the account's
+/// history too — stamped with the vanish's publication instant clamped to the
+/// current Redis time, so pre-deletion writes racing the purge on another
+/// replica are dropped rather than landing between the purge's walk and its
+/// completion, and completing the purge raises the record to the finish time.
+/// The record is never cleared: older vanish events — a different id fetched
+/// after the account re-registered — are claimed and skipped instead of
+/// purging the re-registered data, the notify-list replacement consults it so
+/// relay replays cannot rebuild the deleted account's bells — creator or
+/// series — and a same-key
+/// account that re-registers works again through any write published after
+/// the record. The purge runs for every admitted vanish — empty accounts on
+/// the sweep budget, accounts with state on the real-deletion budget — and
+/// keeps any family whose stored instant postdates the vanish, so a deletion
+/// fetched late cannot delete a restore; see `gate_account_purge` and
+/// `purge_account` for the exact rules.
+async fn handle_account_deletion(state: &AppState, event: &Event) -> Result<()> {
+    assert!(event.kind.as_u16() == KIND_ACCOUNT_DELETE);
+
+    if !is_account_delete(event, &state.settings.nostr.relay_url) {
+        debug!(
+            event_id = %event.id, pubkey = %event.pubkey,
+            "Ignoring kind 62 not addressed to this relay; not a NIP-62 request this service honors"
+        );
+        return Ok(());
+    }
+
+    // As with the other control events, a far-future timestamp cannot keep a
+    // claim alive beyond the skew window. A vanish does not order against
+    // later writes, so this only bounds how long a hostile timestamp can hold
+    // the lock before a corrected request can replace it.
+    if event.created_at.as_secs()
+        > Timestamp::now()
+            .as_secs()
+            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS)
+    {
+        debug!(
+            event_id = %event.id, pubkey = %event.pubkey,
+            "Ignoring kind 62 with a future timestamp beyond the accepted skew"
+        );
+        return Ok(());
+    }
+
+    // A completed vanish's claim must outlast every window that can still
+    // fetch the event: the listener re-fetches the deletion window hourly,
+    // and a vanish stamped into the future skew is never subsumed by the
+    // deletion record (its stamp sits above the record forever), so the
+    // claim is the only thing keeping a completed purge from being
+    // re-admitted while the event can still arrive. A distinct newer
+    // vanish — even one published inside the first event's future window —
+    // carries its own event id, so it is never mistaken for this replay.
+    let claim_ttl = state.settings.service.processed_event_ttl_secs.max(
+        state.settings.service.account_deletion_window_secs() + CONTROL_EVENT_FUTURE_SKEW_SECS,
+    );
+    match redis_store::gate_account_purge(
+        &state.redis_pool,
+        &event.id,
+        &event.pubkey,
+        event.created_at.as_secs(),
+        ACCOUNT_PURGE_LOCK_SECS,
+        claim_ttl,
+        state.settings.service.account_purge_max_per_hour,
+    )
+    .await?
+    {
+        redis_store::AccountPurgeGate::Run => {}
+        redis_store::AccountPurgeGate::AlreadyCompleted => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping already processed vanish request"
+            );
+            return Ok(());
+        }
+        redis_store::AccountPurgeGate::InProgress => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping vanish request; another purge for this account is in progress"
+            );
+            return Ok(());
+        }
+        redis_store::AccountPurgeGate::SubsumedVanish => {
+            debug!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Skipping vanish request older than the recorded deletion"
+            );
+            return Ok(());
+        }
+        redis_store::AccountPurgeGate::RateLimited => {
+            // Deliberately unclaimed: the listener's hourly vanish refetch,
+            // every relay reconnect, and every restart all re-fetch the same
+            // thirty-day vanish window, so a denied event retries as soon as
+            // budget frees up. The deferral is counted and warned rather than
+            // debugged: a deletion that stays deferred through every retry
+            // would otherwise leave no trace anywhere. Vanishes that age out
+            // of the fetch window entirely are not per-event detectable — the
+            // listener stops offering them without naming one — so the
+            // counter covers what the handler can see.
+            crate::metrics::account_purge_deferred();
+            warn!(
+                event_id = %event.id, pubkey = %event.pubkey,
+                "Deferring vanish request; the hourly purge budget is exhausted"
+            );
+            return Ok(());
+        }
+    }
+
+    match crate::account_purge::purge_account(
+        &state.redis_pool,
+        &event.pubkey,
+        event.created_at.as_secs(),
+    )
+    .await
+    {
+        Ok(summary) => {
+            // Record completion before reporting success: if this fails the
+            // event stays unclaimed, and the next replay — not this replica
+            // looping — is what retries the idempotent purge.
+            if let Err(e) = redis_store::complete_account_purge(
+                &state.redis_pool,
+                &event.id,
+                &event.pubkey,
+                claim_ttl,
+            )
+            .await
+            {
+                error!(
+                    event_id = %event.id, pubkey = %event.pubkey, error = %e,
+                    "Purge succeeded but recording its completion failed; a replay will retry it"
+                );
+                return Err(e);
+            }
+            info!(
+                event_id = %event.id, pubkey = %event.pubkey, ?summary,
+                "Purged account data for a NIP-62 vanish request"
+            );
+            crate::metrics::account_purged();
+            crate::metrics::tokens_pruned("account_deleted", summary.tokens as u64);
+            Ok(())
+        }
+        Err(e) => {
+            error!(
+                event_id = %event.id, pubkey = %event.pubkey, error = %e,
+                "Failed to purge account data"
+            );
+            if let Err(release_error) =
+                redis_store::abandon_account_purge(&state.redis_pool, &event.id, &event.pubkey)
+                    .await
+            {
+                error!(
+                    event_id = %event.id, error = %release_error,
+                    "Failed to release the in-progress purge lock after a failed purge; it expires on its own"
+                );
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Handle preferences update (kind 3083)
@@ -495,44 +860,132 @@ async fn handle_preferences_update(state: &AppState, event: &Event) -> Result<()
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PreferencesPayload {
-        kinds: Vec<u16>,
+        #[serde(default)]
+        kinds: Option<Vec<u16>>,
         #[serde(default)]
         campaigns_enabled: bool,
+        // Belongs to the kind-list group: applied only with `kinds`, and an
+        // omitted or unknown value is Instant. Read as a loose JSON value so a
+        // non-string cannot discard the rest of the snapshot.
+        #[serde(default)]
+        delivery_mode: Option<serde_json::Value>,
+        // Read leniently so malformed ticket entries cannot discard valid
+        // entries or ordinary preference changes in the same snapshot.
+        // `None` (omitted, null or not a list) leaves the stored set unchanged.
+        #[serde(
+            default,
+            deserialize_with = "crate::dm_ticket::lenient_optional_hash_list"
+        )]
+        dm_ticket_hashes: Option<Vec<String>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::dm_ticket::lenient_optional_hash_list"
+        )]
+        dm_ticket_revoked_hashes: Option<Vec<String>>,
     }
 
     let payload: PreferencesPayload = match serde_json::from_str(&decrypted) {
         Ok(p) => p,
         Err(e) => {
             error!(
-                event_id = %event.id, pubkey = %event.pubkey, error = %e,
+                event_id = %event.id, pubkey = %event.pubkey,
+                error_kind = ?e.classify(), line = e.line(), column = e.column(),
                 "Failed to parse preferences JSON"
             );
             return Ok(());
         }
     };
-    let prefs = UserPreferences {
-        kinds: payload.kinds,
-    };
+    let delivery_mode = preferences::DeliveryMode::from_wire(
+        payload
+            .delivery_mode
+            .as_ref()
+            .and_then(serde_json::Value::as_str),
+    );
+    let prefs = payload.kinds.map(|kinds| UserPreferences {
+        kinds,
+        delivery_mode,
+    });
+    // Keep enough candidates to fill the active cap after subtracting all
+    // retained revocations atomically in Redis. Incoming lists are validated
+    // and deduplicated here; the final active cap is applied in that script.
+    let registered = payload.dm_ticket_hashes.as_deref().map(|hashes| {
+        crate::dm_ticket::registered_hashes(
+            hashes,
+            payload
+                .dm_ticket_revoked_hashes
+                .as_deref()
+                .unwrap_or_default(),
+            crate::dm_ticket::MAX_TICKET_HASHES + crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
+        )
+    });
+    let revoked = payload.dm_ticket_revoked_hashes.as_deref().map(|hashes| {
+        crate::dm_ticket::registered_hashes(
+            hashes,
+            &[],
+            crate::dm_ticket::MAX_REVOKED_TICKET_HASHES,
+        )
+    });
 
     // As with other device controls, a far-future timestamp cannot pin the
-    // version forever and prevent the owner from withdrawing consent.
-    if event.created_at.as_secs()
+    // version forever and prevent the owner from withdrawing consent, so such
+    // an event's ordered groups (the kind list and the active list) are
+    // ignored. Revocations are an order-independent union that can only stop
+    // delivery, so they still apply.
+    let far_future = event.created_at.as_secs()
         > Timestamp::now()
             .as_secs()
-            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS)
-    {
+            .saturating_add(CONTROL_EVENT_FUTURE_SKEW_SECS);
+    if far_future && revoked.is_none() {
         return Ok(());
     }
 
-    if preferences::apply_preference_event(
+    let written = preferences::apply_preference_event(
         &state.redis_pool,
         event,
-        &prefs,
+        prefs.as_ref().filter(|_| !far_future),
         payload.campaigns_enabled,
+        registered
+            .as_ref()
+            .filter(|_| !far_future)
+            .map(|set| set.hashes.as_slice()),
+        revoked.as_ref().map(|set| set.hashes.as_slice()),
     )
-    .await?
+    .await?;
+    if let Some(registered) = registered.as_ref().filter(|_| written.dm_ticket_hashes) {
+        let overflow = registered.overflow as u64 + written.dm_ticket_hashes_overflow;
+        if overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("overflow", overflow);
+        }
+        if registered.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("invalid", registered.invalid as u64);
+        }
+    }
+    if let Some(revoked) = revoked
+        .as_ref()
+        .filter(|_| written.dm_ticket_revoked_hashes)
     {
-        info!(event_id = %event.id, pubkey = %event.pubkey, "Updated user preferences");
+        if revoked.overflow > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_overflow", revoked.overflow as u64);
+        }
+        if revoked.invalid > 0 {
+            crate::metrics::dm_ticket_hashes_dropped("revoked_invalid", revoked.invalid as u64);
+        }
+    }
+    if written.any() {
+        info!(
+            event_id = %event.id,
+            pubkey = %event.pubkey,
+            preferences_applied = written.preferences,
+            dm_ticket_count = ?registered
+                .as_ref()
+                .filter(|_| written.dm_ticket_hashes)
+                .map(|_| written.dm_ticket_hashes_count),
+            dm_ticket_revoked_count = ?revoked
+                .as_ref()
+                .filter(|_| written.dm_ticket_revoked_hashes)
+                .map(|_| written.dm_ticket_revoked_hashes_count),
+            "Updated user preferences"
+        );
     }
 
     Ok(())
@@ -629,11 +1082,16 @@ async fn handle_notify_list_update(state: &AppState, event: &Event) -> Result<()
             "Applied notify list update"
         );
     } else {
+        // Two refusals land here and they need the same operator response —
+        // leave it alone, a newer state or a completed deletion won: the
+        // ordering guard rejected this list as stale, or the deletion
+        // tombstone rejected it as published before the account's purge
+        // completed. Either way this list must not rebuild anything.
         debug!(
             event_id = %event.id,
             pubkey = %event.pubkey,
             created_at = %event.created_at,
-            "Ignoring notify list update older than the applied one"
+            "Ignoring notify list update; a newer applied list or a completed deletion wins"
         );
     }
 
@@ -672,6 +1130,24 @@ async fn handle_content_event(
 
     if targets.is_empty() {
         debug!(event_id = %event_id, kind = %event_kind, "No recipients found for event");
+        return Ok(());
+    }
+
+    if matches!(
+        redis_store::gate_author_content(
+            &state.redis_pool,
+            &event.pubkey,
+            event.created_at.as_secs(),
+        )
+        .await?,
+        redis_store::AccountWriteGate::DeletedAccount
+    ) {
+        debug!(
+            event_id = %event_id,
+            kind = %event_kind,
+            author = %event.pubkey,
+            "Skipping pre-deletion content event from vanished author"
+        );
         return Ok(());
     }
 
@@ -858,6 +1334,24 @@ async fn handle_video_content_event(
     event: &Event,
     token: CancellationToken,
 ) -> Result<()> {
+    if matches!(
+        redis_store::gate_author_content(
+            &state.redis_pool,
+            &event.pubkey,
+            event.created_at.as_secs(),
+        )
+        .await?,
+        redis_store::AccountWriteGate::DeletedAccount
+    ) {
+        debug!(
+            event_id = %event.id,
+            kind = %event.kind,
+            author = %event.pubkey,
+            "Skipping pre-deletion video event from vanished author"
+        );
+        return Ok(());
+    }
+
     let mention_targets = deliverable_targets(video_mention_targets(event), &event.pubkey);
     // Mentions remain inline and small. The resolved sender name, when mentions
     // needed it, is carried into the durable watcher job so later pages do not
@@ -1028,6 +1522,25 @@ async fn process_fanout_job(
         warn!(event_id = %event.id, series = job.series.as_deref(), cursor = job.cursor, attempts = job.attempt, "Discarding expired durable fan-out page");
         redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         crate::metrics::new_post_fanout_retry("lifetime", "expired");
+        return Ok(());
+    }
+
+    if matches!(
+        redis_store::gate_author_content(
+            &state.redis_pool,
+            &event.pubkey,
+            event.created_at.as_secs(),
+        )
+        .await?,
+        redis_store::AccountWriteGate::DeletedAccount
+    ) {
+        debug!(
+            event_id = %event.id,
+            author = %event.pubkey,
+            cursor = job.cursor,
+            "Discarding pre-deletion durable fan-out page for vanished author"
+        );
+        redis_store::complete_fanout_job(&state.redis_pool, job_json, None).await?;
         return Ok(());
     }
 
@@ -1336,29 +1849,57 @@ struct NotificationTarget {
 enum DeliveryTrigger<'a> {
     Nostr(&'a Event),
     DirectMessage(EventId),
+    /// A contact's `direct_message`, authorized by a registered push ticket.
+    ContactMessage(EventId, &'a ContactContext),
 }
 
 impl DeliveryTrigger<'_> {
     fn event_id(&self) -> EventId {
         match self {
             Self::Nostr(event) => event.id,
-            Self::DirectMessage(event_id) => *event_id,
+            Self::DirectMessage(event_id) | Self::ContactMessage(event_id, _) => *event_id,
         }
     }
 
     fn kind(&self) -> Kind {
         match self {
             Self::Nostr(event) => event.kind,
-            Self::DirectMessage(_) => Kind::from(1059),
+            Self::DirectMessage(_) | Self::ContactMessage(..) => Kind::from(1059),
         }
     }
 
     fn nostr_event(&self) -> Option<&Event> {
         match self {
             Self::Nostr(event) => Some(event),
-            Self::DirectMessage(_) => None,
+            Self::DirectMessage(_) | Self::ContactMessage(..) => None,
         }
     }
+
+    fn contact(&self) -> Option<&ContactContext> {
+        match self {
+            Self::ContactMessage(_, contact) => Some(contact),
+            Self::Nostr(_) | Self::DirectMessage(_) => None,
+        }
+    }
+}
+
+/// Classification of a trusted internal direct-message request.
+#[derive(Debug)]
+pub enum DirectMessageKind {
+    ModerationNotice,
+    ReportOutcome,
+    /// A contact's message, carrying the push ticket the recipient issued them.
+    Contact(crate::dm_ticket::PushTicket),
+}
+
+/// The derived, log-unsafe identifiers of one contact message. Deliberately
+/// not `Debug`: neither value may reach a log or trace.
+struct ContactContext {
+    /// Registered form of the presented ticket, checked against the set.
+    ticket_hash: String,
+    /// Keyed pseudonym of recipient and ticket: the collapse identity and the
+    /// decision-window key.
+    pseudonym: String,
 }
 
 /// Drop targets that are the event's own author.
@@ -1488,6 +2029,10 @@ impl LazyEventCopy {
             cell: tokio::sync::OnceCell::new_with(Some(copy)),
             needs_content: false,
         }
+    }
+
+    fn is_resolved(&self) -> bool {
+        self.cell.initialized()
     }
 
     async fn get(&self, state: &AppState, event: Option<&Event>) -> &EventScopedCopy {
@@ -1746,10 +2291,11 @@ async fn record_video_claims(
             return;
         };
         let redis_key = format!("dedup:{claim_key}");
-        if let Err(e) = redis_store::set_cached_string(
+        if let Err(e) = redis_store::record_video_coordinate_claim(
             &state.redis_pool,
+            &event.pubkey,
             &redis_key,
-            "1",
+            event.created_at.as_secs(),
             state.settings.service.video_coordinate_dedup_ttl_secs,
         )
         .await
@@ -1804,13 +2350,59 @@ enum SendOutcome {
     /// failures.
     FailedAndPrune,
     Failed,
+    Suppressed,
+    /// The per-device contact check could not read Redis. Nothing reached the
+    /// provider, so it is neither an FCM failure nor a refusal; it is retried.
+    CheckFailed,
 }
 
 fn classify_send_outcome(result: &std::result::Result<(), fcm_sender::FcmError>) -> SendOutcome {
     match result {
         Ok(()) => SendOutcome::Delivered,
         Err(fcm_sender::FcmError::TokenNotRegistered) => SendOutcome::FailedAndPrune,
+        Err(fcm_sender::FcmError::Suppressed) => SendOutcome::Suppressed,
+        Err(fcm_sender::FcmError::DispatchCheckFailed) => SendOutcome::CheckFailed,
         Err(_) => SendOutcome::Failed,
+    }
+}
+
+struct ContactDispatchGuard {
+    pool: redis_store::RedisPool,
+    recipient: PublicKey,
+    identity: String,
+    window: String,
+    generation: u64,
+    hash: String,
+    readiness: Arc<crate::contact_readiness::ContactReadiness>,
+}
+
+#[async_trait::async_trait]
+impl fcm_sender::FcmDispatchGuard for ContactDispatchGuard {
+    async fn eligible(&self, device: &str) -> std::result::Result<bool, fcm_sender::FcmError> {
+        self.readiness
+            .check_dispatch(async {
+                crate::notification_delivery::validate_contact_dispatch(
+                    &self.pool,
+                    &self.recipient,
+                    &self.identity,
+                    &self.window,
+                    Some(self.generation),
+                    &self.hash,
+                    device,
+                )
+                .await
+                .map_err(|error| {
+                    // The token stays out of the log; the Redis error carries
+                    // no ticket, hash or token.
+                    error!(
+                        target_pubkey = %self.recipient,
+                        error = %error,
+                        "Contact dispatch check could not read Redis; nothing was sent to this device"
+                    );
+                    fcm_sender::FcmError::DispatchCheckFailed
+                })
+            })
+            .await
     }
 }
 
@@ -1839,19 +2431,62 @@ async fn send_notification_to_user(
 ///
 /// The caller supplies the published gift-wrap id for replay deduplication. No
 /// wrapped content or sender metadata enters the push payload.
+///
+/// A contact message delivers only while the rollout switch is on, the
+/// collapse secret is configured, and the ticket's hash is registered in the
+/// recipient's preferences. Every refusal returns `Ok`, the same result as a
+/// delivered push, with a coarse outcome counter. Only a registered ticket goes
+/// on to delivery, which takes longer and can fail retryably, so the caller
+/// must not pass the result or its timing back to the sender.
 pub async fn send_direct_message_notification(
     state: &AppState,
     event_id: EventId,
     target_pubkey: &PublicKey,
+    kind: DirectMessageKind,
     token: CancellationToken,
 ) -> Result<()> {
     let copy = LazyEventCopy::resolved(EventScopedCopy {
         sender_name: String::new(),
         formatted_content: None,
     });
+    let contact = match kind {
+        DirectMessageKind::ModerationNotice | DirectMessageKind::ReportOutcome => None,
+        DirectMessageKind::Contact(ticket) => {
+            if !state.settings.dm.contact_enabled {
+                crate::notification_delivery::outcome("dm_contact_disabled");
+                return Ok(());
+            }
+            if !state.fcm_client.contact_readiness().is_ready() {
+                crate::notification_delivery::outcome("dm_contact_not_ready");
+                return Ok(());
+            }
+            let Some(secret) = state.settings.dm.collapse_secret.as_deref() else {
+                crate::notification_delivery::outcome("dm_contact_unconfigured");
+                return Ok(());
+            };
+            let hash = ticket.hash();
+            let ticket_hash = hash.encoded();
+            // Checked before any delivery state (work generation, claim or
+            // budget) is written, so a made-up ticket leaves nothing behind.
+            if !redis_store::contact_ticket_allowed(&state.redis_pool, target_pubkey, &ticket_hash)
+                .await?
+            {
+                crate::notification_delivery::outcome("dm_ticket_rejected");
+                return Ok(());
+            }
+            Some(ContactContext {
+                ticket_hash,
+                pseudonym: crate::dm_ticket::collapse_id(secret.as_bytes(), target_pubkey, &hash),
+            })
+        }
+    };
+    let trigger = match &contact {
+        Some(contact) => DeliveryTrigger::ContactMessage(event_id, contact),
+        None => DeliveryTrigger::DirectMessage(event_id),
+    };
     send_notification_trigger_to_user(
         state,
-        DeliveryTrigger::DirectMessage(event_id),
+        trigger,
         target_pubkey,
         NotificationType::DirectMessage,
         &copy,
@@ -1864,6 +2499,7 @@ async fn delivery_tokens(
     state: &AppState,
     recipient: &PublicKey,
     notification_type: NotificationType,
+    ticket_hash: Option<&str>,
 ) -> Result<Vec<String>> {
     let awake = crate::notification_delivery::social_tokens(
         &state.redis_pool,
@@ -1872,7 +2508,7 @@ async fn delivery_tokens(
     )
     .await?;
     if notification_type == NotificationType::DirectMessage {
-        redis_store::direct_message_tokens(&state.redis_pool, recipient, awake).await
+        redis_store::direct_message_tokens(&state.redis_pool, recipient, awake, ticket_hash).await
     } else {
         Ok(awake)
     }
@@ -1945,7 +2581,12 @@ async fn send_notification_trigger_to_user(
             info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled while fetching tokens.");
             return Err(crate::error::ServiceError::Cancelled);
         }
-        res = delivery_tokens(state, target_pubkey, notification_type) => {
+        res = delivery_tokens(
+            state,
+            target_pubkey,
+            notification_type,
+            trigger.contact().map(|contact| contact.ticket_hash.as_str()),
+        ) => {
             res?
         }
     };
@@ -1957,6 +2598,20 @@ async fn send_notification_trigger_to_user(
             "No eligible FCM tokens for recipient (unregistered or quiet) - skipping notification"
         );
         return Ok(());
+    }
+
+    // Nothing a muted or blocked person does may notify the person who muted
+    // them. Checked before the event is claimed, counted or charged, so a
+    // skipped event costs the recipient nothing, and checked here so a queued
+    // page or a retry sees a mute made in the meantime. Notices from Divine
+    // carry no acting person and never reach this. An unreadable list stops
+    // the push, as an unreadable preference does below. Count the skip but do
+    // not log it: the event leads to its author, and the pair is private.
+    if let Some(event) = trigger.nostr_event() {
+        if mute_list::is_muted(&state.redis_pool, target_pubkey, &event.pubkey).await? {
+            crate::notification_delivery::outcome("muted");
+            return Ok(());
+        }
     }
 
     // A DM's explicit account preference was read alongside its device
@@ -1973,6 +2628,14 @@ async fn send_notification_trigger_to_user(
             .await?,
         )
     };
+
+    // Direct messages carry no stored preferences here; their bypasses are
+    // decided by their delivery class instead.
+    let delivery_mode = prefs
+        .as_ref()
+        .map_or(preferences::DeliveryMode::Instant, |prefs| {
+            prefs.delivery_mode
+        });
 
     let mut delivery_type = notification_type;
     if let Some(prefs) = prefs.filter(|prefs| !delivery_type.is_enabled(prefs)) {
@@ -2036,7 +2699,19 @@ async fn send_notification_trigger_to_user(
             }
         };
 
-        if within_window {
+        // In Instant mode an episode of a series the recipient belled is
+        // always pushed; the per-creator window only spaces out other videos.
+        let belled_episode = within_window
+            && delivery_mode == preferences::DeliveryMode::Instant
+            && match series::episode_series(event) {
+                Some(episode) => {
+                    redis_store::is_series_watcher(&state.redis_pool, &episode, target_pubkey)
+                        .await?
+                }
+                None => false,
+            };
+
+        if within_window && !belled_episode {
             info!(
                 event_id = %event_id,
                 target_pubkey = %target_pubkey,
@@ -2068,13 +2743,28 @@ async fn send_notification_trigger_to_user(
             state.settings.service.processed_event_ttl_secs,
         ) => claim_result?
     };
-    let Some(recipient_claim) = recipient_claim else {
-        trace!(
-            event_id = %event_id,
-            target_pubkey = %target_pubkey,
-            "Skipping recipient already claimed for this event"
-        );
-        return Ok(());
+    let recipient_claim = match recipient_claim {
+        redis_store::RecipientEventClaimOutcome::Claimed(claim) => claim,
+        redis_store::RecipientEventClaimOutcome::AlreadyClaimed => {
+            trace!(
+                event_id = %event_id,
+                target_pubkey = %target_pubkey,
+                "Skipping recipient already claimed for this event"
+            );
+            return Ok(());
+        }
+        // The claim script refused a deleted, unre-registered recipient: no
+        // claim was taken, so the coalescing ingest below never runs either,
+        // and the deleted account accumulates no per-recipient state from
+        // content arriving after its purge.
+        redis_store::RecipientEventClaimOutcome::DeletedAccount => {
+            debug!(
+                event_id = %event_id,
+                target_pubkey = %target_pubkey,
+                "Skipping delivery state for a deleted recipient"
+            );
+            return Ok(());
+        }
     };
 
     // Carry the generation retained before preflight into the atomic ingest.
@@ -2086,15 +2776,17 @@ async fn send_notification_trigger_to_user(
         NotificationType::Like | NotificationType::Repost
     ) {
         if let Some(event) = trigger.nostr_event() {
-            if state.settings.service.coalesce_immediate_limit == 0
-                && coalesce_target(event).is_none()
+            let coalescing = delivery_mode == preferences::DeliveryMode::Summarized;
+            let target = coalesce_target(event);
+            if target.is_none()
+                && (!coalescing || state.settings.service.coalesce_immediate_limit == 0)
             {
-                // A reaction without a canonical target cannot establish an
-                // activity count and must not fall through to an immediate push.
+                // Without a post reference there is no activity to count and
+                // no post for an Instant notification to open.
                 crate::notification_delivery::outcome("missing_activity_target");
                 return Ok(());
             }
-            if let Some(target) = coalesce_target(event) {
+            if let Some(target) = target.filter(|_| coalescing) {
                 let event_id_hex = event.id.to_hex();
                 let actor_hex = event.pubkey.to_hex();
                 let decision = coalesce::ingest_for_generation(
@@ -2163,8 +2855,44 @@ async fn send_notification_trigger_to_user(
         "Found FCM tokens for recipient"
     );
 
-    // Every gate that could drop this recipient is behind us, so this delivery
-    // is the one that pays for the event's copy — once, for all recipients.
+    let delivery_class = if trigger.contact().is_some() {
+        crate::notification_delivery::DeliveryClass::ContactMessage
+    } else if notification_type == NotificationType::DirectMessage {
+        crate::notification_delivery::DeliveryClass::DirectMessage
+    } else {
+        crate::notification_delivery::DeliveryClass::Nonurgent
+    };
+
+    // Resolving the copy can wait seconds for the sender's name, and the event
+    // loop handles one event at a time. Ask the delivery policy first, so the
+    // likes a busy post gets past its author's cap cannot hold up everyone
+    // else's events. A coalesced like is already bounded by the recipient's
+    // token bucket, which the preflight below refunds.
+    if delivery_class == crate::notification_delivery::DeliveryClass::Nonurgent
+        && collapse_key.is_none()
+        && !copy.is_resolved()
+    {
+        match crate::notification_delivery::check_budget_for_class(
+            &state.redis_pool,
+            target_pubkey,
+            &work_identity,
+            &state.settings.service.delivery,
+            Some(visit_generation),
+            delivery_class,
+        )
+        .await
+        {
+            Ok(crate::notification_delivery::BudgetDecision::Allowed) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                redis_store::release_recipient_event_claim(&state.redis_pool, &recipient_claim)
+                    .await?;
+                return Err(error);
+            }
+        }
+    }
+
+    // This delivery pays for the event's copy — once, for all recipients.
     let copy = tokio::select! {
         biased;
         _ = token.cancelled() => {
@@ -2189,22 +2917,63 @@ async fn send_notification_trigger_to_user(
             copy,
             collapse_key.as_deref(),
         ),
-        None => create_direct_message_payload(event_id, target_pubkey),
+        None => {
+            let mut payload = create_direct_message_payload(event_id, target_pubkey);
+            // Only a contact message carries a collapse identity, and only the
+            // keyed pseudonym, never the registered hash.
+            payload.collapse_key = trigger.contact().map(|contact| contact.pseudonym.clone());
+            payload
+        }
     };
 
-    let delivery_class = if notification_type == NotificationType::DirectMessage {
-        crate::notification_delivery::DeliveryClass::DirectMessage
-    } else {
-        crate::notification_delivery::DeliveryClass::Nonurgent
-    };
     let preflight = async {
-        let awake = delivery_tokens(state, target_pubkey, delivery_type).await?;
+        let awake = delivery_tokens(
+            state,
+            target_pubkey,
+            delivery_type,
+            trigger
+                .contact()
+                .map(|contact| contact.ticket_hash.as_str()),
+        )
+        .await?;
         let eligible: Vec<String> = tokens
             .into_iter()
             .filter(|token| awake.contains(token))
             .collect();
         if eligible.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(contact) = trigger.contact() {
+            let limits = crate::notification_delivery::ContactLimits {
+                hourly_cap: state.settings.dm.contact_hourly_cap,
+                window_secs: state.settings.dm.contact_window_secs,
+            };
+            if crate::notification_delivery::reserve_contact_message(
+                &state.redis_pool,
+                target_pubkey,
+                &work_identity,
+                &contact.pseudonym,
+                Some(visit_generation),
+                limits,
+            )
+            .await?
+                != crate::notification_delivery::ContactDecision::Allowed
+            {
+                return Ok(Vec::new());
+            }
+            if !crate::notification_delivery::validate_contact_reservation(
+                &state.redis_pool,
+                target_pubkey,
+                &work_identity,
+                &contact.pseudonym,
+                Some(visit_generation),
+                &contact.ticket_hash,
+            )
+            .await?
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(eligible);
         }
         if crate::notification_delivery::reserve_budget_for_class(
             &state.redis_pool,
@@ -2263,15 +3032,29 @@ async fn send_notification_trigger_to_user(
         "Sending FCM notification"
     );
 
+    let dispatch_guard = trigger.contact().map(|contact| {
+        Arc::new(ContactDispatchGuard {
+            pool: state.redis_pool.clone(),
+            recipient: *target_pubkey,
+            identity: work_identity.clone(),
+            window: contact.pseudonym.clone(),
+            generation: visit_generation,
+            hash: contact.ticket_hash.clone(),
+            readiness: state.fcm_client.contact_readiness(),
+        }) as Arc<dyn fcm_sender::FcmDispatchGuard>
+    });
     let results = tokio::select! {
         biased;
         _ = token.cancelled() => {
             info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled during FCM send.");
             return Err(crate::error::ServiceError::Cancelled);
         }
-        send_result = state.fcm_client.send_batch(&tokens, payload) => {
-            send_result
-        }
+        send_result = async {
+            match dispatch_guard {
+                Some(guard) => state.fcm_client.send_batch_guarded(&tokens, payload, guard).await,
+                None => state.fcm_client.send_batch(&tokens, payload).await,
+            }
+        } => { send_result }
     };
 
     // Process results
@@ -2297,6 +3080,18 @@ async fn send_notification_trigger_to_user(
         let truncated_token = fcm_sender::token_prefix(&fcm_token);
 
         match classify_send_outcome(&result) {
+            // Refused by the per-device check after OAuth: nothing reached
+            // the provider, so count it here or it leaves no trace at all.
+            SendOutcome::Suppressed => {
+                crate::notification_delivery::outcome("dm_dispatch_suppressed");
+            }
+            // The guard already logged the Redis error. Not an FCM failure,
+            // so it is neither logged nor summarized as one; it is retried
+            // like a retryable provider failure.
+            SendOutcome::CheckFailed => {
+                crate::notification_delivery::outcome("dm_dispatch_check_failed");
+                retryable_failure = Some(std::time::Duration::from_secs(1));
+            }
             SendOutcome::Delivered => {
                 trace!(target_pubkey = %target_pubkey, token_prefix = %truncated_token, "Successfully sent notification");
                 delivered_tokens.push(fcm_token);
@@ -2567,7 +3362,12 @@ fn create_fcm_payload(
     }
 }
 
-fn create_direct_message_payload(event_id: EventId, target_pubkey: &PublicKey) -> FcmPayload {
+/// The generic direct-message push: fixed copy, the wrap's event id and the
+/// recipient, with no sender, content, ticket or hash.
+pub(crate) fn create_direct_message_payload(
+    event_id: EventId,
+    target_pubkey: &PublicKey,
+) -> FcmPayload {
     let mut data = std::collections::HashMap::new();
     data.insert(
         "type".to_string(),
@@ -2711,8 +3511,7 @@ fn parse_coordinate(address: &str) -> Option<ReferencedCoordinate> {
 ///
 /// A summary groups interactions by the post they point at, so an event with
 /// neither an event reference nor an addressable coordinate cannot be
-/// coalesced without mixing posts in one count. Those events keep the
-/// immediate path.
+/// coalesced without mixing posts in one count.
 ///
 /// Grouping uses the *directly acted-upon* object. For `e` references that is
 /// the **last** lowercase `e` tag: NIP-25 puts the reacted event last when a
@@ -2786,16 +3585,22 @@ fn truncate_string(s: &str, max_len: usize) -> String {
 }
 
 #[cfg(test)]
+#[path = "mute_list_tests.rs"]
+mod mute_list_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fcm_sender::{FcmClient, FcmError, MockFcmSender};
     use nostr_sdk::prelude::{Keys, SecretKey};
     use std::collections::HashMap;
-    use std::sync::OnceLock;
 
+    /// The lock's home is `redis_store::FANOUT_TEST_LOCK`, next to the queue
+    /// it serializes: every test below that routes video events or claims
+    /// fan-out pages shares the one `new_post_fanout_jobs` zset in Redis,
+    /// and a page claimed by one test is invisible to the next.
     fn fanout_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        &crate::redis_store::FANOUT_TEST_LOCK
     }
 
     #[test]
@@ -2814,6 +3619,26 @@ mod tests {
             rendered.contains(r#"push_tokens_pruned_total{reason="invalid"} 1"#),
             "{rendered}"
         );
+    }
+
+    /// Store `mode` as the owner's delivery choice, keeping their stored
+    /// kinds (and with them any DM consent) unchanged.
+    async fn choose_delivery(
+        pool: &redis_store::RedisPool,
+        owner: &PublicKey,
+        mode: preferences::DeliveryMode,
+    ) {
+        let defaults = crate::config::Settings::new()
+            .unwrap()
+            .notification
+            .default_preferences;
+        let mut prefs = preferences::get_user_preferences(pool, &owner.to_hex(), &defaults)
+            .await
+            .unwrap();
+        prefs.delivery_mode = mode;
+        preferences::set_user_preferences(pool, &owner.to_hex(), &prefs)
+            .await
+            .unwrap();
     }
 
     async fn test_redis_pool() -> Option<redis_store::RedisPool> {
@@ -2838,6 +3663,11 @@ mod tests {
         if settings.service.coalesce_immediate_limit == 0 {
             settings.service.coalesce_immediate_limit = 1;
         }
+        // The vanish gate's global hourly budget is shared state in Redis;
+        // tests must not race each other for it. The budget itself has its
+        // own integration test.
+        settings.service.account_purge_max_per_hour = 100_000;
+        fcm_client.contact_readiness().complete(0);
         AppState {
             settings,
             redis_pool,
@@ -2906,7 +3736,7 @@ mod tests {
             let event = signed(KIND_REGISTRATION, user);
             let (pool, payload) = (pool.clone(), &payload);
             async move {
-                redis_store::apply_device_registration(&pool, &event, payload, None)
+                redis_store::apply_device_registration(&pool, &event, payload, None, 0)
                     .await
                     .unwrap()
             }
@@ -2914,7 +3744,7 @@ mod tests {
         let deregister = |event: Event| {
             let (pool, token) = (pool.clone(), token.clone());
             async move {
-                redis_store::apply_device_deregistration(&pool, &event, &token)
+                redis_store::apply_device_deregistration(&pool, &event, &token, 0)
                     .await
                     .unwrap()
             }
@@ -2988,7 +3818,10 @@ mod tests {
         let user = Keys::generate();
         let service_keys = Keys::generate();
         let token = format!("deregistration-owner-{}", user.public_key().to_hex());
-        let expected_preferences = preferences::UserPreferences { kinds: vec![7] };
+        let expected_preferences = preferences::UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
         let settings = crate::config::Settings::new().unwrap();
 
         add_awake_test_token(&pool, &user.public_key(), &token)
@@ -3046,7 +3879,10 @@ mod tests {
             "deregistration-transfer-{}",
             first_user.public_key().to_hex()
         );
-        let expected_preferences = preferences::UserPreferences { kinds: vec![16] };
+        let expected_preferences = preferences::UserPreferences {
+            kinds: vec![16],
+            ..Default::default()
+        };
         let settings = crate::config::Settings::new().unwrap();
 
         add_awake_test_token(&pool, &first_user.public_key(), &token)
@@ -3095,10 +3931,2889 @@ mod tests {
             .unwrap();
     }
 
+    fn vanish_event(user_keys: &Keys, with_relay_tag: bool) -> Event {
+        vanish_event_created_at(user_keys, with_relay_tag, Timestamp::now())
+    }
+
+    fn vanish_event_created_at(
+        user_keys: &Keys,
+        with_relay_tag: bool,
+        created_at: Timestamp,
+    ) -> Event {
+        let relay = if with_relay_tag {
+            Some("ALL_RELAYS")
+        } else {
+            None
+        };
+        vanish_event_targeting(user_keys, relay, created_at)
+    }
+
+    /// A vanish request whose `relay` tag names `relay` — `None` builds the
+    /// tag-less shape a buggy or hostile relay could send.
+    fn vanish_event_targeting(
+        user_keys: &Keys,
+        relay: Option<&str>,
+        created_at: Timestamp,
+    ) -> Event {
+        let builder = EventBuilder::new(Kind::from(KIND_ACCOUNT_DELETE), "deleting my account");
+        let builder = if let Some(relay) = relay {
+            builder.tag(Tag::parse(["relay", relay]).expect("relay tag should parse"))
+        } else {
+            builder
+        };
+        builder
+            .custom_created_at(created_at)
+            .sign_with_keys(user_keys)
+            .expect("test vanish request should sign")
+    }
+
+    /// Deterministic event id unique to one test account and label, so parallel
+    /// tests never share a `dedup:` or `coalesce:` key.
+    fn unique_event_id(label: &str) -> EventId {
+        EventId::from_slice(blake3::hash(label.as_bytes()).as_bytes())
+            .expect("32 bytes is a valid event id")
+    }
+
+    async fn key_exists(pool: &redis_store::RedisPool, key: &str) -> bool {
+        let mut conn = pool.get().await.unwrap();
+        let exists: i64 = redis::cmd("EXISTS")
+            .arg(key)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        exists == 1
+    }
+
+    /// NIP-62 scopes a vanish to the relays its `relay` tags name, so one
+    /// addressed only to some other relay must not wipe this service's push
+    /// data: the handler turns it away before the gate, and the account's
+    /// devices, and every durable trace of a deletion, stay untouched.
+    #[tokio::test]
+    async fn a_vanish_addressed_to_another_relay_purges_nothing() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("foreign-vanish-token-{user_hex}");
+        let settings = crate::config::Settings::new().unwrap();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        let vanish = vanish_event_targeting(
+            &user,
+            Some("wss://some-other-relay.example"),
+            Timestamp::now(),
+        );
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a vanish scoped to another relay must not delete this service's devices"
+        );
+        assert!(
+            !key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
+            "no deletion record may be written for an out-of-scope vanish"
+        );
+
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<redis::Value> = redis::pipe()
+            .del(format!("user_tokens:{user_hex}"))
+            .hdel("token_to_pubkey", &token)
+            .hdel("token_timezone_offsets", &token)
+            .zrem("stale_tokens", &token)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// The other half of the NIP-62 scoping: a vanish naming this service's
+    /// configured relay URL — the form a client scoping its deletion to
+    /// Divine sends, as opposed to the global `ALL_RELAYS` marker — purges
+    /// like the global form, trailing slash and all.
+    #[tokio::test]
+    async fn a_vanish_tagged_with_the_configured_relay_url_is_honored() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("scoped-vanish-token-{user_hex}");
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.nostr.relay_url = "wss://relay.example".to_string();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The tag carries the same URL with a trailing slash: the one
+        // spelling difference a client's tag and the service's config can
+        // hold for the same relay.
+        let vanish = vanish_event_targeting(&user, Some("wss://relay.example/"), Timestamp::now());
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a vanish naming this service's relay purges the account"
+        );
+        assert!(
+            key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
+            "the purge writes the deletion record"
+        );
+
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<redis::Value> = redis::pipe()
+            .hdel("token_to_pubkey", &token)
+            .hdel("token_timezone_offsets", &token)
+            .zrem("stale_tokens", &token)
+            .del(format!("user_tokens:{user_hex}"))
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(redis_store::account_purge_vanish_at_key(&user.public_key()))
+            .del(format!("dedup:{}", vanish.id.to_hex()))
+            .del("account_purge:rate")
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    #[test]
+    fn the_scoped_horizon_keeps_an_aged_vanish_addressed_to_this_service() {
+        // Both forms NIP-62 addresses to this service hold their place
+        // against the horizon: the global ALL_RELAYS marker, and this
+        // service's configured relay URL — the tag here carries the URL with
+        // a trailing slash, the one spelling difference a client's tag and
+        // the config can hold for the same relay.
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+        for relay in ["ALL_RELAYS", "wss://relay.example/"] {
+            let vanish = vanish_event_targeting(&user, Some(relay), aged);
+
+            assert!(is_event_too_old(&vanish), "the event really is aged out");
+            assert!(
+                !is_beyond_replay_horizon_scoped(&vanish, "wss://relay.example"),
+                "an aged vanish addressed here is exempt from the horizon"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scoped_horizon_drops_an_aged_vanish_addressed_to_another_relay() {
+        // NIP-62 scopes a vanish to the relays its tags name: one tagged
+        // only for another relay is not this service's to honor, so it ages
+        // out like any other event instead of being routed just to be
+        // ignored.
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+        let foreign = vanish_event_targeting(&user, Some("wss://elsewhere.example"), aged);
+
+        assert!(is_beyond_replay_horizon_scoped(
+            &foreign,
+            "wss://relay.example"
+        ));
+    }
+
+    #[test]
+    fn the_scoped_horizon_drops_an_aged_kind_62_without_a_relay_tag() {
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+        let tagless = vanish_event_targeting(&user, None, aged);
+
+        assert!(is_beyond_replay_horizon_scoped(
+            &tagless,
+            "wss://relay.example"
+        ));
+    }
+
+    #[test]
+    fn the_unscoped_horizon_form_keeps_every_relay_tagged_vanish() {
+        // The one-argument form is the base-compatible surface the overlaid
+        // `tests/` files compile against, and it keeps the base semantics:
+        // every `relay`-tagged kind 62 is exempt, whatever relay the tag
+        // names, and the handler loop never consults it — the scoped form
+        // above is what production runs. Pin that here, next to the
+        // definition, so the two forms cannot silently drift apart.
+        let user = Keys::generate();
+        let aged = Timestamp::now() - 20 * 24 * 60 * 60;
+
+        for relay in [
+            "ALL_RELAYS",
+            "wss://relay.example",
+            "wss://elsewhere.example",
+        ] {
+            let vanish = vanish_event_targeting(&user, Some(relay), aged);
+            assert!(
+                !is_beyond_replay_horizon(&vanish),
+                "the compat form exempts every relay-tagged vanish"
+            );
+        }
+
+        let tagless = vanish_event_targeting(&user, None, aged);
+        assert!(is_beyond_replay_horizon(&tagless));
+    }
+
+    #[tokio::test]
+    async fn a_vanish_request_purges_every_account_scoped_key() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // The vanish gate's hourly budgets are shared state across the test
+        // binary; the purge round-trip tests that assert on them hold the
+        // same lock.
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let creator = Keys::generate();
+        let series_peer = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("vanish-token-{}", user_hex);
+        let session_id = uuid::Uuid::new_v4();
+        let settings = crate::config::Settings::new().unwrap();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        preferences::set_user_preferences_with_campaign_consent(
+            &pool,
+            &user_hex,
+            &UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        // Reserve before recording activity: a foreground presence makes the
+        // reservation script refuse instead of writing the budget keys.
+        crate::notification_delivery::reserve_budget(
+            &pool,
+            &user.public_key(),
+            "vanish-identity",
+            &settings.service.delivery,
+        )
+        .await
+        .unwrap();
+        crate::notification_delivery::reserve_budget_for_class(
+            &pool,
+            &user.public_key(),
+            "vanish-dm-identity",
+            &settings.service.delivery,
+            None,
+            crate::notification_delivery::DeliveryClass::DirectMessage,
+        )
+        .await
+        .unwrap();
+        crate::activity::record_activity(
+            &pool,
+            &user.public_key(),
+            &crate::activity::ActivityUpdate {
+                session_id,
+                sequence: 1,
+                visit: 1,
+                state: crate::activity::ActivityState::Foreground,
+            },
+        )
+        .await
+        .unwrap();
+        // The user's bells, creator and series alike, applied through the
+        // real list path rather than seeded raw.
+        redis_store::replace_notify_list(
+            &pool,
+            &user.public_key(),
+            &[creator.public_key()],
+            std::slice::from_ref(&test_series(&creator, "d-story")),
+            Timestamp::now().as_secs(),
+            &unique_event_id(&format!("vanish-subs-{user_hex}")),
+        )
+        .await
+        .unwrap();
+
+        // State whose production writers need a full trigger event is seeded
+        // directly; the purge only deletes, so who wrote it does not matter.
+        let group_id = format!("activity:{user_hex}:1:1");
+        let disposition_id = unique_event_id(&format!("vanish-disp-{user_hex}"));
+        let recipient_claim = unique_event_id(&format!("vanish-claim-{user_hex}"));
+        let control_claim = unique_event_id(&format!("vanish-control-{user_hex}"));
+        let fence_key = format!(
+            "device_registration_order:{}",
+            blake3::hash(token.as_bytes()).to_hex()
+        );
+        let mut conn = pool.get().await.unwrap();
+        redis::pipe()
+            .atomic()
+            .set(format!("coalesce:emitted:{user_hex}"), "1")
+            .set(format!("coalesce:throttle:{user_hex}"), "1")
+            .hset(format!("coalesce:g:{group_id}"), "pending", 1)
+            .set(format!("coalesce:hll:{group_id}"), "unused")
+            .zadd("coalesce:due", &group_id, 1)
+            .set(
+                format!("coalesce:disp:{}:{user_hex}", disposition_id.to_hex()),
+                "b:1",
+            )
+            .set(
+                format!("dedup:{}:{user_hex}", recipient_claim.to_hex()),
+                "claimed",
+            )
+            .set(format!("dedup:{}", control_claim.to_hex()), "1")
+            .sadd(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                series_peer.public_key().to_hex(),
+            )
+            .sadd(
+                format!("notify_series_watchers:30005:{user_hex}:d-own"),
+                series_peer.public_key().to_hex(),
+            )
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(&fence_key)
+            .arg(r#"{"operation":"register","owner":"owned","at":"1","id":"aa"}"#)
+            .arg("EX")
+            .arg(3600)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        // Routed like a live relay event and without a p tag: a vanish request
+        // is relay-addressed, so the control-event p-tag gate must not apply.
+        let event = vanish_event(&user, true);
+        route_event(&state, &event, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the purge removes every registered token"
+        );
+        let mut conn = pool.get().await.unwrap();
+        let token_owner: Option<String> = redis::cmd("HGET")
+            .arg("token_to_pubkey")
+            .arg(&token)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(token_owner.is_none(), "shared token mapping is torn down");
+        drop(conn);
+
+        for key in [
+            format!("user_preferences:{user_hex}"),
+            format!("user_preference_version:{user_hex}"),
+            format!("campaign_consent:{user_hex}"),
+            format!("delivery_budget:{user_hex}"),
+            format!("delivery_generations:{user_hex}"),
+            format!("delivery_dm_budget:{user_hex}"),
+            format!("delivery_dm_generations:{user_hex}"),
+            format!("notification_activity:{user_hex}"),
+            format!("notification_active:{user_hex}"),
+            format!("notification_activity_sessions:{user_hex}"),
+            format!("notification_activity_session:{user_hex}:{session_id}"),
+            format!("notify_subs:{user_hex}"),
+            format!("notify_subs_ts:{user_hex}"),
+            format!("notify_series_subs:{user_hex}"),
+            format!("notify_series_watchers:30005:{user_hex}:d-own"),
+            redis_store::build_notify_rate_key(&user.public_key(), &creator.public_key()),
+            format!("coalesce:emitted:{user_hex}"),
+            format!("coalesce:throttle:{user_hex}"),
+            format!("coalesce:g:{group_id}"),
+            format!("coalesce:hll:{group_id}"),
+            format!("coalesce:disp:{}:{user_hex}", disposition_id.to_hex()),
+            format!("dedup:{}:{user_hex}", recipient_claim.to_hex()),
+        ] {
+            assert!(!key_exists(&pool, &key).await, "{key} should be purged");
+        }
+
+        let mut conn = pool.get().await.unwrap();
+        let due_member: Option<String> = redis::cmd("ZSCORE")
+            .arg("coalesce:due")
+            .arg(&group_id)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        let watcher_member: i64 = redis::cmd("SISMEMBER")
+            .arg(format!("notify_watchers:{}", creator.public_key().to_hex()))
+            .arg(&user_hex)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(due_member.is_none(), "the due queue loses the purged group");
+        assert_eq!(watcher_member, 0, "the reverse index loses the account");
+
+        let mut conn = pool.get().await.unwrap();
+        let (series_member, series_peer_member): (i64, i64) = redis::pipe()
+            .atomic()
+            .sismember(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                &user_hex,
+            )
+            .sismember(
+                format!(
+                    "notify_series_watchers:30005:{}:d-story",
+                    creator.public_key().to_hex()
+                ),
+                series_peer.public_key().to_hex(),
+            )
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            series_member, 0,
+            "the reverse index loses the account's series bell"
+        );
+        assert_eq!(
+            series_peer_member, 1,
+            "another subscriber's series bell survives the purge"
+        );
+
+        // Deliberately kept: replay suppression for the events themselves, the
+        // device fence, and the vanish's own processing claim.
+        assert!(
+            key_exists(&pool, &format!("dedup:{}", control_claim.to_hex())).await,
+            "the event-scoped processing claim survives the purge"
+        );
+        assert!(
+            key_exists(&pool, &fence_key).await,
+            "the device fence survives the purge and expires on its own"
+        );
+        assert!(
+            key_exists(&pool, &format!("dedup:{}", event.id.to_hex())).await,
+            "a completed purge keeps its claim so a replay cannot re-purge"
+        );
+
+        // The surviving series peer's membership is another account's state,
+        // so take the set with us and leave nothing behind for the next run.
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(format!(
+                "notify_series_watchers:30005:{}:d-story",
+                creator.public_key().to_hex()
+            ))
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+    }
+
+    /// A vanish stamped into the allowed future skew, end to end through
+    /// the live routing: such a vanish is never subsumed by the deletion
+    /// record (its stamp sits above the record forever), so its completion
+    /// claim is sized to the deletion fetch window plus the future skew —
+    /// outlasting every fetch that can still offer the event. The hourly
+    /// refetch of the completed vanish is therefore a no-op: no second
+    /// admission bills budget, no second purge runs, and a restore
+    /// registered after the record survives it.
+    #[tokio::test]
+    async fn a_refetched_future_dated_vanish_is_a_noop_after_completion() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let settings = crate::config::Settings::new().unwrap();
+        let window_secs = settings.service.account_deletion_window_secs();
+
+        // A pre-deletion device, un-fenced, so the first purge has state to
+        // remove and the probe bills the real-deletion budget.
+        let pre_token = format!("skew-pre-vanish-{user_hex}");
+        let mut conn = pool.get().await.unwrap();
+        redis::pipe()
+            .atomic()
+            .sadd(format!("user_tokens:{user_hex}"), &pre_token)
+            .hset("token_to_pubkey", &pre_token, &user_hex)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The vanish is stamped inside the allowed future skew.
+        let now = Timestamp::now().as_secs();
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now + 200));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first purge removes the pre-deletion device"
+        );
+
+        // The completion claim outlasts the deletion fetch window: that is
+        // what keeps the hourly refetch from re-admitting the completed
+        // event while it can still arrive.
+        let mut conn = pool.get().await.unwrap();
+        let claim_ttl: i64 = redis::cmd("TTL")
+            .arg(format!("dedup:{}", vanish.id.to_hex()))
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        let real_budget: Option<i64> = redis::cmd("GET")
+            .arg("account_purge:rate")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(
+            claim_ttl as u64 >= window_secs,
+            "the vanish claim must outlast the fetch window ({window_secs}s), got {claim_ttl}s"
+        );
+        let real_budget = real_budget.unwrap_or(0);
+
+        // The restore: registered inside the event's skew band, after the
+        // record — the device script admits it as a live signer's write.
+        // Only a re-admitted purge could delete it.
+        let token = format!("skew-restore-{user_hex}");
+        let registration = EventBuilder::new(Kind::from(KIND_REGISTRATION), "")
+            .custom_created_at(Timestamp::from(now + 150))
+            .sign_with_keys(&user)
+            .unwrap();
+        let payload: crate::crypto::TokenPayload =
+            serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
+        assert_eq!(
+            redis_store::apply_device_registration(&pool, &registration, &payload, None, 0)
+                .await
+                .unwrap(),
+            redis_store::DeviceControlOutcome::Applied {
+                previous_owner: None
+            },
+            "a registration published after the record applies"
+        );
+
+        // The hourly refetch offers the same event again, claim standing —
+        // exactly what the listener does until the event ages out of the
+        // fetch window.
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let tokens = redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokens,
+            vec![token.clone()],
+            "the restore survives the refetch because no second purge can run"
+        );
+        let mut conn = pool.get().await.unwrap();
+        let budget_after: Option<i64> = redis::cmd("GET")
+            .arg("account_purge:rate")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            budget_after,
+            Some(real_budget),
+            "the suppressed refetch admits nothing and bills no budget"
+        );
+        assert!(
+            key_exists(&pool, &format!("dedup:{}", vanish.id.to_hex())).await,
+            "the completed vanish's claim still stands"
+        );
+
+        // Leave nothing behind: the shared budget counters, the recorded
+        // instants, and the restore's own device state.
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<redis::Value> = redis::pipe()
+            .atomic()
+            .hdel("token_to_pubkey", &token)
+            .zrem("stale_tokens", &token)
+            .del(format!("user_tokens:{user_hex}"))
+            .del(format!(
+                "device_registration_order:{}",
+                blake3::hash(token.as_bytes()).to_hex()
+            ))
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(redis_store::account_purge_vanish_at_key(&user.public_key()))
+            .del("account_purge:rate")
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// A deferral must be visible. A budget-denied vanish stays unclaimed
+    /// — the hourly refetch, a reconnect, or a restart is what retries it —
+    /// so without the warn and the `push_account_purges_deferred_total`
+    /// counter a deletion deferred through every retry would leave no
+    /// trace anywhere. This drives the deferral through the live routing
+    /// and pins the handler's own counter call, which the store-level gate
+    /// tests cannot see.
+    #[tokio::test]
+    async fn a_budget_denied_vanish_increments_the_deferral_counter() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+
+        // A zero hourly budget denies the very first vanish. A denial is
+        // O(1) gate work: it consumes no budget, writes no claim, and —
+        // the account here is probe-empty — no durable record either, so
+        // this test moves none of the shared counters the lock serializes.
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.settings.service.account_purge_max_per_hour = 0;
+
+        let vanish = vanish_event_created_at(&user, true, Timestamp::now());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        {
+            let _local = metrics::set_default_local_recorder(&recorder);
+            route_event(
+                &state,
+                &vanish,
+                EventContext::Live,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        handle.run_upkeep();
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("push_account_purges_deferred_total 1"),
+            "a denied vanish must count its deferral\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("push_account_purges_total"),
+            "a denied vanish runs no purge"
+        );
+        assert!(
+            !key_exists(&pool, &format!("dedup:{}", vanish.id.to_hex())).await,
+            "a denied vanish stays unclaimed for the next fetch"
+        );
+    }
+
+    /// The replay scenario end to end, through the live routing: the account's
+    /// own list built its series bells, the vanish purged them, and the
+    /// relay's replay — of the deleted account's own list, and of a
+    /// follower's list naming the deleted account's series — rebuilds
+    /// nothing.
+    #[tokio::test]
+    async fn a_replayed_pre_deletion_notify_list_cannot_rebuild_series_bells() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        // The routed vanish runs the gate, so the shared budget counters move;
+        // every test that touches them holds the same lock.
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let creator = Keys::generate();
+        let fan = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let fan_hex = fan.public_key().to_hex();
+        let creator_hex = creator.public_key().to_hex();
+        let settings = crate::config::Settings::new().unwrap();
+        let list_at = Timestamp::from(Timestamp::now().as_secs() - 600);
+        let creator_coordinate = format!("30005:{creator_hex}:d-story");
+        let user_coordinate = format!("30005:{user_hex}:d-own");
+
+        let state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The user belled one of the creator's series; a fan belled one of
+        // the user's. Both lists go through the real handler path.
+        let user_list = notify_list_event_with_series_at(
+            &user,
+            &[creator.public_key()],
+            std::slice::from_ref(&creator_coordinate),
+            list_at,
+        );
+        route_event(
+            &state,
+            &user_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let fan_list = notify_list_event_with_series_at(
+            &fan,
+            &[],
+            std::slice::from_ref(&user_coordinate),
+            list_at,
+        );
+        route_event(
+            &state,
+            &fan_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        {
+            let mut conn = pool.get().await.unwrap();
+            let (user_forward, user_in_creators, fan_in_users): (i64, i64, i64) = redis::pipe()
+                .atomic()
+                .sismember(
+                    format!("notify_series_subs:{user_hex}"),
+                    &creator_coordinate,
+                )
+                .sismember(
+                    format!("notify_series_watchers:{creator_coordinate}"),
+                    &user_hex,
+                )
+                .sismember(
+                    format!("notify_series_watchers:{user_coordinate}"),
+                    &fan_hex,
+                )
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert_eq!(user_forward, 1, "the apply indexed the user's series bell");
+            assert_eq!(
+                user_in_creators, 1,
+                "the apply indexed the reverse membership"
+            );
+            assert_eq!(
+                fan_in_users, 1,
+                "the apply indexed the fan's bell of the user's series"
+            );
+        }
+
+        let vanish = vanish_event(&user, true);
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        for key in [
+            format!("notify_series_subs:{user_hex}"),
+            format!("notify_series_watchers:{creator_coordinate}"),
+            format!("notify_series_watchers:{user_coordinate}"),
+        ] {
+            assert!(!key_exists(&pool, &key).await, "{key} should be purged");
+        }
+
+        // The relays replay both pre-deletion lists. The user's own list is
+        // dropped whole by the user's deletion record; the fan's list is
+        // stripped of the coordinate naming the deleted user's series, which
+        // also drops it from the fan's forward set.
+        route_event(
+            &state,
+            &user_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        route_event(
+            &state,
+            &fan_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        for key in [
+            format!("notify_series_subs:{user_hex}"),
+            format!("notify_series_watchers:{creator_coordinate}"),
+            format!("notify_series_watchers:{user_coordinate}"),
+        ] {
+            assert!(
+                !key_exists(&pool, &key).await,
+                "{key} must not be rebuilt by the replayed pre-deletion lists"
+            );
+        }
+        {
+            let mut conn = pool.get().await.unwrap();
+            let fan_forwards_dead_series: i64 = redis::cmd("SISMEMBER")
+                .arg(format!("notify_series_subs:{fan_hex}"))
+                .arg(&user_coordinate)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert_eq!(
+                fan_forwards_dead_series, 0,
+                "the strip drops the dead creator's coordinate from the fan's forward set"
+            );
+        }
+
+        // Leave Redis as we found it.
+        let mut conn = pool.get().await.unwrap();
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(format!("notify_subs:{fan_hex}"))
+            .del(format!("notify_subs_ts:{fan_hex}"))
+            .del(format!("notify_series_subs:{fan_hex}"))
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(redis_store::account_purge_vanish_at_key(&user.public_key()))
+            .del(format!("dedup:{}", vanish.id.to_hex()))
+            .del("account_purge:rate")
+            .del("account_purge:sweep_rate")
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn a_kind_62_event_without_a_relay_tag_is_not_a_vanish_request() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("vanish-untagged-{}", user_hex);
+        let expected_preferences = UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        preferences::set_user_preferences(&pool, &user_hex, &expected_preferences)
+            .await
+            .unwrap();
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let event = vanish_event(&user, false);
+        route_event(&state, &event, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a kind 62 without a relay tag purges nothing"
+        );
+        assert_eq!(
+            preferences::get_user_preferences(
+                &pool,
+                &user_hex,
+                &crate::config::DefaultPreferences { kinds: vec![1, 7] }
+            )
+            .await
+            .unwrap(),
+            expected_preferences,
+            "preferences survive a malformed vanish request"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        preferences::delete_user_preferences(&pool, &user_hex)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replayed_vanish_request_leaves_reregistered_data_alone() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("vanish-replay-{}", user_hex);
+        let expected_preferences = UserPreferences {
+            kinds: vec![16],
+            ..Default::default()
+        };
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let event = vanish_event(&user, true);
+        route_event(&state, &event, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first vanish purges the account"
+        );
+
+        // The same key signing up again is a fresh act by the owner: its data
+        // must survive every replay of the older vanish within the claim's
+        // lifetime.
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        preferences::set_user_preferences(&pool, &user_hex, &expected_preferences)
+            .await
+            .unwrap();
+        route_event(&state, &event, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a claimed vanish must not purge a re-registered account"
+        );
+        assert_eq!(
+            preferences::get_user_preferences(
+                &pool,
+                &user_hex,
+                &crate::config::DefaultPreferences { kinds: vec![1, 7] }
+            )
+            .await
+            .unwrap(),
+            expected_preferences,
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        preferences::delete_user_preferences(&pool, &user_hex)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_distinct_stale_vanish_leaves_reregistered_data_alone() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("vanish-stale-{}", user_hex);
+        let expected_preferences = UserPreferences {
+            kinds: vec![16],
+            ..Default::default()
+        };
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+        let first = vanish_event_created_at(&user, true, Timestamp::from(now - 200));
+        route_event(&state, &first, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first vanish purges the account"
+        );
+
+        // The same key signing up again — through the real registration
+        // path, so the test fails if a restore ever retires the deletion
+        // record — then a *different* vanish event published before the
+        // re-registration but fetched only now: no dedup claim names it, so
+        // only the never-cleared deletion record can tell it apart from a
+        // real second deletion.
+        let restored_at = Timestamp::now().as_secs() + 5;
+        let re_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(restored_at),
+        );
+        route_event(
+            &state,
+            &re_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a registration published after the deletion restores the account"
+        );
+        preferences::set_user_preferences(&pool, &user_hex, &expected_preferences)
+            .await
+            .unwrap();
+        let stale = vanish_event_created_at(&user, true, Timestamp::from(now - 100));
+        assert_ne!(
+            stale.id, first.id,
+            "the regression needs a distinct event id"
+        );
+        route_event(&state, &stale, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a vanish older than the recorded deletion must not purge a re-registered account"
+        );
+        assert_eq!(
+            preferences::get_user_preferences(
+                &pool,
+                &user_hex,
+                &crate::config::DefaultPreferences { kinds: vec![1, 7] }
+            )
+            .await
+            .unwrap(),
+            expected_preferences,
+        );
+
+        // A genuinely newer vanish is a real second deletion and must purge.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a vanish newer than the recorded deletion purges the re-registered account"
+        );
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "the second purge removes the re-registered preferences"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replayed_bell_lists_cannot_rebuild_a_deleted_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let creator = Keys::generate();
+        let other = Keys::generate();
+        let now = Timestamp::now().as_secs();
+
+        // The durable deletion record a completed purge leaves behind.
+        let mut conn = pool.get().await.unwrap();
+        let _: String = redis::cmd("SET")
+            .arg(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .arg(now)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+
+        // The deleted account's own pre-deletion list: exactly what the
+        // startup replay refetches from relay history.
+        let own_list =
+            notify_list_event_at(&user, &[creator.public_key()], Timestamp::from(now - 100));
+        route_event(
+            &state,
+            &own_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("notify_subs:{user_hex}")).await,
+            "a list published before the deletion must not rebuild the deleted account's bells"
+        );
+
+        // Another user's list naming the deleted account as a creator: the
+        // creator filter keeps the account out of every watchers set.
+        let naming_list =
+            notify_list_event_at(&other, &[user.public_key()], Timestamp::from(now - 50));
+        route_event(
+            &state,
+            &naming_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("notify_watchers:{user_hex}")).await,
+            "no replay may recreate the deleted account's own watcher set"
+        );
+        let mut conn = pool.get().await.unwrap();
+        let names_deleted_creator: i64 = redis::cmd("SISMEMBER")
+            .arg(format!("notify_subs:{}", other.public_key().to_hex()))
+            .arg(&user_hex)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            names_deleted_creator, 0,
+            "a deleted creator is dropped from the forward set, so a later list re-adds it as a normal addition once it returns"
+        );
+
+        // A list published after the recorded deletion can only come from the
+        // signer being alive again: it applies, and the deletion record
+        // deliberately stays so the account's replayed history stays dropped.
+        let restored_list =
+            notify_list_event_at(&user, &[creator.public_key()], Timestamp::from(now + 100));
+        route_event(
+            &state,
+            &restored_list,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            key_exists(&pool, &format!("notify_subs:{user_hex}")).await,
+            "a post-deletion list restores the account's bells"
+        );
+        assert!(
+            key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
+            "the deletion record stays after a restore, guarding the account's replayed history"
+        );
+
+        redis_store::remove_notify_subscriptions(&pool, &user.public_key(), u64::MAX)
+            .await
+            .unwrap();
+        redis_store::remove_notify_subscriptions(&pool, &other.public_key(), u64::MAX)
+            .await
+            .unwrap();
+    }
+
+    /// A delayed or replayed control event published *before* the deletion but
+    /// processed *after* the purge must not rebuild the account: the purge
+    /// removed the state, and the completed vanish's claim suppresses the
+    /// only purge replay, so an ungated write would survive. The write gate
+    /// drops everything published at or before the recorded completion time;
+    /// a write published after it is a live signer's and restores.
+    #[tokio::test]
+    async fn delayed_control_events_cannot_rebuild_a_purged_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("delayed-control-{}", user_hex);
+        let now = Timestamp::now().as_secs();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+
+        // The account registers a device, then deletes the account.
+        let registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 400),
+        );
+        route_event(
+            &state,
+            &registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()]
+        );
+
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now - 300));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the vanish purges the account"
+        );
+
+        // A registration published before the deletion, delivered late.
+        let delayed_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 200),
+        );
+        route_event(
+            &state,
+            &delayed_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a registration published before the deletion must not recreate the token"
+        );
+
+        // A preference snapshot published before the deletion, delivered
+        // late.
+        let delayed_preferences =
+            preference_event_at(&user, &service, vec![7, 16], Timestamp::from(now - 200));
+        route_event(
+            &state,
+            &delayed_preferences,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "a preference update published before the deletion must not recreate preferences"
+        );
+        assert!(
+            !key_exists(&pool, &format!("campaign_consent:{user_hex}")).await,
+            "a delayed preference update must not recreate campaign consent"
+        );
+
+        // A registration published after the deletion can only be signed by
+        // a live signer: it applies, restoring the account — and the
+        // deletion record deliberately stays, so the account's replayed
+        // pre-deletion history keeps being dropped.
+        let re_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now + 50),
+        );
+        route_event(
+            &state,
+            &re_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a registration published after the deletion restores the account"
+        );
+        assert!(
+            key_exists(
+                &pool,
+                &redis_store::account_purge_tombstone_key(&user.public_key())
+            )
+            .await,
+            "the deletion record stays after a restore, guarding the account's replayed history"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+    }
+
+    /// A re-registration that carries no device token — a preference update,
+    /// a Live Activity card, a bell list — still leaves the account with
+    /// state worth purging, so a genuinely newer vanish must not be skipped
+    /// as an empty repeat: the pre-admission probe may only short-circuit an
+    /// account whose probed families are all empty.
+    #[tokio::test]
+    async fn a_second_deletion_after_a_non_token_restore_still_purges() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        let first = vanish_event_created_at(&user, true, Timestamp::from(now - 200));
+        route_event(&state, &first, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        // The account comes back without a device token: a post-deletion
+        // preference snapshot applies and restores it.
+        let restore = preference_event_at(&user, &service, vec![7, 16], Timestamp::from(now + 10));
+        route_event(
+            &state,
+            &restore,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "a post-deletion preference update restores the account"
+        );
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the restored account holds no device tokens"
+        );
+
+        // A genuinely newer vanish must purge the restored state; the
+        // empty-account probe alone may not treat the account as empty.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "a second deletion after a non-token restore must purge the restored state"
+        );
+        assert!(
+            !key_exists(&pool, &format!("campaign_consent:{user_hex}")).await,
+            "the second purge removes the restored consent state"
+        );
+    }
+
+    /// A kind-62 dated into the allowed future skew must not leave the
+    /// deletion record in the future: post-deletion writes published *now*
+    /// are a live signer's restores and must apply, and a genuinely newer
+    /// vanish published inside that window must not be subsumed. The record
+    /// clamps the vanish's instant to the current Redis time.
+    #[tokio::test]
+    async fn a_future_dated_vanish_cannot_leave_the_deletion_record_in_the_future() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let token = format!("future-dated-{}", user.public_key().to_hex());
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let service = Keys::generate();
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // The vanish is dated two hundred seconds into the future — inside
+        // the five-minute skew the handler allows. Taking the gate clamps
+        // the record to the current Redis time instead of trusting the
+        // stamp.
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now + 200));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the future-dated vanish purges"
+        );
+
+        let record_key = redis_store::account_purge_tombstone_key(&user.public_key());
+        let mut conn = pool.get().await.expect("redis connection");
+        let recorded: Option<u64> = redis::cmd("GET")
+            .arg(&record_key)
+            .query_async(&mut *conn)
+            .await
+            .expect("read the deletion record");
+        drop(conn);
+        let recorded = recorded.expect("the purge recorded the deletion");
+        assert!(
+            recorded <= now + 5,
+            "the record must be clamped near the real time, not the vanish's future stamp: {recorded}"
+        );
+
+        // A live signer's restore published now postdates the clamped record
+        // and must apply; an unclamped record would drop it until the clock
+        // caught up with the vanished event's stamp.
+        let re_registration = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now + 10),
+        );
+        route_event(
+            &state,
+            &re_registration,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a post-deletion registration published inside the vanished event's future window must apply"
+        );
+
+        // A genuinely newer vanish in that window — published after the
+        // vanished event's real instant but before its future stamp — must
+        // not be subsumed by the record.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 50));
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a newer vanish inside the first event's future window must still purge"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(record_key)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// A vanish fetched from history after the account re-registered purges
+    /// only what predates the deletion: the purge compares each family's
+    /// stored instant — the registration fence for tokens, the preference
+    /// version, the bell list's stamp — with the vanish's publication
+    /// instant, so the deletion being honored late cannot delete the newer
+    /// restore.
+    #[tokio::test]
+    async fn a_historical_vanish_cannot_delete_a_newer_restore() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("late-vanish-{user_hex}");
+        let service = Keys::generate();
+
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // The account re-registers while the deletion sits unfetched on a
+        // relay — the vanish below was published before this registration,
+        // but the service never saw it.
+        let restore = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 10),
+        );
+        route_event(
+            &state,
+            &restore,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "the restore registration applies before the deletion is ever seen"
+        );
+
+        // The vanish was published forty seconds before the restore but only
+        // now arrives through the historical fetch. Its gate sees no record
+        // and runs the purge — with the vanish's publication instant, so the
+        // registration fence postdating it keeps the restore alive.
+        let historical = vanish_event_created_at(&user, true, Timestamp::from(now - 50));
+        route_event(
+            &state,
+            &historical,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a historical vanish must not delete a registration newer than the deletion"
+        );
+
+        // The record now stands for the historical deletion: its own replays
+        // are subsumed, and pre-deletion writes arriving after it are
+        // dropped by the write scripts.
+        route_event(
+            &state,
+            &historical,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "the historical vanish's replay stays suppressed"
+        );
+        let stale = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": format!("stale-{user_hex}"),
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 60),
+        );
+        route_event(&state, &stale, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "a pre-deletion registration arriving after the historical vanish is dropped"
+        );
+
+        // A genuine second deletion — newer than everything — still purges.
+        let second = vanish_event_created_at(&user, true, Timestamp::from(now + 100));
+        route_event(
+            &state,
+            &second,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a genuinely newer vanish still purges the restore"
+        );
+
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(format!("dedup:{}", historical.id.to_hex()))
+            .del(format!("dedup:{}", second.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// When an account vanishes at `t1`, re-registers a token at `t2 > t1` and
+    /// receives pushes (populating `dedup:*:{recipient}` and coalescing state),
+    /// and the 30-day backfill later processes the `t1` vanish, the post-vanish
+    /// token, `dedup:*:{recipient}` claims, and coalescing state must survive so
+    /// replaying the content events sends 0 duplicate pushes.
+    #[tokio::test]
+    async fn a_late_vanish_backfill_preserves_dedup_and_coalescing_for_restored_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        // The replayed video events below enqueue real fan-out pages into the
+        // queue this lock serializes.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let user = Keys::generate();
+        let author = Keys::generate();
+        let service = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let author_hex = author.public_key().to_hex();
+        let token = format!("restore-dedup-{user_hex}");
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+        settings.service.coalesce_immediate_limit = 0;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+        let t1_vanish = now - 120;
+        let t2_restore = now - 60;
+        let t3_content = now - 30;
+
+        // 1. Account re-registers at t2 > t1 (before the service has seen the t1 vanish).
+        let restore = encrypted_registration_event_at(
+            &user,
+            &service,
+            serde_json::json!({
+                "token": token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(t2_restore),
+        );
+        route_event(
+            &state,
+            &restore,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        choose_delivery(
+            &pool,
+            &user.public_key(),
+            preferences::DeliveryMode::Summarized,
+        )
+        .await;
+
+        // 2. Account receives a kind-34236 video mention (sent via FCM, writing
+        //    per-recipient event and video-coordinate dedup claims) and a kind-7
+        //    like (writing per-recipient dedup + coalescing disposition/group).
+        let video_d_tag = format!("restore-vid-{user_hex}");
+        let video = EventBuilder::new(Kind::from(KIND_VIDEO), "check this out")
+            .tag(Tag::parse(["d", video_d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .custom_created_at(Timestamp::from(t3_content))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "initial video mention push must be delivered"
+        );
+
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::parse(["e", &"e".repeat(64)]).unwrap())
+            .tag(Tag::parse(["a", &format!("34236:{user_hex}:liked-vid")]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .custom_created_at(Timestamp::from(t3_content))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            2,
+            "initial video mention and immediate like pushes must be delivered"
+        );
+
+        let video_event_claim = format!("dedup:{}:{user_hex}", video.id.to_hex());
+        let video_coord_claim =
+            format!("dedup:34236:mention:{author_hex}:{video_d_tag}:{user_hex}");
+        let like_event_claim = format!("dedup:{}:{user_hex}", like.id.to_hex());
+        let like_disp_key = format!("coalesce:disp:{}:{user_hex}", like.id.to_hex());
+        assert!(key_exists(&pool, &video_event_claim).await);
+        assert!(key_exists(&pool, &video_coord_claim).await);
+        assert!(key_exists(&pool, &like_event_claim).await);
+        assert!(key_exists(&pool, &like_disp_key).await);
+
+        // 3. The 30-day backfill processes the historical t1 vanish.
+        let historical_vanish = vanish_event_created_at(&user, true, Timestamp::from(t1_vanish));
+        route_event(
+            &state,
+            &historical_vanish,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // Post-vanish token, dedup claims, and coalescing state must all survive.
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "post-vanish token must survive historical vanish"
+        );
+        assert!(
+            key_exists(&pool, &video_event_claim).await,
+            "per-event recipient dedup claim must survive"
+        );
+        assert!(
+            key_exists(&pool, &video_coord_claim).await,
+            "video-coordinate dedup claim must survive"
+        );
+        assert!(
+            key_exists(&pool, &like_event_claim).await,
+            "like per-event recipient dedup claim must survive"
+        );
+        assert!(
+            key_exists(&pool, &like_disp_key).await,
+            "coalescing disposition must survive"
+        );
+
+        // 4. Replaying the video mention, a NIP-33 edit of the same d-tag, and
+        //    the like must send 0 duplicate pushes.
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        let video_edit = EventBuilder::new(Kind::from(KIND_VIDEO), "edited caption")
+            .tag(Tag::parse(["d", video_d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .custom_created_at(Timestamp::from(now + 10))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(
+            &state,
+            &video_edit,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        route_event(&state, &like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            2,
+            "replaying content or editing the same video d-tag must send 0 duplicate pushes"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &user.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(format!("dedup:{}", historical_vanish.id.to_hex()))
+            .del(format!("dedup:{}", restore.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video_edit.id.to_hex()))
+            .del("new_post_fanout_jobs")
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// After an author vanishes and their `dedup:34236:...:{author}:*` claims
+    /// are deleted, replaying a pre-deletion video (or pre-deletion edit, or
+    /// processing a queued fanout page for a pre-deletion video) must be dropped
+    /// against `account_purge:tombstone:{blake3(author)}` and send 0 pushes.
+    #[tokio::test]
+    async fn pre_deletion_video_replay_is_dropped_after_author_vanishes() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        // A replay that reaches the enqueue step leaves real pages in the
+        // queue this lock serializes.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let author = Keys::generate();
+        let watcher = Keys::generate();
+        let service = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let watcher_hex = watcher.public_key().to_hex();
+        let watcher_token = format!("watcher-tok-{watcher_hex}");
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // Register watcher token.
+        let watcher_reg = encrypted_registration_event_at(
+            &watcher,
+            &service,
+            serde_json::json!({
+                "token": watcher_token,
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(now - 100),
+        );
+        route_event(
+            &state,
+            &watcher_reg,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // Author publishes a video mentioning the watcher before vanishing.
+        let d_tag = format!("vanished-vid-{author_hex}");
+        let video = EventBuilder::new(Kind::from(KIND_VIDEO), "hello")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now - 50))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(mock_sender.get_sent_messages().len(), 1);
+
+        let coord_claim = format!("dedup:34236:mention:{author_hex}:{d_tag}:{watcher_hex}");
+        assert!(key_exists(&pool, &coord_claim).await);
+        assert!(
+            key_exists(
+                &pool,
+                &redis_store::build_author_video_claims_key(&author.public_key())
+            )
+            .await
+        );
+
+        // Author vanishes: purge removes the author's video claims and writes tombstone.
+        let vanish = vanish_event_created_at(&author, true, Timestamp::from(now - 10));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !key_exists(&pool, &coord_claim).await,
+            "author vanish must remove author video-coordinate claims"
+        );
+        assert!(
+            !key_exists(
+                &pool,
+                &redis_store::build_author_video_claims_key(&author.public_key())
+            )
+            .await,
+            "author vanish must remove author_video_claims index"
+        );
+
+        // Replaying the pre-deletion video or a pre-deletion edit must be dropped
+        // by the author tombstone gate, sending 0 pushes even though the dedup
+        // claims were removed.
+        let pre_del_edit = EventBuilder::new(Kind::from(KIND_VIDEO), "pre-del edit")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now - 20))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(
+            &state,
+            &pre_del_edit,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "pre-deletion video edit from vanished author must send 0 pushes"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &watcher.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(
+                &author.public_key(),
+            ))
+            .del(format!("dedup:{}", vanish.id.to_hex()))
+            .del(format!("dedup:{}", watcher_reg.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .del("new_post_fanout_jobs")
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// When an author vanishes at `t1`, restores at `t2 > t1`, and publishes a
+    /// video at `t3 > t2`, a late-fetched `t1` vanish must preserve the author's
+    /// video-coordinate claims so a post-tombstone edit of that `d-tag` cannot
+    /// re-spam recipients.
+    #[tokio::test]
+    async fn restored_author_preserves_video_claims_across_late_vanish() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        // The routed video replays below enqueue real fan-out pages into the
+        // queue this lock serializes.
+        let _fanout_guard = fanout_test_lock().lock().await;
+        let author = Keys::generate();
+        let watcher = Keys::generate();
+        let service = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let watcher_hex = watcher.public_key().to_hex();
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+
+        // Register watcher and restored author (at t2 > t1).
+        for (keys, tok) in [
+            (&watcher, format!("w-tok-{watcher_hex}")),
+            (&author, format!("a-tok-{author_hex}")),
+        ] {
+            let reg = encrypted_registration_event_at(
+                keys,
+                &service,
+                serde_json::json!({
+                    "token": tok,
+                    "timezoneOffsetMinutes": awake_test_offset(),
+                }),
+                Timestamp::from(now - 60),
+            );
+            route_event(&state, &reg, EventContext::Live, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        // Restored author publishes a video at t3 > t2 mentioning watcher.
+        let d_tag = format!("restored-author-vid-{author_hex}");
+        let video = EventBuilder::new(Kind::from(KIND_VIDEO), "v1")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now - 30))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(&state, &video, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(mock_sender.get_sent_messages().len(), 1);
+
+        // Late-fetched t1 vanish arrives.
+        let late_vanish = vanish_event_created_at(&author, true, Timestamp::from(now - 120));
+        route_event(
+            &state,
+            &late_vanish,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let coord_claim = format!("dedup:34236:mention:{author_hex}:{d_tag}:{watcher_hex}");
+        assert!(
+            key_exists(&pool, &coord_claim).await,
+            "restored author's video-coordinate claim must survive late vanish"
+        );
+
+        // Author publishes a post-tombstone edit of the same d-tag: must send 0 duplicates.
+        let post_edit = EventBuilder::new(Kind::from(KIND_VIDEO), "v2 edit")
+            .tag(Tag::parse(["d", d_tag.as_str()]).unwrap())
+            .tag(Tag::public_key(watcher.public_key()))
+            .custom_created_at(Timestamp::from(now + 20))
+            .sign_with_keys(&author)
+            .unwrap();
+        route_event(
+            &state,
+            &post_edit,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "editing an existing d-tag after a late vanish must send 0 duplicate pushes"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &watcher.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(
+                &author.public_key(),
+            ))
+            .del(redis_store::account_purge_vanish_at_key(
+                &author.public_key(),
+            ))
+            .del(format!("dedup:{}", late_vanish.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", video.id.to_hex()))
+            .del(format!("fanout:enqueued:{}", post_edit.id.to_hex()))
+            .del("new_post_fanout_jobs")
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// Durable new-post fan-out pages (`process_fanout_job`) drop pre-deletion
+    /// videos once the author vanishes, but MUST continue delivering post-restore
+    /// videos (`t3 > t1`) even if a historical `t1` vanish completes at `now > t3`.
+    #[tokio::test]
+    async fn fanout_job_drops_pre_deletion_video_but_delivers_post_restore_video_after_late_vanish()
+    {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let author = Keys::generate();
+        let watcher = Keys::generate();
+        let service = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let watcher_hex = watcher.public_key().to_hex();
+
+        let mock_sender = MockFcmSender::new();
+        let mut settings = crate::config::Settings::new().unwrap();
+        settings.service.delivery.min_interval_secs = 0;
+        settings.service.delivery.absence_cap = 100;
+
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock_sender.clone())),
+        );
+        state.crypto_service = Some(CryptoService::new(service.clone()));
+        let now = Timestamp::now().as_secs();
+        let t1_vanish = now - 300;
+        let t2_restore = now - 120;
+        let t3_post_video = now - 30;
+
+        // Register watcher token and have watcher bell the restored author at t2 > t1.
+        let watcher_reg = encrypted_registration_event_at(
+            &watcher,
+            &service,
+            serde_json::json!({
+                "token": format!("fanout-w-{watcher_hex}"),
+                "timezoneOffsetMinutes": awake_test_offset(),
+            }),
+            Timestamp::from(t2_restore),
+        );
+        route_event(
+            &state,
+            &watcher_reg,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(redis_store::replace_notify_subscriptions(
+            &pool,
+            &watcher.public_key(),
+            &[author.public_key()],
+            t2_restore,
+            &EventId::all_zeros(),
+        )
+        .await
+        .unwrap());
+
+        // Historical t1 vanish completes at `now` (tombstone = now, vanish_at = t1).
+        let late_vanish = vanish_event_created_at(&author, true, Timestamp::from(t1_vanish));
+        route_event(
+            &state,
+            &late_vanish,
+            EventContext::Historical,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 1. A queued fan-out page for a PRE-deletion video (created_at <= t1)
+        //    must be discarded by `process_fanout_job` with 0 pushes sent.
+        let pre_video = EventBuilder::new(Kind::from(KIND_VIDEO), "pre-vanish")
+            .tag(Tag::parse(["d", &format!("pre-{author_hex}")]).unwrap())
+            .custom_created_at(Timestamp::from(t1_vanish - 10))
+            .sign_with_keys(&author)
+            .unwrap();
+        let pre_job = serde_json::to_string(&NewPostFanoutJob {
+            event_json: serde_json::to_string(&pre_video).unwrap(),
+            cursor: 0,
+            sender_name: Some("Author".to_string()),
+            attempt: 0,
+            expires_at: now + 3600,
+            series: None,
+        })
+        .unwrap();
+        process_fanout_job(&state, &pre_job, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            0,
+            "pre-deletion fan-out page must be dropped"
+        );
+
+        // 2. A queued fan-out page for a POST-restore video (t1 < t3 <= now)
+        //    must NOT be dropped just because the historical vanish finished at `now`.
+        let post_video = EventBuilder::new(Kind::from(KIND_VIDEO), "post-restore")
+            .tag(Tag::parse(["d", &format!("post-{author_hex}")]).unwrap())
+            .custom_created_at(Timestamp::from(t3_post_video))
+            .sign_with_keys(&author)
+            .unwrap();
+        let post_job = serde_json::to_string(&NewPostFanoutJob {
+            event_json: serde_json::to_string(&post_video).unwrap(),
+            cursor: 0,
+            sender_name: Some("Author".to_string()),
+            attempt: 0,
+            expires_at: now + 3600,
+            series: None,
+        })
+        .unwrap();
+        process_fanout_job(&state, &post_job, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sender.get_sent_messages().len(),
+            1,
+            "post-restore fan-out page published before backfill completion must still deliver"
+        );
+
+        // Cleanup.
+        let _ = crate::account_purge::purge_account(&pool, &watcher.public_key(), u64::MAX).await;
+        let _ = crate::account_purge::purge_account(&pool, &author.public_key(), u64::MAX).await;
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(redis_store::account_purge_tombstone_key(
+                &author.public_key(),
+            ))
+            .del(redis_store::account_purge_vanish_at_key(
+                &author.public_key(),
+            ))
+            .del(format!("dedup:{}", late_vanish.id.to_hex()))
+            .del(format!("dedup:{}", watcher_reg.id.to_hex()))
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// A like arriving after the purge accumulates no delivery state for the
+    /// deleted account: the recipient claim script refuses a recipient with
+    /// a deletion record and no device tokens — inside the same atomic
+    /// script that would take the claim — so neither the per-recipient claim
+    /// nor the coalescing ingest behind it can name the deleted pubkey.
+    #[tokio::test]
+    async fn content_after_the_purge_writes_no_delivery_state_for_the_deleted_account() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("post-purge-like-{user_hex}");
+        let actor = Keys::generate();
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let now = Timestamp::now().as_secs();
+
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let vanish = vanish_event_created_at(&user, true, Timestamp::from(now - 10));
+        route_event(
+            &state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the vanish purged the account"
+        );
+
+        // Someone likes the deleted account's video. The handler would claim
+        // `dedup:{like}:{user}` and ingest a coalescing group before ever
+        // consulting the tokens; the claim script must refuse first.
+        let video_event_id = "d".repeat(64);
+        let address = format!("34236:{user_hex}:their-vine");
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::parse(["e", video_event_id.as_str()]).unwrap())
+            .tag(Tag::parse(["a", address.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .custom_created_at(Timestamp::from(now))
+            .sign_with_keys(&actor)
+            .unwrap();
+        route_event(&state, &like, EventContext::Live, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            !key_exists(&pool, &format!("dedup:{}:{user_hex}", like.id.to_hex())).await,
+            "no per-recipient claim may be written for a deleted account"
+        );
+        assert!(
+            !key_exists(
+                &pool,
+                &format!("coalesce:disp:{}:{user_hex}", like.id.to_hex())
+            )
+            .await,
+            "no coalescing disposition may be written for a deleted account"
+        );
+        let mut conn = pool.get().await.expect("redis connection");
+        let groups: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("coalesce:g:*:{user_hex}*"))
+            .query_async(&mut *conn)
+            .await
+            .expect("coalesce group scan");
+        drop(conn);
+        assert!(
+            groups.is_empty(),
+            "no coalescing group may be created for a deleted account"
+        );
+
+        // The handler drops a tokenless recipient before the claim, so the
+        // routed asserts above cannot tell whether the claim script's own
+        // guard fired; probe the script directly — it is the atomic gate that
+        // closes the mid-delivery race, where the token check above has
+        // already passed and the deletion lands between it and the claim.
+        let outcome =
+            redis_store::try_claim_recipient_event(&pool, &like.id, &user.public_key(), 3600)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            redis_store::RecipientEventClaimOutcome::DeletedAccount,
+            "the claim script itself must refuse a deleted, unre-registered recipient"
+        );
+
+        // The refusal keys off the tokens, not the record alone: once the
+        // account re-registers, claims work again.
+        let restore = EventBuilder::new(Kind::from(3079), "restore")
+            .custom_created_at(Timestamp::from(now + 10))
+            .sign_with_keys(&user)
+            .unwrap();
+        let payload = crate::crypto::TokenPayload {
+            timezone: None,
+            token: token.clone(),
+            direct_message_routing: None,
+            timezone_offset_minutes: Some(awake_test_offset()),
+            campaign_target_types: None,
+            platform: None,
+            install_channel: None,
+            app_version: None,
+        };
+        let outcome = redis_store::apply_device_registration(&pool, &restore, &payload, None, 0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, redis_store::DeviceControlOutcome::Applied { .. }),
+            "the re-registration restores the account"
+        );
+        choose_delivery(
+            &pool,
+            &user.public_key(),
+            preferences::DeliveryMode::Summarized,
+        )
+        .await;
+        // The re-registered account claims again through the same script.
+        let outcome =
+            redis_store::try_claim_recipient_event(&pool, &like.id, &user.public_key(), 3600)
+                .await
+                .unwrap();
+        assert!(
+            matches!(outcome, redis_store::RecipientEventClaimOutcome::Claimed(_)),
+            "a re-registered account claims deliveries again"
+        );
+        if let redis_store::RecipientEventClaimOutcome::Claimed(claim) = outcome {
+            redis_store::release_recipient_event_claim(&pool, &claim)
+                .await
+                .unwrap();
+        }
+        let second_like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::parse(["e", video_event_id.as_str()]).unwrap())
+            .tag(Tag::parse(["a", address.as_str()]).unwrap())
+            .tag(Tag::public_key(user.public_key()))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .custom_created_at(Timestamp::from(now + 20))
+            .sign_with_keys(&actor)
+            .unwrap();
+        route_event(
+            &state,
+            &second_like,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        // The claim is taken and released again once the like is buffered
+        // into its coalescing group — the enduring proof is the ingest
+        // disposition, which for the deleted account above was never
+        // written.
+        assert!(
+            key_exists(
+                &pool,
+                &format!("coalesce:disp:{}:{user_hex}", second_like.id.to_hex())
+            )
+            .await,
+            "a re-registered account accumulates delivery state again"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.expect("redis connection");
+        let group_keys: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("coalesce:*:*:{user_hex}*"))
+            .query_async(&mut *conn)
+            .await
+            .expect("coalesce key scan");
+        let mut cleanup = redis::pipe();
+        cleanup.atomic();
+        cleanup
+            .del(redis_store::account_purge_tombstone_key(&user.public_key()))
+            .del(format!("dedup:{}:{user_hex}", second_like.id.to_hex()))
+            .del(format!(
+                "coalesce:disp:{}:{user_hex}",
+                second_like.id.to_hex()
+            ));
+        for key in group_keys {
+            cleanup.del(key);
+        }
+        let _: redis::RedisResult<i64> = cleanup.query_async(&mut *conn).await;
+    }
+
+    /// The Live Activity route of the same gate: a pre-deletion card
+    /// registration delivered after the purge must not start a new card,
+    /// because the card carries the device's FCM token independently of
+    /// `user_tokens`.
+    #[tokio::test]
+    async fn a_pre_deletion_live_activity_registration_cannot_rebuild_a_purged_card() {
+        let f = LaFixture::new(true).await;
+        // The routed vanish runs the gate, so the shared budget counters
+        // move; every test that touches them holds the same lock.
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let now = Timestamp::now().as_secs();
+        let first_card = random_hex64();
+        let second_card = random_hex64();
+
+        let register = f.la_event(&first_card, "active", now - 400);
+        handle_registration(&f.state, &register).await.unwrap();
+        assert_eq!(
+            f.activity(&first_card)
+                .await
+                .get("state")
+                .map(String::as_str),
+            Some("active"),
+            "the pre-deletion registration starts the card"
+        );
+
+        let vanish = vanish_event_created_at(&f.user, true, Timestamp::from(now - 300));
+        route_event(
+            &f.state,
+            &vanish,
+            EventContext::Live,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // A different post coordinate, so the per-card tombstone cannot be
+        // the guard here; only the write gate fences it.
+        let delayed = f.la_event(&second_card, "active", now - 200);
+        handle_registration(&f.state, &delayed).await.unwrap();
+        assert!(
+            f.activity(&second_card).await.is_empty(),
+            "a card registration published before the deletion must not start a new card"
+        );
+
+        // The same registration published after the deletion restores the
+        // signer's ability to use Live Activities.
+        let re_registration = f.la_event(&second_card, "active", now + 50);
+        handle_registration(&f.state, &re_registration)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.activity(&second_card)
+                .await
+                .get("state")
+                .map(String::as_str),
+            Some("active"),
+            "a card registration published after the deletion applies"
+        );
+        f.assert_device_not_registered().await;
+    }
+
+    /// The write scripts carry the deletion-record check themselves: a write
+    /// whose early gate passed before the purge started — the cross-replica
+    /// race the reviewer's window describes — must still be dropped inside
+    /// the same atomic script that would apply it, or it would land between
+    /// the purge's walk and its completion and survive with no TTL. The
+    /// store entry points are called directly, exactly as the handler calls
+    /// them, with the record seeded to simulate the purge starting mid-write.
+    #[tokio::test]
+    async fn the_device_script_drops_a_registration_that_raced_the_purge() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let token = format!("raced-{user_hex}");
+        let now = Timestamp::now().as_secs();
+
+        // The deletion record appears between the handler's early gate and
+        // the write script: only the script's own check remains.
+        let record_key = redis_store::account_purge_tombstone_key(&user.public_key());
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(&record_key)
+            .arg(now)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let raced = EventBuilder::new(Kind::from(3079), "raced")
+            .custom_created_at(Timestamp::from(now - 30))
+            .sign_with_keys(&user)
+            .unwrap();
+        let payload = crate::crypto::TokenPayload {
+            timezone: None,
+            token: token.clone(),
+            direct_message_routing: None,
+            timezone_offset_minutes: Some(0),
+            campaign_target_types: None,
+            platform: None,
+            install_channel: None,
+            app_version: None,
+        };
+        let outcome = redis_store::apply_device_registration(&pool, &raced, &payload, None, 0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, redis_store::DeviceControlOutcome::DeletedAccount),
+            "the registration script must refuse a write its early gate missed"
+        );
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the raced registration must leave no device state"
+        );
+
+        // The same signer publishing after the recorded instant is alive
+        // again: the script applies it — the restore path.
+        let restored = EventBuilder::new(Kind::from(3079), "restored")
+            .custom_created_at(Timestamp::from(now + 50))
+            .sign_with_keys(&user)
+            .unwrap();
+        let outcome = redis_store::apply_device_registration(&pool, &restored, &payload, None, 0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, redis_store::DeviceControlOutcome::Applied { .. }),
+            "a registration published after the record applies"
+        );
+        assert_eq!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap(),
+            vec![token.clone()],
+            "the post-record registration restores the device"
+        );
+
+        redis_store::remove_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(record_key)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// The preference replacement script carries the same check: a snapshot
+    /// that raced the purge is dropped atomically with the write that would
+    /// apply it, while a post-record snapshot restores the account.
+    #[tokio::test]
+    async fn the_preference_script_drops_a_snapshot_that_raced_the_purge() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let user = Keys::generate();
+        let user_hex = user.public_key().to_hex();
+        let now = Timestamp::now().as_secs();
+
+        let record_key = redis_store::account_purge_tombstone_key(&user.public_key());
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(&record_key)
+            .arg(now)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let raced = EventBuilder::new(Kind::from(3083), "raced")
+            .custom_created_at(Timestamp::from(now - 30))
+            .sign_with_keys(&user)
+            .unwrap();
+        let prefs = crate::preferences::UserPreferences {
+            kinds: vec![7],
+            ..Default::default()
+        };
+        assert!(
+            !crate::preferences::apply_preference_event(
+                &pool,
+                &raced,
+                Some(&prefs),
+                false,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+            .any(),
+            "the preference script must refuse a write its early gate missed"
+        );
+        assert!(
+            !key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "the raced snapshot must leave no preference state"
+        );
+
+        let restored = EventBuilder::new(Kind::from(3083), "restored")
+            .custom_created_at(Timestamp::from(now + 50))
+            .sign_with_keys(&user)
+            .unwrap();
+        assert!(
+            crate::preferences::apply_preference_event(
+                &pool,
+                &restored,
+                Some(&prefs),
+                false,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+            .any(),
+            "a snapshot published after the record applies"
+        );
+        assert!(
+            key_exists(&pool, &format!("user_preferences:{user_hex}")).await,
+            "the post-record snapshot restores the preference state"
+        );
+
+        let mut conn = pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::pipe()
+            .atomic()
+            .del(format!("user_preferences:{user_hex}"))
+            .del(format!("user_preference_version:{user_hex}"))
+            .del(format!("campaign_consent:{user_hex}"))
+            .del(record_key)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    /// The Live Activity upsert script carries the same check: a card whose
+    /// early gate passed before the purge started must not start a card
+    /// state the purge already walked past, while a post-record card applies.
+    #[tokio::test]
+    async fn the_live_activity_script_drops_a_card_that_raced_the_purge() {
+        let f = LaFixture::new(true).await;
+        let now = Timestamp::now().as_secs();
+        let card = random_hex64();
+
+        let record_key = redis_store::account_purge_tombstone_key(&f.user.public_key());
+        let mut conn = f.pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<()> = redis::cmd("SET")
+            .arg(&record_key)
+            .arg(now)
+            .query_async(&mut *conn)
+            .await;
+        drop(conn);
+
+        let raced = f.la_event(&card, "active", now - 30);
+        let activity = la_object(&f.owner(), &card, "active", now);
+        crate::live_activity::registration::handle(
+            &f.state,
+            &raced,
+            &f.fcm,
+            Some(&serde_json::to_value(&activity).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            f.activity(&card).await.is_empty(),
+            "a card that raced the purge must not start card state"
+        );
+
+        let restored = f.la_event(&card, "active", now + 50);
+        crate::live_activity::registration::handle(
+            &f.state,
+            &restored,
+            &f.fcm,
+            Some(&serde_json::to_value(&activity).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.activity(&card).await.get("state").map(String::as_str),
+            Some("active"),
+            "a card published after the record applies"
+        );
+        f.assert_device_not_registered().await;
+
+        let mut conn = f.pool.get().await.expect("redis connection");
+        let _: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(record_key)
+            .query_async(&mut *conn)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_event_loop_routes_a_vanish_request_to_the_purge() {
+        let Some(pool) = test_redis_pool().await else {
+            return;
+        };
+        let _gate_lock = crate::redis_store::PURGE_GATE_TEST_LOCK.lock().await;
+        let user = Keys::generate();
+        let token = format!("vanish-loop-{}", user.public_key().to_hex());
+        add_awake_test_token(&pool, &user.public_key(), &token)
+            .await
+            .unwrap();
+
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        let event = vanish_event(&user, true);
+        let event_id = event.id;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send((Box::new(event), EventContext::Live))
+            .await
+            .expect("send vanish event");
+        drop(tx);
+
+        run(Arc::new(state), rx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            redis_store::get_tokens_for_pubkey(&pool, &user.public_key())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the loop must not claim a vanish before the handler does, or the purge would never run"
+        );
+        assert!(
+            key_exists(&pool, &format!("dedup:{}", event_id.to_hex())).await,
+            "the completed purge is claimed"
+        );
+    }
+
     fn encrypted_registration_event(
         user_keys: &Keys,
         service_keys: &Keys,
         payload: serde_json::Value,
+    ) -> Event {
+        encrypted_registration_event_at(
+            user_keys,
+            service_keys,
+            payload,
+            next_device_control_timestamp(),
+        )
+    }
+
+    /// A registration event with an explicit `created_at`, for tests that
+    /// need a write published before or after a given instant.
+    fn encrypted_registration_event_at(
+        user_keys: &Keys,
+        service_keys: &Keys,
+        payload: serde_json::Value,
+        created_at: Timestamp,
     ) -> Event {
         let payload = payload.to_string();
         let encrypted = nostr_sdk::nips::nip44::encrypt(
@@ -3110,10 +6825,34 @@ mod tests {
         .expect("test token should encrypt");
 
         EventBuilder::new(Kind::from(KIND_REGISTRATION), encrypted)
-            .custom_created_at(next_device_control_timestamp())
+            .custom_created_at(created_at)
             .tag(Tag::public_key(service_keys.public_key()))
             .sign_with_keys(user_keys)
             .expect("test registration should sign")
+    }
+
+    /// A signed, NIP-44-encrypted kind-3083 preference snapshot with an
+    /// explicit `created_at`.
+    fn preference_event_at(
+        user_keys: &Keys,
+        service_keys: &Keys,
+        kinds: Vec<u16>,
+        created_at: Timestamp,
+    ) -> Event {
+        let payload = serde_json::json!({ "kinds": kinds, "campaignsEnabled": false });
+        let ciphertext = nostr_sdk::nips::nip44::encrypt(
+            user_keys.secret_key(),
+            &service_keys.public_key(),
+            payload.to_string(),
+            nostr_sdk::nips::nip44::Version::V2,
+        )
+        .expect("test preferences should encrypt");
+
+        EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), ciphertext)
+            .custom_created_at(created_at)
+            .tag(Tag::public_key(service_keys.public_key()))
+            .sign_with_keys(user_keys)
+            .expect("test preference update should sign")
     }
 
     #[tokio::test]
@@ -3435,7 +7174,12 @@ mod tests {
             .query_async(&mut *conn)
             .await
             .unwrap();
-        assert_eq!(expiry, (now - 60 + 7 * 86400 + 300) as i64);
+        // The fence must outlive the deletion fetch window — a vanish is
+        // fetched over that much longer window and exempt from the replay
+        // horizon — not just the horizon itself.
+        let window_secs = state.settings.service.account_deletion_window_secs();
+        let skew = crate::event_handler::CONTROL_EVENT_FUTURE_SKEW_SECS;
+        assert_eq!(expiry, (now - 60 + window_secs + skew) as i64);
     }
 
     #[tokio::test]
@@ -4551,12 +8295,21 @@ mod tests {
 
     /// Build a `d=notify` list event tagging `creators`.
     fn notify_list_event(author: &Keys, creators: &[PublicKey]) -> Event {
+        notify_list_event_at(author, creators, Timestamp::now())
+    }
+
+    /// Build a `d=notify` list event with an explicit `created_at`, for
+    /// tests that need a list published before or after a given instant.
+    fn notify_list_event_at(author: &Keys, creators: &[PublicKey], created_at: Timestamp) -> Event {
         let mut builder =
             EventBuilder::new(Kind::from(30000), "").tag(Tag::identifier(NOTIFY_LIST_D_TAG));
         for creator in creators {
             builder = builder.tag(Tag::public_key(*creator));
         }
-        builder.sign_with_keys(author).unwrap()
+        builder
+            .custom_created_at(created_at)
+            .sign_with_keys(author)
+            .unwrap()
     }
 
     #[test]
@@ -4631,6 +8384,28 @@ mod tests {
         let event = notify_list_event(&author, &[a, a, a, b]);
 
         assert_eq!(collect_notify_creators(&event, 2), vec![a, b]);
+    }
+
+    /// Build a `d=notify` list event tagging `creators` and `series`, with an
+    /// explicit `created_at`, for tests that need both halves of the list.
+    fn notify_list_event_with_series_at(
+        author: &Keys,
+        creators: &[PublicKey],
+        series: &[String],
+        created_at: Timestamp,
+    ) -> Event {
+        let mut builder =
+            EventBuilder::new(Kind::from(30000), "").tag(Tag::identifier(NOTIFY_LIST_D_TAG));
+        for creator in creators {
+            builder = builder.tag(Tag::public_key(*creator));
+        }
+        for coordinate in series {
+            builder = builder.tag(Tag::custom(TagKind::a(), [coordinate]));
+        }
+        builder
+            .custom_created_at(created_at)
+            .sign_with_keys(author)
+            .unwrap()
     }
 
     #[test]
@@ -5230,6 +9005,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_preference_write_during_replay_keeps_contact_alerts_closed() {
+        let fixture = PreferenceIngress::new().await;
+        let readiness = fixture.state.fcm_client.contact_readiness();
+        let owner = fixture.owner.public_key().to_hex();
+        let preference = fixture.preference(Timestamp::now().as_secs(), true);
+        let version = format!("user_preference_version:{owner}");
+        let mut conn = fixture.state.redis_pool.get().await.unwrap();
+        // Wrong-type version state makes the atomic Redis write fail.
+        let _: () = redis::cmd("LPUSH")
+            .arg(&version)
+            .arg("invalid")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let wait = |generation| {
+            let readiness = readiness.clone();
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    readiness.wait_batch(generation, &cancel),
+                )
+                .await
+                .expect("the replayed event is acknowledged")
+            }
+        };
+
+        let generation = readiness.invalidate();
+        assert!(readiness.begin_batch(generation, 1));
+        fixture
+            .ingest(vec![(
+                preference.clone(),
+                EventContext::PreferenceReplay(generation),
+            )])
+            .await;
+        assert!(
+            !wait(generation).await,
+            "the failed write is acknowledged as failed"
+        );
+        assert!(!readiness.complete(generation));
+        assert!(!readiness.is_ready());
+
+        // Once storage recovers, the same event applies and readiness opens.
+        let _: () = redis::cmd("DEL")
+            .arg(&version)
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(readiness.begin_batch(generation, 1));
+        fixture
+            .ingest(vec![(
+                preference,
+                EventContext::PreferenceReplay(generation),
+            )])
+            .await;
+        assert!(wait(generation).await);
+        assert!(readiness.complete(generation));
+    }
+
+    #[tokio::test]
     async fn direct_message_requires_current_account_consent_and_capable_registration() {
         let pool = test_redis_pool().await.expect("Redis required");
         let user = Keys::generate();
@@ -5260,6 +9096,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5269,7 +9106,10 @@ mod tests {
             preferences::set_user_preferences(
                 &pool,
                 &recipient.to_hex(),
-                &UserPreferences { kinds },
+                &UserPreferences {
+                    kinds,
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -5295,6 +9135,7 @@ mod tests {
             &override_state,
             test_event_id(event),
             &owner,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await
@@ -5389,11 +9230,14 @@ mod tests {
         let payload = serde_json::from_value(serde_json::json!({
             "token": token, "timezoneOffsetMinutes": timezone_offset_minutes, "directMessageRouting": true
         })).unwrap();
-        redis_store::apply_device_registration(pool, &registration, &payload, None).await?;
+        redis_store::apply_device_registration(pool, &registration, &payload, None, 0).await?;
         preferences::set_user_preferences(
             pool,
             &user.public_key().to_hex(),
-            &UserPreferences { kinds: vec![1059] },
+            &UserPreferences {
+                kinds: vec![1059],
+                ..Default::default()
+            },
         )
         .await
     }
@@ -5453,7 +9297,10 @@ mod tests {
             preferences::set_user_preferences(
                 &pool,
                 &owner.to_hex(),
-                &UserPreferences { kinds: vec![7] },
+                &UserPreferences {
+                    kinds: vec![7],
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -5481,9 +9328,10 @@ mod tests {
             register_dm_test_device(&pool, &user, &token, Some(awake_test_offset()))
                 .await
                 .unwrap();
-            let selected = redis_store::direct_message_tokens(&pool, &owner, vec![token.clone()])
-                .await
-                .unwrap();
+            let selected =
+                redis_store::direct_message_tokens(&pool, &owner, vec![token.clone()], None)
+                    .await
+                    .unwrap();
             assert_eq!(selected.as_slice(), std::slice::from_ref(&token));
             if remove {
                 assert!(redis_store::remove_token(&pool, &owner, &token)
@@ -5492,10 +9340,12 @@ mod tests {
             } else {
                 add_awake_test_token(&pool, &owner, &token).await.unwrap();
             }
-            assert!(redis_store::direct_message_tokens(&pool, &owner, selected)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                redis_store::direct_message_tokens(&pool, &owner, selected, None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -5519,12 +9369,24 @@ mod tests {
             FcmClient::new_with_impl(Box::new(mock_sender.clone())),
         );
 
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         let messages = mock_sender.get_sent_messages();
         assert_eq!(messages.len(), 1, "a replay must not send twice");
@@ -5571,6 +9433,7 @@ mod tests {
         )
         .await
         .unwrap();
+        choose_delivery(&pool, &recipient, preferences::DeliveryMode::Summarized).await;
         let session_id = uuid::Uuid::new_v4();
         for (sequence, state) in [
             (1, crate::activity::ActivityState::Foreground),
@@ -5615,6 +9478,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5666,6 +9530,7 @@ mod tests {
                 &state,
                 test_event_id(id),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5726,6 +9591,7 @@ mod tests {
                     .unwrap();
                 }
             }
+            choose_delivery(&pool, &recipient, preferences::DeliveryMode::Summarized).await;
             let mock = MockFcmSender::new();
             let mut state = test_app_state(
                 crate::config::Settings::new().unwrap(),
@@ -5737,6 +9603,7 @@ mod tests {
                 &state,
                 test_event_id(10601),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5767,6 +9634,7 @@ mod tests {
                 &state,
                 test_event_id(10602),
                 &recipient,
+                DirectMessageKind::ModerationNotice,
                 CancellationToken::new(),
             )
             .await
@@ -5776,6 +9644,196 @@ mod tests {
                 1,
                 "eligible DM must resume after {reason}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn instant_direct_messages_reach_quiet_and_timezone_less_devices() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        for reason in ["quiet", "unknown"] {
+            let user = Keys::generate();
+            let recipient = user.public_key();
+            let token = format!("synthetic-dm-instant-{reason}-{}", recipient.to_hex());
+            let offset = (reason == "quiet").then(|| {
+                let hour = (chrono::Utc::now().timestamp().rem_euclid(86400) / 3600) as i32;
+                ((23 - hour + 12).rem_euclid(24) - 12) * 60
+            });
+            register_dm_test_device(&pool, &user, &token, offset)
+                .await
+                .unwrap();
+            choose_delivery(&pool, &recipient, preferences::DeliveryMode::Instant).await;
+            let mock = MockFcmSender::new();
+            let mut state = test_app_state(
+                crate::config::Settings::new().unwrap(),
+                pool.clone(),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            state.settings.service.delivery = Default::default();
+            send_direct_message_notification(
+                &state,
+                test_event_id(10603),
+                &recipient,
+                DirectMessageKind::ModerationNotice,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mock.get_sent_messages().len(),
+                1,
+                "an Instant DM to a {reason} device must go out at once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn instant_likes_and_reposts_are_each_pushed_without_coalescing() {
+        let _guard = crate::coalesce::test_lock().lock().await;
+        let pool = test_redis_pool().await.expect("Redis required");
+        let settings = crate::config::Settings::new().unwrap();
+        let coalesce_immediate_limit = settings.service.coalesce_immediate_limit;
+        let delivery = settings.service.delivery.clone();
+        let author = Keys::generate();
+        let owner = author.public_key();
+        let token = format!("instant-likes-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        state.settings.service.coalesce_immediate_limit = coalesce_immediate_limit;
+        state.settings.service.delivery = delivery;
+        let post = EventBuilder::new(Kind::TextNote, "a post")
+            .sign_with_keys(&author)
+            .unwrap();
+        let mut sent_ids = Vec::new();
+        for kind in [Kind::Reaction, Kind::Reaction, Kind::GenericRepost] {
+            let event = EventBuilder::new(kind, "+")
+                .tag(Tag::event(post.id))
+                .tag(Tag::public_key(owner))
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            sent_ids.push(event.id.to_hex());
+            handle_content_event(&state, &event, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        let sent = mock.get_sent_messages();
+        assert_eq!(sent.len(), 3, "each interaction is pushed as it happens");
+        let types: Vec<_> = sent
+            .iter()
+            .map(|(_, payload)| payload.data.as_ref().unwrap()["type"].as_str())
+            .collect();
+        assert_eq!(types, ["like", "like", "repost"]);
+        assert!(
+            sent.iter()
+                .all(|(_, payload)| payload.collapse_key.is_none()),
+            "instant pushes are not coalesced"
+        );
+        let mut conn = pool.get().await.unwrap();
+        for id in &sent_ids {
+            let disposition: bool = redis::cmd("EXISTS")
+                .arg(format!("coalesce:disp:{id}:{}", owner.to_hex()))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert!(!disposition, "no coalescing state for an instant push");
+        }
+        drop(conn);
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_instant_like_without_a_post_is_never_pushed() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner = Keys::generate().public_key();
+        let token = format!("instant-like-no-post-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        // Zero, the default, drops these likes in either mode.
+        state.settings.service.coalesce_immediate_limit = 2;
+        let event = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::public_key(owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &state,
+            &event,
+            &owner,
+            NotificationType::Like,
+            &LazyEventCopy::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(mock.get_sent_messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_never_looks_up_the_sender() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        for refusal in ["hourly cap", "app in the foreground"] {
+            let owner = Keys::generate().public_key();
+            let token = format!("refused-lookup-{}", owner.to_hex());
+            add_awake_test_token(&pool, &owner, &token).await.unwrap();
+            let mock = MockFcmSender::new();
+            let state = test_app_state(
+                crate::config::Settings::new().unwrap(),
+                pool.clone(),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            // Whether handling one new like looked up the person who sent it.
+            let like = || async {
+                let event = EventBuilder::new(Kind::Reaction, "+")
+                    .tag(Tag::event(test_event_id(10_604)))
+                    .tag(Tag::public_key(owner))
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap();
+                let copy = LazyEventCopy::for_targets(&[]);
+                send_notification_to_user(
+                    &state,
+                    &event,
+                    &owner,
+                    NotificationType::Like,
+                    &copy,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                copy.is_resolved()
+            };
+            let mut allowed = 0;
+            if refusal == "hourly cap" {
+                allowed = state.settings.service.delivery.hourly_cap;
+                for _ in 0..allowed {
+                    assert!(like().await, "a push that goes out names its sender");
+                }
+            } else {
+                crate::activity::record_activity(
+                    &pool,
+                    &owner,
+                    &crate::activity::ActivityUpdate {
+                        session_id: uuid::Uuid::new_v4(),
+                        sequence: 1,
+                        visit: 1,
+                        state: crate::activity::ActivityState::Foreground,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+
+            assert!(!like().await, "{refusal}");
+            assert_eq!(mock.get_sent_messages().len() as u64, allowed, "{refusal}");
         }
     }
 
@@ -5794,7 +9852,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &recipient.to_hex(),
-            &UserPreferences { kinds: vec![7] },
+            &UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -5805,9 +9866,15 @@ mod tests {
             pool.clone(),
             FcmClient::new_with_impl(Box::new(mock_sender.clone())),
         );
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert!(mock_sender.get_sent_messages().is_empty());
         preferences::delete_user_preferences(&pool, &recipient.to_hex())
@@ -5828,7 +9895,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &recipient.to_hex(),
-            &UserPreferences { kinds: vec![1059] },
+            &UserPreferences {
+                kinds: vec![1059],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -5843,6 +9913,7 @@ mod tests {
             &state,
             test_event_id(10_594),
             &recipient,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await
@@ -5879,6 +9950,7 @@ mod tests {
             &state,
             event_id,
             &recipient,
+            DirectMessageKind::ModerationNotice,
             CancellationToken::new(),
         )
         .await;
@@ -5888,9 +9960,15 @@ mod tests {
         ));
 
         mock_sender.clear();
-        send_direct_message_notification(&state, event_id, &recipient, CancellationToken::new())
-            .await
-            .unwrap();
+        send_direct_message_notification(
+            &state,
+            event_id,
+            &recipient,
+            DirectMessageKind::ModerationNotice,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             mock_sender.get_sent_messages().len(),
             1,
@@ -7169,7 +11247,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &watcher.public_key().to_hex(),
-            &UserPreferences { kinds: vec![34236] },
+            &UserPreferences {
+                kinds: vec![34236],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -8104,6 +12185,7 @@ mod tests {
         let owner = Keys::generate().public_key();
         let device = format!("capped-like-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &device).await.unwrap();
+        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
         assert!(crate::notification_delivery::reserve_budget(
             &pool,
             &owner,
@@ -8155,10 +12237,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn targetless_like_cannot_bypass_buffer_from_first_policy() {
-        let Some(pool) = test_redis_pool().await else {
-            return;
-        };
+    async fn targetless_like_is_ignored_in_both_delivery_modes() {
+        let pool = test_redis_pool().await.expect("Redis required");
         let owner = Keys::generate().public_key();
         let device = format!("synthetic-targetless-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &device).await.unwrap();
@@ -8169,21 +12249,20 @@ mod tests {
             FcmClient::new_with_impl(Box::new(mock.clone())),
         );
         state.settings.service.coalesce_immediate_limit = 0;
-        let like = EventBuilder::new(Kind::Reaction, "+")
-            .tag(Tag::public_key(owner))
-            .sign_with_keys(&Keys::generate())
-            .unwrap();
-        send_notification_to_user(
-            &state,
-            &like,
-            &owner,
-            NotificationType::Like,
-            &test_copy(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert!(mock.get_sent_messages().is_empty());
+        for mode in [
+            preferences::DeliveryMode::Instant,
+            preferences::DeliveryMode::Summarized,
+        ] {
+            choose_delivery(&pool, &owner, mode).await;
+            let like = EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::public_key(owner))
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            handle_content_event(&state, &like, CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(mock.get_sent_messages().is_empty(), "{mode:?}");
+        }
         redis_store::remove_token(&pool, &owner, &device)
             .await
             .unwrap();
@@ -8271,6 +12350,7 @@ mod tests {
         let owner = author.public_key();
         let token = format!("coalesce-e2e-{}", owner.to_hex());
         add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
 
         let mock = MockFcmSender::new();
         let state = test_app_state(
@@ -8630,7 +12710,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &subscriber.0.to_hex(),
-            &UserPreferences { kinds: vec![7] },
+            &UserPreferences {
+                kinds: vec![7],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -8762,6 +12845,22 @@ mod tests {
                 .await
                 .expect("claim durable page")
                 .expect("the creator page is queued first");
+        // The queue is shared across the suite; every producer holds the
+        // same lock, so the first claimed page is this event's creator
+        // page. Say so explicitly: a leftover foreign page would otherwise
+        // surface as a confusing token-set mismatch below.
+        let claimed: NewPostFanoutJob =
+            serde_json::from_str(&creator_page).expect("claimed page parses");
+        let claimed_event: Event =
+            serde_json::from_str(&claimed.event_json).expect("claimed event parses");
+        assert_eq!(
+            claimed_event.id, episode.id,
+            "the first claimed page is this episode's creator page"
+        );
+        assert!(
+            claimed.series.is_none(),
+            "the creator page is queued before the series page"
+        );
         process_fanout_job(&state, &creator_page, CancellationToken::new())
             .await
             .expect("process the creator page");
@@ -8838,6 +12937,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_series_pushes_share_the_creators_rate_limit() {
+        assert_second_series_episode_inside_the_creator_window(
+            preferences::DeliveryMode::Summarized,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn instant_delivery_pushes_every_belled_series_episode() {
+        assert_second_series_episode_inside_the_creator_window(preferences::DeliveryMode::Instant)
+            .await;
+    }
+
+    async fn assert_second_series_episode_inside_the_creator_window(
+        mode: preferences::DeliveryMode,
+    ) {
         let Some(pool) = test_redis_pool().await else {
             return;
         };
@@ -8847,6 +12961,7 @@ mod tests {
         let other_series = test_series(&creator, "rate-limited-other-series");
         let subscriber =
             series_test_subscriber(&pool, &[], &[series.clone(), other_series.clone()]).await;
+        choose_delivery(&pool, &subscriber.0, mode).await;
         let mock = MockFcmSender::new();
         let state = series_test_state(&pool, &mock);
 
@@ -8883,15 +12998,24 @@ mod tests {
         let mut conn = pool.get().await.unwrap();
         redis::cmd("DEL")
             .arg(format!("notify_series_watchers:{}", other_series.as_str()))
+            .arg(preferences::build_preferences_key(&subscriber.0.to_hex()))
             .query_async::<()>(&mut *conn)
             .await
             .unwrap();
 
-        assert_eq!(after_first, vec![subscriber.1]);
-        assert_eq!(
-            after_second, after_first,
-            "the window is per creator, so another series of theirs is held back too"
-        );
+        assert_eq!(after_first, vec![subscriber.1.clone()]);
+        if mode == preferences::DeliveryMode::Summarized {
+            assert_eq!(
+                after_second, after_first,
+                "the window is per creator, so another series of theirs is held back too"
+            );
+        } else {
+            assert_eq!(
+                after_second,
+                vec![subscriber.1.clone(), subscriber.1],
+                "an Instant subscriber gets every episode of a belled series"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8925,7 +13049,10 @@ mod tests {
         preferences::set_user_preferences(
             &pool,
             &subscriber.0.to_hex(),
-            &UserPreferences { kinds: vec![34236] },
+            &UserPreferences {
+                kinds: vec![34236],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -9432,5 +13559,2118 @@ mod tests {
             parsed.series, None,
             "a queued page from before is a creator page"
         );
+    }
+    /// Contact direct messages gated by the recipient's push tickets.
+    mod contact_dm {
+        use super::*;
+
+        const SECRET: &str = "synthetic-collapse-secret-0123456789";
+
+        fn ticket(seed: u64) -> String {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&seed.to_be_bytes());
+            bytes[31] = 0x5a;
+            hex::encode(bytes)
+        }
+
+        fn hash_of(ticket: &str) -> String {
+            crate::dm_ticket::PushTicket::parse(ticket)
+                .unwrap()
+                .hash()
+                .encoded()
+        }
+
+        /// Runs `work` with a local metrics recorder and returns the rendering.
+        async fn rendered_metrics<F: std::future::Future<Output = ()>>(work: F) -> String {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            {
+                let _local = metrics::set_default_local_recorder(&recorder);
+                work.await;
+            }
+            handle.run_upkeep();
+            handle.render()
+        }
+
+        fn contact(ticket: &str) -> DirectMessageKind {
+            DirectMessageKind::Contact(crate::dm_ticket::PushTicket::parse(ticket).unwrap())
+        }
+
+        struct Fixture {
+            state: Arc<AppState>,
+            mock: MockFcmSender,
+            user: Keys,
+            service: Keys,
+            device: String,
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                Self::with(|_| {}).await
+            }
+
+            async fn with(configure: impl FnOnce(&mut crate::config::DmSettings)) -> Self {
+                let pool = test_redis_pool().await.expect("Redis required");
+                let user = Keys::generate();
+                let service = Keys::generate();
+                let device = format!("synthetic-contact-{}", user.public_key().to_hex());
+                register_dm_test_device(&pool, &user, &device, Some(awake_test_offset()))
+                    .await
+                    .unwrap();
+                let mock = MockFcmSender::new();
+                let mut settings = crate::config::Settings::new().unwrap();
+                settings.dm = crate::config::DmSettings {
+                    contact_enabled: true,
+                    collapse_secret: Some(SECRET.to_string()),
+                    ..Default::default()
+                };
+                settings.server.internal_api_token = Some("internal-token".to_string());
+                configure(&mut settings.dm);
+                let mut state = test_app_state(
+                    settings,
+                    pool,
+                    FcmClient::new_with_impl(Box::new(mock.clone())),
+                );
+                state.service_keys = Some(service.clone());
+                state.crypto_service = Some(CryptoService::new(service.clone()));
+                Self {
+                    state: Arc::new(state),
+                    mock,
+                    user,
+                    service,
+                    device,
+                }
+            }
+
+            fn owner(&self) -> PublicKey {
+                self.user.public_key()
+            }
+
+            fn preference_event(&self, payload: serde_json::Value) -> Event {
+                self.preference_event_at(payload, next_device_control_timestamp())
+            }
+
+            fn preference_event_at(&self, payload: serde_json::Value, at: Timestamp) -> Event {
+                let ciphertext = nostr_sdk::nips::nip44::encrypt(
+                    self.user.secret_key(),
+                    &self.service.public_key(),
+                    payload.to_string(),
+                    nostr_sdk::nips::nip44::Version::V2,
+                )
+                .unwrap();
+                EventBuilder::new(Kind::from(KIND_PREFERENCES_UPDATE), ciphertext)
+                    .custom_created_at(at)
+                    .tag(Tag::public_key(self.service.public_key()))
+                    .sign_with_keys(&self.user)
+                    .unwrap()
+            }
+
+            async fn publish(&self, kinds: Vec<u16>, hashes: Vec<String>, revoked: Vec<String>) {
+                let event = self.preference_event(serde_json::json!({
+                    "kinds": kinds,
+                    "dmTicketHashes": hashes,
+                    "dmTicketRevokedHashes": revoked,
+                }));
+                handle_preferences_update(&self.state, &event)
+                    .await
+                    .unwrap();
+            }
+
+            /// Apply a raw preference payload as a newer snapshot.
+            async fn apply(&self, payload: serde_json::Value) {
+                let event = self.preference_event(payload);
+                handle_preferences_update(&self.state, &event)
+                    .await
+                    .unwrap();
+            }
+
+            async fn apply_event(&self, event: &Event) {
+                handle_preferences_update(&self.state, event).await.unwrap();
+            }
+
+            fn window_key(&self, ticket: &str) -> String {
+                let pseudonym = crate::dm_ticket::collapse_id(
+                    SECRET.as_bytes(),
+                    &self.owner(),
+                    &crate::dm_ticket::PushTicket::parse(ticket).unwrap().hash(),
+                );
+                format!(
+                    "delivery_contact_window:{}:{pseudonym}",
+                    self.owner().to_hex()
+                )
+            }
+
+            /// Feed events through the real handler loop, as relays deliver them.
+            async fn ingest(&self, events: Vec<(Event, EventContext)>) {
+                let (tx, rx) = tokio::sync::mpsc::channel(events.len());
+                for (event, context) in events {
+                    tx.send((Box::new(event), context)).await.unwrap();
+                }
+                drop(tx);
+                run(self.state.clone(), rx, CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+
+            /// Every Redis key naming the owner, sorted.
+            async fn owner_keys(&self) -> Vec<String> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let mut keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!("*{}*", self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            }
+
+            async fn work_generation_keys(&self) -> usize {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!(
+                        "notification_work_generation:{}:*",
+                        self.owner().to_hex()
+                    ))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                keys.len()
+            }
+
+            async fn stored_kinds(&self) -> Vec<u16> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let stored: String = redis::cmd("GET")
+                    .arg(preferences::build_preferences_key(&self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                serde_json::from_str::<UserPreferences>(&stored)
+                    .unwrap()
+                    .kinds
+            }
+
+            async fn preference_version(&self) -> Option<String> {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                redis::cmd("GET")
+                    .arg(format!("user_preference_version:{}", self.owner().to_hex()))
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap()
+            }
+
+            async fn register(&self, tickets: &[&str]) {
+                self.publish(
+                    vec![1059],
+                    tickets.iter().map(|ticket| hash_of(ticket)).collect(),
+                    Vec::new(),
+                )
+                .await;
+            }
+
+            async fn send(&self, seed: u64, kind: DirectMessageKind) -> Result<()> {
+                send_direct_message_notification(
+                    &self.state,
+                    test_event_id(seed),
+                    &self.owner(),
+                    kind,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+
+            async fn redis_count(&self, command: &str, key: String) -> u64 {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                redis::cmd(command)
+                    .arg(key)
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap()
+            }
+
+            /// Fill the recipient's contact budget with `count` other wraps.
+            async fn seed_contact_budget(&self, count: u64) {
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let (now, _): (u64, u64) =
+                    redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+                for seed in 0..count {
+                    redis::cmd("ZADD")
+                        .arg(format!("delivery_contact_budget:{}", self.owner().to_hex()))
+                        .arg(now)
+                        .arg(format!("event:seeded-{seed}"))
+                        .query_async::<()>(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            /// Move a wrap's contact reservation `secs` into the past, and
+            /// return the reservation's age afterwards.
+            async fn age_contact_reservation(&self, seed: u64, secs: u64) -> u64 {
+                let key = format!("delivery_contact_budget:{}", self.owner().to_hex());
+                let member = format!("event:{}", test_event_id(seed));
+                let mut conn = self.state.redis_pool.get().await.unwrap();
+                let (now, _): (u64, u64) =
+                    redis::cmd("TIME").query_async(&mut *conn).await.unwrap();
+                if secs > 0 {
+                    let _: () = redis::cmd("ZADD")
+                        .arg(&key)
+                        .arg("XX")
+                        .arg(now - secs)
+                        .arg(&member)
+                        .query_async(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+                let score: f64 = redis::cmd("ZSCORE")
+                    .arg(&key)
+                    .arg(&member)
+                    .query_async(&mut *conn)
+                    .await
+                    .unwrap();
+                now.saturating_sub(score as u64)
+            }
+
+            async fn contact_budget(&self) -> u64 {
+                self.redis_count(
+                    "ZCARD",
+                    format!("delivery_contact_budget:{}", self.owner().to_hex()),
+                )
+                .await
+            }
+
+            async fn claimed(&self, seed: u64) -> bool {
+                self.redis_count(
+                    "EXISTS",
+                    format!("dedup:{}:{}", test_event_id(seed), self.owner().to_hex()),
+                )
+                .await
+                    == 1
+            }
+        }
+
+        #[tokio::test]
+        async fn registered_ticket_delivers_one_push() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_001, contact(&first)).await.unwrap();
+            fixture.send(20_001, contact(&first)).await.unwrap();
+
+            let messages = fixture.mock.get_sent_messages();
+            assert_eq!(
+                messages.len(),
+                1,
+                "a replay of the same wrap must not resend"
+            );
+            assert_eq!(messages[0].0, fixture.device);
+            let payload = &messages[0].1;
+            let data = payload.data.as_ref().unwrap();
+            assert_eq!(data["type"], "directMessage");
+            assert_eq!(data["title"], "New message");
+            assert_eq!(data["body"], "You have a new message");
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &fixture.owner(),
+                &crate::dm_ticket::PushTicket::parse(&first).unwrap().hash(),
+            );
+            assert_eq!(payload.collapse_key.as_deref(), Some(pseudonym.as_str()));
+            assert_ne!(
+                payload.collapse_key.as_deref(),
+                Some(hash_of(&first).as_str())
+            );
+            assert_eq!(fixture.contact_budget().await, 1);
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "ZCARD",
+                        format!("delivery_dm_budget:{}", fixture.owner().to_hex())
+                    )
+                    .await,
+                0,
+                "contact pushes must not spend the moderation budget"
+            );
+        }
+
+        #[tokio::test]
+        async fn unknown_ticket_delivers_nothing() {
+            let fixture = Fixture::new().await;
+            fixture.register(&[&ticket(1)]).await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_011, contact(&ticket(2))).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_ticket_rejected"} 1"#),
+                "{rendered}"
+            );
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(
+                !fixture.claimed(20_011).await,
+                "no claim for a refused ticket"
+            );
+            assert_eq!(
+                fixture.contact_budget().await,
+                0,
+                "no budget for a refused ticket"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_revoked_ticket_never_delivers_even_when_still_listed_as_active() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .publish(vec![1059], vec![hash_of(&first)], vec![hash_of(&first)])
+                .await;
+
+            fixture.send(20_021, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_hashes_key(&fixture.owner().to_hex())
+                    )
+                    .await,
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn a_newer_snapshot_without_a_ticket_revokes_it_and_an_older_replay_cannot_restore_it(
+        ) {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let older = fixture.preference_event(serde_json::json!({
+                "kinds": [1059],
+                "dmTicketHashes": [hash_of(&first)],
+            }));
+            handle_preferences_update(&fixture.state, &older)
+                .await
+                .unwrap();
+            fixture.publish(vec![1059], Vec::new(), Vec::new()).await;
+            handle_preferences_update(&fixture.state, &older)
+                .await
+                .unwrap();
+
+            fixture.send(20_031, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_far_future_snapshot_still_revokes_but_changes_nothing_else() {
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first]).await;
+            let revoked_stamp = || async {
+                let mut conn = fixture.state.redis_pool.get().await.unwrap();
+                redis::cmd("GET")
+                    .arg(format!(
+                        "dm_ticket_revoked_hashes_version:{}",
+                        fixture.owner().to_hex()
+                    ))
+                    .query_async::<Option<String>>(&mut *conn)
+                    .await
+                    .unwrap()
+            };
+            let stamp_before = revoked_stamp().await;
+            assert!(
+                stamp_before.is_some(),
+                "registration carries a revoked list"
+            );
+            // A device clock running an hour fast.
+            let ahead = Timestamp::from(Timestamp::now().as_secs() + 3_600);
+            let event = fixture.preference_event_at(
+                serde_json::json!({
+                    "kinds": [7],
+                    "dmTicketHashes": [hash_of(&second)],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }),
+                ahead,
+            );
+            fixture.apply_event(&event).await;
+            assert_eq!(
+                revoked_stamp().await,
+                stamp_before,
+                "the far-future stamp does not advance the revoked-list metadata"
+            );
+
+            let allowed = |ticket: &str| {
+                let hash = hash_of(ticket);
+                let pool = fixture.state.redis_pool.clone();
+                let owner = fixture.owner();
+                async move {
+                    redis_store::contact_ticket_allowed(&pool, &owner, &hash)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(!allowed(&first).await, "the revocation applies");
+            assert!(!allowed(&second).await, "the active list is ignored");
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059],
+                "the kind list is ignored"
+            );
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_preserves_choices_and_their_version() {
+            for campaigns_enabled in [false, true] {
+                let fixture = Fixture::new().await;
+                let first = ticket(1);
+                fixture
+                    .apply(serde_json::json!({
+                        "kinds": [7],
+                        "campaignsEnabled": campaigns_enabled,
+                    }))
+                    .await;
+                let before = fixture.preference_version().await.unwrap();
+
+                fixture
+                    .apply(serde_json::json!({
+                        "dmTicketHashes": [hash_of(&first)],
+                        "dmTicketRevokedHashes": [],
+                        "campaignsEnabled": !campaigns_enabled,
+                    }))
+                    .await;
+
+                assert!(redis_store::contact_ticket_allowed(
+                    &fixture.state.redis_pool,
+                    &fixture.owner(),
+                    &hash_of(&first),
+                )
+                .await
+                .unwrap());
+                assert_eq!(fixture.stored_kinds().await, vec![7]);
+                assert_eq!(
+                    preferences::campaign_consent_enabled(
+                        &fixture.state.redis_pool,
+                        &fixture.owner().to_hex(),
+                    )
+                    .await
+                    .unwrap(),
+                    campaigns_enabled,
+                );
+                assert_eq!(
+                    fixture.preference_version().await.as_deref(),
+                    Some(before.as_str())
+                );
+                fixture.send(20_160, contact(&first)).await.unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_does_not_create_preferences_or_consent() {
+            let fixture = Fixture::new().await;
+            let owner = fixture.owner().to_hex();
+            preferences::delete_user_preferences(&fixture.state.redis_pool, &owner)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", preferences::build_preferences_key(&owner))
+                    .await,
+                0,
+            );
+            let first = ticket(1);
+            fixture
+                .apply(serde_json::json!({
+                    "dmTicketHashes": [hash_of(&first)],
+                    "campaignsEnabled": true,
+                }))
+                .await;
+
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+            assert_eq!(fixture.preference_version().await, None);
+            for key in [
+                preferences::build_preferences_key(&fixture.owner().to_hex()),
+                format!("campaign_consent:{}", fixture.owner().to_hex()),
+            ] {
+                assert_eq!(fixture.redis_count("EXISTS", key).await, 0);
+            }
+            fixture.send(20_161, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_update_does_not_fence_a_delayed_opt_out() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let now = Timestamp::now().as_secs();
+            let initial = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "campaignsEnabled": true }),
+                Timestamp::from(now - 2),
+            );
+            fixture.apply_event(&initial).await;
+            let opt_out = fixture
+                .preference_event_at(serde_json::json!({ "kinds": [] }), Timestamp::from(now - 1));
+            let registration = fixture.preference_event_at(
+                serde_json::json!({ "dmTicketHashes": [hash_of(&first)] }),
+                Timestamp::from(now + 100),
+            );
+            fixture.apply_event(&registration).await;
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+
+            fixture.apply_event(&opt_out).await;
+
+            assert!(fixture.stored_kinds().await.is_empty());
+            assert!(!preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+            fixture.send(20_162, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ticket_only_revocation_keeps_the_other_registered_ticket() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .apply(serde_json::json!({
+                    "dmTicketRevokedHashes": [hash_of(&revoked)],
+                }))
+                .await;
+
+            fixture.send(20_163, contact(&revoked)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(20_164, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn ticket_only_clear_fences_an_older_registration_and_keeps_consent() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "campaignsEnabled": true,
+                    "dmTicketHashes": [hash_of(&first)],
+                }))
+                .await;
+            let before = fixture.preference_version().await.unwrap();
+            let older = fixture.preference_event(serde_json::json!({
+                "dmTicketHashes": [hash_of(&first)],
+            }));
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": [] }))
+                .await;
+            fixture.apply_event(&older).await;
+
+            assert!(!redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&first),
+            )
+            .await
+            .unwrap());
+            assert_eq!(fixture.stored_kinds().await, vec![1059]);
+            assert!(preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                fixture.preference_version().await.as_deref(),
+                Some(before.as_str())
+            );
+        }
+
+        #[tokio::test]
+        async fn full_kind_update_still_defaults_omitted_campaign_consent_to_false() {
+            let fixture = Fixture::new().await;
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "campaignsEnabled": true,
+                }))
+                .await;
+            fixture.apply(serde_json::json!({ "kinds": [] })).await;
+
+            assert!(fixture.stored_kinds().await.is_empty());
+            assert!(!preferences::campaign_consent_enabled(
+                &fixture.state.redis_pool,
+                &fixture.owner().to_hex(),
+            )
+            .await
+            .unwrap());
+        }
+
+        #[tokio::test]
+        async fn the_delivery_mode_travels_with_the_kind_list() {
+            let fixture = Fixture::new().await;
+            let owner = fixture.owner().to_hex();
+            let mode = || preferences::get_delivery_mode(&fixture.state.redis_pool, &owner);
+
+            // No choice stored yet: Instant.
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Instant);
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [7],
+                    "deliveryMode": "summarized",
+                }))
+                .await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Summarized);
+
+            // A snapshot without the kind list leaves the choice alone.
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": [] }))
+                .await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Summarized);
+
+            // A kind list without a mode, or with an unknown or non-string
+            // one, is Instant, and the rest of the snapshot still applies.
+            for unknown in [
+                serde_json::json!({ "kinds": [7, 16] }),
+                serde_json::json!({ "kinds": [7, 16], "deliveryMode": "hourly" }),
+                serde_json::json!({ "kinds": [7, 16], "deliveryMode": 3 }),
+            ] {
+                fixture
+                    .apply(serde_json::json!({
+                        "kinds": [7],
+                        "deliveryMode": "summarized",
+                    }))
+                    .await;
+                fixture.apply(unknown.clone()).await;
+                assert_eq!(
+                    mode().await.unwrap(),
+                    preferences::DeliveryMode::Instant,
+                    "{unknown}"
+                );
+                assert_eq!(fixture.stored_kinds().await, vec![7, 16], "{unknown}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_same_event_again_fills_in_a_mode_an_older_version_dropped() {
+            let fixture = Fixture::new().await;
+            let pool = &fixture.state.redis_pool;
+            let owner = fixture.owner().to_hex();
+            let mode = || preferences::get_delivery_mode(pool, &owner);
+            let choice = fixture.preference_event(
+                serde_json::json!({ "kinds": [7], "deliveryMode": "summarized" }),
+            );
+            fixture.apply_event(&choice).await;
+            // During a deploy, an older version stores the same live event and
+            // stamp without the mode.
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(preferences::build_preferences_key(&owner))
+                .arg(r#"{"kinds":[7]}"#)
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Instant);
+
+            fixture.apply_event(&choice).await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Summarized);
+
+            // A later choice still wins over this event arriving again.
+            fixture.apply(serde_json::json!({ "kinds": [7] })).await;
+            fixture.apply_event(&choice).await;
+            assert_eq!(mode().await.unwrap(), preferences::DeliveryMode::Instant);
+        }
+
+        #[tokio::test]
+        async fn the_same_event_again_writes_nothing_when_nothing_is_missing() {
+            let fixture = Fixture::new().await;
+            let pool = &fixture.state.redis_pool;
+            let choice = fixture.preference_event(
+                serde_json::json!({ "kinds": [7], "deliveryMode": "summarized" }),
+            );
+            let prefs = preferences::UserPreferences {
+                kinds: vec![7],
+                delivery_mode: preferences::DeliveryMode::Summarized,
+            };
+            let apply = || {
+                preferences::apply_preference_event(pool, &choice, Some(&prefs), false, None, None)
+            };
+            assert!(apply().await.unwrap().preferences);
+            // Every start replays the last week of choices: one already stored
+            // whole is not written or reported again.
+            assert!(!apply().await.unwrap().preferences);
+        }
+
+        fn revocations(range: std::ops::Range<u64>) -> Vec<String> {
+            range.map(|seed| hash_of(&ticket(seed))).collect()
+        }
+
+        #[tokio::test]
+        async fn late_revocations_are_merged_without_replacing_newer_active_or_preference_state() {
+            for newest_first in [false, true] {
+                let fixture = Fixture::new().await;
+                let (kept, revoked) = (ticket(1), ticket(2));
+                fixture.register(&[&kept, &revoked]).await;
+                let older = fixture.preference_event(serde_json::json!({
+                    "kinds": [], "dmTicketHashes": [],
+                    "dmTicketRevokedHashes": [hash_of(&revoked)],
+                }));
+                let newer = fixture.preference_event(serde_json::json!({
+                    "kinds": [7, 1059],
+                    "dmTicketHashes": [hash_of(&kept), hash_of(&revoked)],
+                    "dmTicketRevokedHashes": [],
+                }));
+                let events = if newest_first {
+                    [&newer, &older]
+                } else {
+                    [&older, &newer]
+                };
+                for event in events {
+                    fixture.apply_event(event).await;
+                }
+                assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+                assert_eq!(
+                    fixture
+                        .redis_count(
+                            "SCARD",
+                            format!("dm_ticket_hashes:{}", fixture.owner().to_hex())
+                        )
+                        .await,
+                    1
+                );
+                fixture.send(30_001, contact(&revoked)).await.unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty());
+                fixture.send(30_002, contact(&kept)).await.unwrap();
+                assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn concurrent_revocations_keep_every_hash_and_remove_stored_active_members() {
+            let fixture = Fixture::new().await;
+            let tickets: Vec<String> = (0..32).map(ticket).collect();
+            fixture
+                .register(&tickets.iter().map(String::as_str).collect::<Vec<_>>())
+                .await;
+            let events: Vec<Event> = tickets
+                .iter()
+                .map(|value| {
+                    fixture.preference_event(serde_json::json!({
+                        "dmTicketRevokedHashes": [hash_of(value)],
+                    }))
+                })
+                .collect();
+            futures::future::join_all(events.iter().map(|event| fixture.apply_event(event))).await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                32
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_hashes:{owner}"))
+                    .await,
+                0
+            );
+            fixture.send(30_003, contact(&tickets[0])).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn malformed_or_empty_lists_keep_prior_revocations_and_merge_valid_entries() {
+            let fixture = Fixture::new().await;
+            let (kept, first, second) = (ticket(1), ticket(2), ticket(3));
+            fixture.register(&[&kept, &first, &second]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&first)] }))
+                .await;
+            fixture.apply(serde_json::json!({ "dmTicketRevokedHashes": ["invalid", 42, hash_of(&second)] })).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [] }))
+                .await;
+            fixture.send(30_004, contact(&first)).await.unwrap();
+            fixture.send(30_005, contact(&second)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(30_006, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn retained_revocations_are_filtered_before_the_active_registration_cap() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            let revoked = revocations(1_000..3_399);
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revoked }))
+                .await;
+            let mut active = revocations(1_000..3_399);
+            active.push(hash_of(&kept));
+            fixture
+                .apply(serde_json::json!({ "dmTicketHashes": active }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        format!("dm_ticket_hashes:{}", fixture.owner().to_hex())
+                    )
+                    .await,
+                1
+            );
+            fixture.send(30_007, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn mobile_wire_projection_preserves_revocations_and_exact_saturation() {
+            // Compact canonical mobile contract: 2000 issued tickets, then
+            // revocation-first projection into a combined 2400-entry publish cap.
+            let mut generated = serde_json::Map::new();
+            for count in [401u64, 2399, 2400, 2401] {
+                let revoked = count.min(2400);
+                let active = if revoked >= 2400 {
+                    0
+                } else {
+                    2000.min(2400 - revoked)
+                };
+                generated.insert(count.to_string(), serde_json::json!({
+                    "dmTicketHashes": (0..active).map(|seed| hash_of(&ticket(seed))).collect::<Vec<_>>(),
+                    "dmTicketRevokedHashes": (2000..2000 + revoked).map(|seed| hash_of(&ticket(seed))).collect::<Vec<_>>(),
+                }));
+            }
+            let generated = serde_json::Value::Object(generated);
+            // Local cross-language verification can consume the actual Dart
+            // projection without committing a large redundant fixture to CI.
+            let wire = match std::env::var("DM_TICKET_MOBILE_WIRE_FIXTURE") {
+                Ok(path) => {
+                    let wire: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    assert_eq!(wire, generated);
+                    wire
+                }
+                Err(_) => generated,
+            };
+            for count in [401u64, 2399, 2400, 2401] {
+                let fixture = Fixture::new().await;
+                let (kept, revoked) = (ticket(0), ticket(2400));
+                fixture.register(&[&kept, &revoked]).await;
+                fixture.apply(wire[count.to_string()].clone()).await;
+                // Newer stale device snapshots cannot restore the formerly
+                // omitted 401st revocation or reset a saturated account.
+                fixture
+                    .apply(serde_json::json!({
+                        "dmTicketHashes": [hash_of(&revoked), hash_of(&kept)],
+                        "dmTicketRevokedHashes": [],
+                    }))
+                    .await;
+                fixture
+                    .send(40_000 + count, contact(&revoked))
+                    .await
+                    .unwrap();
+                assert!(fixture.mock.get_sent_messages().is_empty(), "{count}");
+                fixture.send(50_000 + count, contact(&kept)).await.unwrap();
+                assert_eq!(
+                    fixture.mock.get_sent_messages().len(),
+                    usize::from(count < 2400),
+                    "{count}"
+                );
+                let owner = fixture.owner().to_hex();
+                assert_eq!(
+                    fixture
+                        .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                        .await,
+                    count.min(2400)
+                );
+                assert_eq!(
+                    fixture
+                        .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                        .await,
+                    u64::from(count >= 2400)
+                );
+                assert_eq!(fixture.stored_kinds().await, vec![1059]);
+            }
+        }
+
+        #[tokio::test]
+        async fn exactly_2400_unique_revocations_stop_only_contact_alerts_without_expiry_or_reset()
+        {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(1_000..3_399) }))
+                .await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2399
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                0
+            );
+            assert!(redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            fixture.apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&ticket(1_000)), "invalid", null] })).await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2399
+            );
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": [hash_of(&ticket(3_399))] }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let ttls: (i64, i64) = redis::pipe()
+                .cmd("TTL")
+                .arg(format!("dm_ticket_revoked_hashes:{owner}"))
+                .cmd("TTL")
+                .arg(format!("dm_ticket_limit_reached:{owner}"))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(ttls, (-1, -1));
+            drop(conn);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [7, 1059], "campaignsEnabled": true,
+                    "dmTicketHashes": [hash_of(&kept)], "dmTicketRevokedHashes": [],
+                }))
+                .await;
+            assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+            assert!(
+                preferences::campaign_consent_enabled(&fixture.state.redis_pool, &owner)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            fixture.send(30_008, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(fixture.contact_budget().await, 0);
+            fixture
+                .send(30_009, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn concurrent_threshold_updates_never_store_more_than_2400_revocations() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let events: Vec<Event> = (0..9)
+                .map(|batch| {
+                    fixture.preference_event(serde_json::json!({
+                        "dmTicketRevokedHashes": revocations(batch * 300..(batch + 1) * 300),
+                    }))
+                })
+                .collect();
+            futures::future::join_all(events.iter().map(|event| fixture.apply_event(event))).await;
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1
+            );
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(10_000..12_400) }))
+                .await;
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", format!("dm_ticket_revoked_hashes:{owner}"))
+                    .await,
+                2400
+            );
+            fixture.send(30_010, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn legacy_full_revocation_sets_are_denied_before_a_new_preference_write() {
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let owner = fixture.owner().to_hex();
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            redis::cmd("SADD")
+                .arg(format!("dm_ticket_revoked_hashes:{owner}"))
+                .arg(revocations(0..2_400))
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(!redis_store::contact_ticket_allowed(
+                &fixture.state.redis_pool,
+                &fixture.owner(),
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                fixture
+                    .redis_count("EXISTS", format!("dm_ticket_limit_reached:{owner}"))
+                    .await,
+                1,
+            );
+            fixture.send(30_011, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn persistent_contact_limit_is_checked_at_every_contact_decision_boundary() {
+            use crate::notification_delivery::{
+                reserve_contact_message, validate_contact_reservation, ContactDecision,
+                ContactLimits,
+            };
+            let fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            let owner = fixture.owner();
+            let pool = &fixture.state.redis_pool;
+            let limits = ContactLimits {
+                hourly_cap: 60,
+                window_secs: 30,
+            };
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &owner,
+                &crate::dm_ticket::PushTicket::parse(&kept).unwrap().hash(),
+            );
+            let identity = format!("event:{}", test_event_id(30_012));
+            assert_eq!(
+                reserve_contact_message(pool, &owner, &identity, &pseudonym, None, limits)
+                    .await
+                    .unwrap(),
+                ContactDecision::Allowed
+            );
+            assert!(validate_contact_reservation(
+                pool,
+                &owner,
+                &identity,
+                &pseudonym,
+                None,
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            let mut conn = pool.get().await.unwrap();
+            redis::cmd("SET")
+                .arg(format!("dm_ticket_limit_reached:{}", owner.to_hex()))
+                .arg(1)
+                .query_async::<()>(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(
+                !redis_store::contact_ticket_allowed(pool, &owner, &hash_of(&kept))
+                    .await
+                    .unwrap()
+            );
+            assert!(redis_store::direct_message_tokens(
+                pool,
+                &owner,
+                vec![fixture.device.clone()],
+                Some(&hash_of(&kept))
+            )
+            .await
+            .unwrap()
+            .is_empty());
+            assert_eq!(
+                redis_store::direct_message_tokens(
+                    pool,
+                    &owner,
+                    vec![fixture.device.clone()],
+                    None
+                )
+                .await
+                .unwrap(),
+                vec![fixture.device.clone()]
+            );
+            assert!(!validate_contact_reservation(
+                pool,
+                &owner,
+                &identity,
+                &pseudonym,
+                None,
+                &hash_of(&kept)
+            )
+            .await
+            .unwrap());
+            assert_ne!(
+                reserve_contact_message(
+                    pool,
+                    &owner,
+                    "event:another",
+                    "another-window",
+                    None,
+                    limits
+                )
+                .await
+                .unwrap(),
+                ContactDecision::Allowed
+            );
+            assert_eq!(fixture.contact_budget().await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_new_service_instance_keeps_the_contact_limit() {
+            let mut fixture = Fixture::new().await;
+            let kept = ticket(999_999);
+            fixture.register(&[&kept]).await;
+            fixture
+                .apply(serde_json::json!({ "dmTicketRevokedHashes": revocations(0..2_400) }))
+                .await;
+            let mock = MockFcmSender::new();
+            let mut state = test_app_state(
+                fixture.state.settings.clone(),
+                test_redis_pool().await.expect("Redis required"),
+                FcmClient::new_with_impl(Box::new(mock.clone())),
+            );
+            state.service_keys = Some(fixture.service.clone());
+            state.crypto_service = Some(CryptoService::new(fixture.service.clone()));
+            fixture.state = Arc::new(state);
+            fixture.mock = mock;
+            fixture.apply(serde_json::json!({ "dmTicketHashes": [hash_of(&kept)], "dmTicketRevokedHashes": [] })).await;
+            fixture.send(30_013, contact(&kept)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture
+                .send(30_014, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn old_preference_revocations_are_applied_through_real_ingress() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .apply(serde_json::json!({ "kinds": [7, 1059] }))
+                .await;
+            let old = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [], "dmTicketRevokedHashes": [hash_of(&revoked)] }),
+                Timestamp::from(Timestamp::now().as_secs() - 30 * 86400),
+            );
+            fixture.ingest(vec![(old, EventContext::Historical)]).await;
+            assert_eq!(fixture.stored_kinds().await, vec![7, 1059]);
+            fixture.send(30_015, contact(&revoked)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            fixture.send(30_016, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_likes_toggle_without_ticket_keys_keeps_a_registered_ticket_deliverable() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059, 7] }))
+                .await;
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059, 7],
+                "the newer snapshot must have been applied"
+            );
+
+            fixture.send(20_032, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_explicit_empty_hash_list_clears_the_registration() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059], "dmTicketHashes": [] }))
+                .await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_033, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_ticket_rejected"} 1"#),
+                "{rendered}"
+            );
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_newer_device_snapshot_preserves_registered_revocations() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture.register(&[&kept, &revoked]).await;
+            fixture
+                .publish(vec![1059], vec![hash_of(&kept)], vec![hash_of(&revoked)])
+                .await;
+
+            fixture
+                .publish(
+                    vec![1059, 7],
+                    vec![hash_of(&kept), hash_of(&revoked)],
+                    Vec::new(),
+                )
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_150, contact(&revoked)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "a newer device snapshot must preserve registered revocations"
+            );
+            assert!(!fixture.claimed(20_150).await);
+            assert_eq!(fixture.contact_budget().await, 0);
+            fixture.send(20_151, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_omitted_revoked_key_keeps_prior_tombstones() {
+            let fixture = Fixture::new().await;
+            let (kept, revoked) = (ticket(1), ticket(2));
+            fixture
+                .publish(vec![1059], vec![hash_of(&kept)], vec![hash_of(&revoked)])
+                .await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059, 7],
+                    "dmTicketHashes": [hash_of(&kept), hash_of(&revoked)],
+                }))
+                .await;
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+
+            fixture.send(20_034, contact(&revoked)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "a stored tombstone must veto a re-listed hash"
+            );
+            fixture.send(20_035, contact(&kept)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_revocation_without_a_hash_list_vetoes_the_stored_registration() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+
+            fixture.send(20_036, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_newer_keyless_snapshot_cannot_swallow_an_older_tombstone() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let tombstone = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketRevokedHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&tombstone).await;
+
+            assert_eq!(
+                fixture.stored_kinds().await,
+                vec![1059, 7],
+                "the older snapshot must lose on the kind list"
+            );
+            fixture.send(20_037, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ingress_keeps_an_older_tombstone_behind_a_newer_keyless_snapshot() {
+            use EventContext::{Historical, Live};
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let tombstone = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketRevokedHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture
+                .ingest(vec![(keyless, Live), (tombstone, Historical)])
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_048, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_same_second_keyless_snapshot_with_a_lower_id_cannot_swallow_a_tombstone() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            let at = next_device_control_timestamp();
+            // NIP-44 nonces make every event id random; retry until the keyless
+            // snapshot wins the same-second tie on the kind list.
+            let (keyless, tombstone) = loop {
+                let keyless =
+                    fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), at);
+                let tombstone = fixture.preference_event_at(
+                    serde_json::json!({
+                        "kinds": [1059],
+                        "dmTicketRevokedHashes": [hash_of(&first)],
+                    }),
+                    at,
+                );
+                if keyless.id.to_hex() < tombstone.id.to_hex() {
+                    break (keyless, tombstone);
+                }
+            };
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&tombstone).await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_038, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_tombstone_followed_by_a_keyless_snapshot_still_vetoes() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+            fixture
+                .apply(serde_json::json!({ "kinds": [1059, 7] }))
+                .await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_039, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_older_keyed_replay_cannot_restore_a_revoked_ticket() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let older = fixture.preference_event(serde_json::json!({
+                "kinds": [1059],
+                "dmTicketHashes": [hash_of(&first)],
+                "dmTicketRevokedHashes": [],
+            }));
+            fixture.apply_event(&older).await;
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketHashes": [],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+
+            fixture.apply_event(&older).await;
+
+            let owner = fixture.owner().to_hex();
+            assert_eq!(
+                fixture
+                    .redis_count("SCARD", preferences::build_dm_ticket_hashes_key(&owner))
+                    .await,
+                0,
+                "the cleared list stays cleared"
+            );
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_revoked_hashes_key(&owner)
+                    )
+                    .await,
+                1,
+                "the tombstone stays"
+            );
+            fixture.send(20_040, contact(&first)).await.unwrap();
+            assert!(fixture.mock.get_sent_messages().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_keyed_list_older_than_a_keyless_snapshot_still_applies() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            let (at, later) = (
+                next_device_control_timestamp(),
+                next_device_control_timestamp(),
+            );
+            let keyed = fixture.preference_event_at(
+                serde_json::json!({ "kinds": [1059], "dmTicketHashes": [hash_of(&first)] }),
+                at,
+            );
+            let keyless =
+                fixture.preference_event_at(serde_json::json!({ "kinds": [1059, 7] }), later);
+
+            fixture.apply_event(&keyless).await;
+            fixture.apply_event(&keyed).await;
+
+            assert_eq!(fixture.stored_kinds().await, vec![1059, 7]);
+            fixture.send(20_043, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_made_up_ticket_leaves_no_work_generation() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let before = fixture.owner_keys().await;
+            fixture.send(20_044, contact(&ticket(2))).await.unwrap();
+            assert_eq!(fixture.owner_keys().await, before, "no key was written");
+            assert_eq!(fixture.work_generation_keys().await, 0);
+
+            fixture.send(20_045, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.work_generation_keys().await,
+                1,
+                "a registered ticket does record its work generation"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_replay_of_a_delivered_wrap_does_not_reopen_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.send(20_049, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let removed: u64 = redis::cmd("DEL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(removed, 1);
+
+            fixture.send(20_049, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the replay is stopped by its claim"
+            );
+            fixture.send(20_050, contact(&first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                2,
+                "a new wrap after the window lapsed still delivers"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owners_retry_after_its_window_expired_holds_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_046, contact(&first)).await.is_err());
+            // The owner's window lapses before it retries.
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let removed: u64 = redis::cmd("DEL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(removed, 1, "the failed attempt opened the window");
+            fixture.mock.clear();
+
+            fixture.send(20_046, contact(&first)).await.unwrap();
+            fixture.send(20_047, contact(&first)).await.unwrap();
+
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "another wrap must not push again within 30 s of the retry"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owners_retry_inside_its_window_restarts_the_window() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_201, contact(&first)).await.is_err());
+            // The retry arrives near the end of the failed attempt's window.
+            let mut conn = fixture.state.redis_pool.get().await.unwrap();
+            let _: () = redis::cmd("EXPIRE")
+                .arg(fixture.window_key(&first))
+                .arg(2)
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            fixture.mock.clear();
+
+            fixture.send(20_201, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let ttl: i64 = redis::cmd("TTL")
+                .arg(fixture.window_key(&first))
+                .query_async(&mut *conn)
+                .await
+                .unwrap();
+            assert!(
+                ttl > 2,
+                "the retry's push restarts the 30 s window, ttl {ttl}"
+            );
+        }
+
+        #[tokio::test]
+        async fn two_messages_within_30_s_from_one_ticket_deliver_one_push() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            fixture.send(20_041, contact(&first)).await.unwrap();
+            fixture.send(20_042, contact(&first)).await.unwrap();
+
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            assert_eq!(
+                fixture.contact_budget().await,
+                1,
+                "the coalesced wrap is not charged"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_owning_wrap_retries_after_a_confirmed_transient_failure_without_a_second_budget_slot(
+        ) {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            // The failing wrap takes the last slot of the hour, so a retry that
+            // were charged again would be capped.
+            fixture.seed_contact_budget(59).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+
+            let failed = fixture.send(20_051, contact(&first)).await;
+            assert!(matches!(
+                failed,
+                Err(crate::error::ServiceError::RetryableDelivery(_))
+            ));
+            assert!(
+                !fixture.claimed(20_051).await,
+                "a confirmed failure releases the claim"
+            );
+            assert_eq!(fixture.contact_budget().await, 60);
+
+            fixture.mock.clear();
+            fixture.send(20_052, contact(&first)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "another wrap on the same ticket is coalesced"
+            );
+
+            fixture.send(20_051, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            assert_eq!(
+                fixture.contact_budget().await,
+                60,
+                "the retry resumes the decision without recharging"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_moved_into_a_full_hour_is_capped() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_211, contact(&first)).await.is_err());
+            // The failed reservation is 90 minutes old, and the current hour
+            // already holds the cap.
+            fixture.age_contact_reservation(20_211, 5_400).await;
+            fixture.seed_contact_budget(60).await;
+            fixture.mock.clear();
+
+            fixture.send(20_211, contact(&first)).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "the retry would be the 61st contact push this hour"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_counts_in_the_hour_it_is_sent() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+            fixture.mock.set_error_for_token(
+                &fixture.device,
+                FcmError::RetryableInternal(Duration::from_secs(1)),
+            );
+            assert!(fixture.send(20_212, contact(&first)).await.is_err());
+            fixture.age_contact_reservation(20_212, 3_000).await;
+            fixture.mock.clear();
+
+            fixture.send(20_212, contact(&first)).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+            let age = fixture.age_contact_reservation(20_212, 0).await;
+            assert!(age < 60, "the retried push is counted from now, age {age}");
+            assert_eq!(
+                fixture.contact_budget().await,
+                1,
+                "and is not charged twice"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_ticket_change_after_the_reservation_stops_the_push() {
+            use crate::notification_delivery::{
+                reserve_contact_message, validate_contact_reservation, ContactDecision,
+                ContactLimits,
+            };
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first, &second]).await;
+            let pool = &fixture.state.redis_pool;
+            let owner = fixture.owner();
+            let limits = ContactLimits {
+                hourly_cap: 60,
+                window_secs: 30,
+            };
+            let reserve = |seed: u64, ticket: &str| {
+                let pseudonym = crate::dm_ticket::collapse_id(
+                    SECRET.as_bytes(),
+                    &owner,
+                    &crate::dm_ticket::PushTicket::parse(ticket).unwrap().hash(),
+                );
+                let identity = format!("event:{}", test_event_id(seed));
+                async move {
+                    let decision =
+                        reserve_contact_message(pool, &owner, &identity, &pseudonym, None, limits)
+                            .await
+                            .unwrap();
+                    assert_eq!(decision, ContactDecision::Allowed);
+                    (identity, pseudonym)
+                }
+            };
+            let validate = |(identity, pseudonym): &(String, String), ticket: &str| {
+                let hash = hash_of(ticket);
+                let (identity, pseudonym) = (identity.clone(), pseudonym.clone());
+                async move {
+                    validate_contact_reservation(pool, &owner, &identity, &pseudonym, None, &hash)
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let first_reservation = reserve(20_221, &first).await;
+            let second_reservation = reserve(20_222, &second).await;
+            assert!(validate(&first_reservation, &first).await);
+            assert!(validate(&second_reservation, &second).await);
+
+            // A tombstone vetoes the still-registered first ticket, and a new
+            // list drops the second ticket's registration.
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketRevokedHashes": [hash_of(&first)],
+                }))
+                .await;
+            assert!(!validate(&first_reservation, &first).await);
+            fixture
+                .apply(serde_json::json!({
+                    "kinds": [1059],
+                    "dmTicketHashes": [hash_of(&first)],
+                }))
+                .await;
+            assert!(!validate(&second_reservation, &second).await);
+        }
+
+        #[tokio::test]
+        async fn two_tickets_within_30_s_deliver_two_pushes() {
+            let fixture = Fixture::new().await;
+            let (first, second) = (ticket(1), ticket(2));
+            fixture.register(&[&first, &second]).await;
+
+            fixture.send(20_061, contact(&first)).await.unwrap();
+            fixture.send(20_062, contact(&second)).await.unwrap();
+
+            let messages = fixture.mock.get_sent_messages();
+            assert_eq!(messages.len(), 2);
+            assert_ne!(messages[0].1.collapse_key, messages[1].1.collapse_key);
+        }
+
+        #[tokio::test]
+        async fn sixty_first_contact_push_in_an_hour_is_capped() {
+            let fixture = Fixture::new().await;
+            let (sixtieth, sixty_first) = (ticket(1), ticket(2));
+            fixture.register(&[&sixtieth, &sixty_first]).await;
+            fixture.seed_contact_budget(59).await;
+
+            fixture.send(20_071, contact(&sixtieth)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the 60th delivers"
+            );
+            fixture.send(20_072, contact(&sixty_first)).await.unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the 61st is capped"
+            );
+            assert_eq!(fixture.contact_budget().await, 60);
+
+            fixture
+                .send(20_073, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                2,
+                "a moderation notice keeps its own guardrail"
+            );
+        }
+
+        #[tokio::test]
+        async fn switch_off_delivers_nothing() {
+            let fixture = Fixture::with(|dm| dm.contact_enabled = false).await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_081, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_delivery_policy_total{outcome="dm_contact_disabled"} 1"#),
+                "{rendered}"
+            );
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(!fixture.claimed(20_081).await);
+            fixture
+                .send(20_082, DirectMessageKind::ModerationNotice)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.mock.get_sent_messages().len(),
+                1,
+                "the switch leaves moderation notices alone"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unset_collapse_secret_delivers_nothing() {
+            let fixture = Fixture::with(|dm| dm.collapse_secret = None).await;
+            let first = ticket(1);
+            fixture.register(&[&first]).await;
+
+            let rendered = rendered_metrics(async {
+                fixture.send(20_091, contact(&first)).await.unwrap();
+            })
+            .await;
+            assert!(
+                rendered
+                    .contains(r#"push_delivery_policy_total{outcome="dm_contact_unconfigured"} 1"#),
+                "{rendered}"
+            );
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert!(!fixture.claimed(20_091).await);
+        }
+
+        #[tokio::test]
+        async fn recipient_with_1059_disabled_receives_nothing() {
+            let fixture = Fixture::new().await;
+            let first = ticket(1);
+            fixture
+                .publish(vec![7], vec![hash_of(&first)], Vec::new())
+                .await;
+
+            fixture.send(20_101, contact(&first)).await.unwrap();
+
+            assert!(fixture.mock.get_sent_messages().is_empty());
+            assert_eq!(fixture.contact_budget().await, 0);
+        }
+
+        #[tokio::test]
+        async fn hashes_2001_keep_2000_in_the_registered_set() {
+            let fixture = Fixture::new().await;
+            let tickets: Vec<String> = (0..2001).map(ticket).collect();
+            let rendered = rendered_metrics(async {
+                fixture
+                    .publish(
+                        vec![1059],
+                        tickets
+                            .iter()
+                            .map(|ticket| hash_of(ticket))
+                            .chain(["malformed".to_string()])
+                            .collect(),
+                        Vec::new(),
+                    )
+                    .await;
+            })
+            .await;
+            assert!(
+                rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="overflow"} 1"#),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(r#"push_dm_ticket_hashes_dropped_total{reason="invalid"} 1"#),
+                "{rendered}"
+            );
+            assert_eq!(
+                fixture
+                    .redis_count(
+                        "SCARD",
+                        preferences::build_dm_ticket_hashes_key(&fixture.owner().to_hex())
+                    )
+                    .await,
+                2000
+            );
+
+            fixture.send(20_111, contact(&tickets[2000])).await.unwrap();
+            assert!(
+                fixture.mock.get_sent_messages().is_empty(),
+                "the overflow entry is dropped"
+            );
+            fixture.send(20_112, contact(&tickets[1999])).await.unwrap();
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+        }
+
+        #[derive(Clone, Default)]
+        struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn no_ticket_or_hash_in_captured_logs() {
+            use tower::ServiceExt;
+
+            // With exactly one registered dispatcher, tracing-core computes a
+            // new callsite's interest from whichever thread hits it first. A
+            // parallel test thread has no subscriber, so the callsite would be
+            // cached as disabled here too. A second live dispatcher makes
+            // tracing combine the interest of every registered dispatcher.
+            let _second_dispatcher =
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let logs = CapturedLogs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let fixture = Fixture::new().await;
+            let (registered, unknown, revoked) = (ticket(1), ticket(2), ticket(3));
+            fixture
+                .publish(
+                    vec![1059],
+                    vec![hash_of(&registered), hash_of(&revoked), "malformed".into()],
+                    vec![hash_of(&revoked)],
+                )
+                .await;
+            // A malformed hash list must not be quoted by the parse-error log.
+            handle_preferences_update(
+                &fixture.state,
+                &fixture.preference_event(serde_json::json!({
+                    "kinds": "not-a-list",
+                    "dmTicketHashes": hash_of(&unknown),
+                })),
+            )
+            .await
+            .unwrap();
+
+            for payload in [
+                serde_json::json!({ "kinds": registered }),
+                serde_json::json!({ "kinds": [1059], "campaignsEnabled": hash_of(&unknown) }),
+            ] {
+                fixture.apply(payload).await;
+            }
+
+            let router = crate::server::router(crate::server::ServerState::new(
+                fixture.state.clone(),
+                Arc::new(crate::health::TaskHealth::new()),
+                metrics_exporter_prometheus::PrometheusBuilder::new()
+                    .build_recorder()
+                    .handle(),
+                CancellationToken::new(),
+            ));
+            let mut statuses = Vec::new();
+            for (seed, message_type, ticket) in [
+                (20_121, "direct_message", Some(registered.clone())),
+                (20_122, "direct_message", Some(registered.clone())),
+                (20_123, "direct_message", Some(unknown.clone())),
+                (20_124, "direct_message", Some(revoked.clone())),
+                (20_125, "direct_message", Some(registered.to_uppercase())),
+                (20_126, "moderation_notice", Some(registered.clone())),
+            ] {
+                let mut body = serde_json::json!({
+                    "eventId": test_event_id(seed).to_hex(),
+                    "recipientPubkey": fixture.owner().to_hex(),
+                    "messageType": message_type,
+                });
+                if let Some(ticket) = ticket {
+                    body["ticket"] = ticket.into();
+                }
+                let response = router
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/internal/v1/direct-message")
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .header(axum::http::header::AUTHORIZATION, "Bearer internal-token")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert!(!body.to_lowercase().contains(&registered), "{body}");
+                statuses.push(status);
+            }
+            assert_eq!(statuses, [204, 204, 204, 204, 400, 400]);
+            assert_eq!(fixture.mock.get_sent_messages().len(), 1);
+
+            let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                captured.contains("Processing trusted direct-message push request"),
+                "the capture must see the delivery path"
+            );
+            let pseudonym = crate::dm_ticket::collapse_id(
+                SECRET.as_bytes(),
+                &fixture.owner(),
+                &crate::dm_ticket::PushTicket::parse(&registered)
+                    .unwrap()
+                    .hash(),
+            );
+            let lowered = captured.to_lowercase();
+            for ticket in [&registered, &unknown, &revoked] {
+                assert!(
+                    !lowered.contains(&ticket[..16]),
+                    "a ticket reached the logs"
+                );
+                let hash = hash_of(ticket);
+                assert!(
+                    !captured.contains(&hash[..12]),
+                    "a ticket hash reached the logs"
+                );
+            }
+            assert!(
+                !captured.contains(&pseudonym[..12]),
+                "the pseudonym reached the logs"
+            );
+        }
     }
 }

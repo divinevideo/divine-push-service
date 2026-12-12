@@ -43,6 +43,8 @@ Preference category `1` controls comment and mention delivery for these supporte
 
 New-post notifications are the one type not anchored to a `p` tag on the trigger event. Recipients come from the subscriber's own NIP-51 list (kind 30000, `d=notify`): its `p` tags subscribe to a creator, and its `a` tags, a Divine extension, subscribe to a series and are read when a video names that series as the one it is an episode of. The service resolves both from Redis reverse indexes rather than from the video, and a subscriber reached through both gets one push. They are rate-limited to one push per (subscriber, creator) per hour, and fan-out is paged and delivered with bounded concurrency so one popular creator cannot force one unbounded Redis read or sequential delivery loop. The in-app feed is not throttled. See [the protocol doc](docs/nip-xx-push-notifications.md) for the list shape.
 
+Nothing a muted or blocked person does sends a push to the person who muted them. The service reads the public `p` tags of each user's NIP-51 mute list (kind 10000), where Divine's apps publish both. Moderation notices, report outcomes and campaigns are not affected. See [the developer guide](docs/developer-guide.md#muted-and-blocked-people).
+
 Divine video comments are NIP-22 `kind:1111` and notify both the root video author and the direct parent author (deduplicated when they coincide). Follow notifications are not handled by this service, so it does not subscribe to kind 3 contact lists.
 
 Each FCM message carries a stable `data` payload with routing and presentation fields. Routing to the correct video uses the authoritative addressable coordinate from the triggering event, never a coordinate synthesized from the recipient's pubkey. The full payload contract is documented in the [developer guide](docs/developer-guide.md#fcm-payload-format).
@@ -216,11 +218,16 @@ Any setting can be overridden with the `NOSTR_PUSH__` prefix and `__` as the nes
 | `NOSTR_PUSH__NOSTR__RELAY_URL` | No | Nostr relay to subscribe to |
 | `NOSTR_PUSH__NOSTR__EVENT_SILENCE_TIMEOUT_SECS` | No | Quiet period before the listener resubscribes, and the window after any resubscribe before it fails health (default `300`) |
 | `NOSTR_PUSH__SERVER__INTERNAL_API_TOKEN` | No | Shared bearer token that enables authenticated internal push requests |
+| `NOSTR_PUSH__SERVER__RELAY_NOTIFY_TOKEN` | No | Bearer token for the relay, accepted on the direct-message hook only for `messageType: direct_message`. Must differ from the internal token and have no surrounding whitespace, or the service refuses to start |
 | `NOSTR_PUSH__CAMPAIGN_DELIVERY__ENABLED` | No | Turns campaign delivery collection on (default `false`) |
 | `NOSTR_PUSH__CAMPAIGN_DELIVERY__API_BASE_URL` | No | Base URL of the campaign tool's delivery API. Must be a credential-free HTTPS origin: no path, query, userinfo, or fragment. |
 | `NOSTR_PUSH__CAMPAIGN_DELIVERY__ACCESS_CLIENT_ID` | No | Cloudflare Access service token client id |
 | `NOSTR_PUSH__CAMPAIGN_DELIVERY__ACCESS_CLIENT_SECRET` | No | Cloudflare Access service token secret |
 | `NOSTR_PUSH__CAMPAIGN_DELIVERY__ALLOW_UNVERIFIED_CONSENT` | No | Staff/internal-test bridge that bypasses the kind-3083 consent and timezone checks (default `false`). Normal delivery requires an explicit `campaignsEnabled` opt-in and a valid device UTC offset. |
+| `NOSTR_PUSH__DM__CONTACT_ENABLED` | No | Turns on DM alerts from contacts holding the recipient's push ticket (`direct_message` on the internal hook; default `false`) |
+| `NOSTR_PUSH__DM__COLLAPSE_SECRET` | No | HMAC key for contact-message collapse ids. Contact alerts are refused while it is unset; when set it must be at least 32 bytes, or the service refuses to start |
+| `NOSTR_PUSH__DM__CONTACT_HOURLY_CAP` | No | Contact DM alerts per recipient per rolling hour (default `60`) |
+| `NOSTR_PUSH__DM__CONTACT_WINDOW_SECS` | No | One alert decision per recipient and ticket within this many seconds (default `30`, at most `86400`) |
 | `APP_ENV` | No | Selects the config file (default `development`) |
 | `RUST_LOG` | No | Log level (default `info`) |
 
@@ -235,7 +242,9 @@ The service authenticates to FCM per the app's `firebase` config:
 
 Production images are built and published by the `Build, Test & Push` GitHub Actions workflow (`.github/workflows/publish-and-release.yml`):
 
-- On every push to `main`, the workflow runs tests, builds a single Docker image, and pushes it to the POC and Staging Google Artifact Registry environments using Workload Identity federation.
+- On a push to `main`, the workflow runs tests, builds a single Docker image, and pushes it to the POC, Staging, and Production Google Artifact Registry repositories using Workload Identity federation. It deploys only POC and Staging. Publishing to the Production registry makes the tag running in Staging available for a later promotion; it does not deploy Production.
+- Each run builds its own image, and the short commit tag is rewritten on every publish. A version tag on a commit that `main` already published replaces that tag's image in all three registries with the release build of the same source.
+- If the Production registry push fails in a run that publishes there, the run stops before the deploy dispatch. The image is already in the POC and Staging registries by then, but that run deploys it nowhere.
 - Pushes to a `v*` tag additionally publish and deploy to Production as an intentional automatic promotion.
 - A manual workflow dispatch publishes and deploys to POC and Staging by default. Selecting `include_production` additionally publishes and deploys to Production as an intentional automatic promotion.
 - After publishing, the workflow dispatches an `image-deploy` event to `divinevideo/divine-iac-coreconfig`, which creates and automatically merges the deployment PR before checking the ArgoCD sync. Production payloads use `auto_promote: true`; they are not labeled as emergency hotfixes.
