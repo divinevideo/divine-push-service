@@ -1888,6 +1888,7 @@ impl DeliveryTrigger<'_> {
 pub enum DirectMessageKind {
     ModerationNotice,
     ReportOutcome,
+    CreatorRecap,
     /// A contact's message, carrying the push ticket the recipient issued them.
     Contact(crate::dm_ticket::PushTicket),
 }
@@ -2450,7 +2451,9 @@ pub async fn send_direct_message_notification(
         formatted_content: None,
     });
     let contact = match kind {
-        DirectMessageKind::ModerationNotice | DirectMessageKind::ReportOutcome => None,
+        DirectMessageKind::ModerationNotice
+        | DirectMessageKind::ReportOutcome
+        | DirectMessageKind::CreatorRecap => None,
         DirectMessageKind::Contact(ticket) => {
             if !state.settings.dm.contact_enabled {
                 crate::notification_delivery::outcome("dm_contact_disabled");
