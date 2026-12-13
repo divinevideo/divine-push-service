@@ -107,6 +107,7 @@ struct DirectMessageRequest {
 enum DirectMessageType {
     ModerationNotice,
     ReportOutcome,
+    CreatorRecap,
     DirectMessage,
 }
 
@@ -115,6 +116,7 @@ impl DirectMessageType {
         match self {
             Self::ModerationNotice => "moderation_notice",
             Self::ReportOutcome => "report_outcome",
+            Self::CreatorRecap => "creator_recap",
             Self::DirectMessage => "direct_message",
         }
     }
@@ -154,6 +156,7 @@ fn direct_message_kind(
     match (message_type, ticket) {
         (DirectMessageType::ModerationNotice, None) => Ok(DirectMessageKind::ModerationNotice),
         (DirectMessageType::ReportOutcome, None) => Ok(DirectMessageKind::ReportOutcome),
+        (DirectMessageType::CreatorRecap, None) => Ok(DirectMessageKind::CreatorRecap),
         (DirectMessageType::DirectMessage, Some(ticket)) => ticket
             .0
             .as_deref()
@@ -161,9 +164,12 @@ fn direct_message_kind(
             .map(DirectMessageKind::Contact)
             .ok_or("Invalid ticket"),
         (DirectMessageType::DirectMessage, None) => Err("direct_message requires a ticket"),
-        (DirectMessageType::ModerationNotice | DirectMessageType::ReportOutcome, Some(_)) => {
-            Err("Only direct_message accepts a ticket")
-        }
+        (
+            DirectMessageType::ModerationNotice
+            | DirectMessageType::ReportOutcome
+            | DirectMessageType::CreatorRecap,
+            Some(_),
+        ) => Err("Only direct_message accepts a ticket"),
     }
 }
 
@@ -509,6 +515,7 @@ mod tests {
             self.kinds.lock().unwrap().push(match kind {
                 event_handler::DirectMessageKind::ModerationNotice => "moderation_notice",
                 event_handler::DirectMessageKind::ReportOutcome => "report_outcome",
+                event_handler::DirectMessageKind::CreatorRecap => "creator_recap",
                 event_handler::DirectMessageKind::Contact(_) => "direct_message",
             });
             Ok(())
@@ -922,7 +929,7 @@ mod tests {
             activity_pool: None,
             direct_message_delivery: delivery.clone(),
         };
-        for message_type in ["moderation_notice", "report_outcome"] {
+        for message_type in ["moderation_notice", "report_outcome", "creator_recap"] {
             let request = serde_json::json!({
                 "eventId": "1".repeat(64),
                 "recipientPubkey": nostr_sdk::Keys::generate().public_key().to_hex(),
@@ -937,7 +944,7 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
         }
-        assert_eq!(delivery.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(delivery.calls.load(Ordering::Relaxed), 3);
     }
 
     fn contact_state(delivery: Arc<MockDelivery>) -> ServerState {
@@ -984,7 +991,12 @@ mod tests {
     }
 
     const RELAY_TOKEN: &str = "relay-test-token";
-    const MESSAGE_TYPES: [&str; 3] = ["direct_message", "moderation_notice", "report_outcome"];
+    const MESSAGE_TYPES: [&str; 4] = [
+        "direct_message",
+        "moderation_notice",
+        "report_outcome",
+        "creator_recap",
+    ];
 
     fn scoped_state(delivery: Arc<MockDelivery>, relay: Option<&str>) -> ServerState {
         ServerState {
@@ -1032,7 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn relay_token_is_refused_like_a_wrong_token_for_other_types() {
         let delivery = Arc::new(MockDelivery::default());
-        for message_type in ["moderation_notice", "report_outcome"] {
+        for message_type in ["moderation_notice", "report_outcome", "creator_recap"] {
             let state = scoped_state(delivery.clone(), Some(RELAY_TOKEN));
             let relay = post_as(state.clone(), RELAY_TOKEN, message_type).await;
             let wrong = post_as(state, "wrong-token", message_type).await;
@@ -1130,7 +1142,7 @@ mod tests {
     #[tokio::test]
     async fn ticket_on_moderation_notice_is_rejected() {
         let delivery = Arc::new(MockDelivery::default());
-        for message_type in ["moderation_notice", "report_outcome"] {
+        for message_type in ["moderation_notice", "report_outcome", "creator_recap"] {
             let (status, body) = post_classified(
                 contact_state(delivery.clone()),
                 message_type,
@@ -1174,6 +1186,7 @@ mod tests {
             for (message_type, ticket) in [
                 ("moderation_notice", None),
                 ("report_outcome", None),
+                ("creator_recap", None),
                 ("direct_message", Some("ab".repeat(32))),
             ] {
                 let (status, _) = post_classified(
@@ -1187,7 +1200,12 @@ mod tests {
         }
         handle.run_upkeep();
         let rendered = handle.render();
-        for message_type in ["moderation_notice", "report_outcome", "direct_message"] {
+        for message_type in [
+            "moderation_notice",
+            "report_outcome",
+            "creator_recap",
+            "direct_message",
+        ] {
             let line = format!(
                 r#"push_internal_dm_requests_total{{outcome="processed",message_type="{message_type}"}} 1"#
             );

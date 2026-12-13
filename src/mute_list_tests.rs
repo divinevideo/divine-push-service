@@ -818,6 +818,7 @@ async fn moderation_notices_and_report_outcomes_ignore_the_list() {
     for kind in [
         DirectMessageKind::ModerationNotice,
         DirectMessageKind::ReportOutcome,
+        DirectMessageKind::CreatorRecap,
     ] {
         let notice = sign(&service, 1059, &rand_hex(), vec![]);
         let before = rig.pushes().len();

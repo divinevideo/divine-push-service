@@ -136,7 +136,7 @@ When the triggering event is not addressable and carries no addressable referenc
 
 DM pushes bypass the nonurgent two-push allowance and six-hour gap. They retain
 preferences, presence, replay deduplication and visit fencing, and the
-timezone/quiet-hour checks for a recipient in Summarized delivery mode. Moderation notices and report outcomes have their
+timezone/quiet-hour checks for a recipient in Summarized delivery mode. Moderation notices, report outcomes, and creator recaps have their
 own five-per-hour/twenty-per-day guardrails, separate from the ones social pushes
 share, so a busy hour of likes in Instant mode cannot block them; contact
 messages (`direct_message`, below) have their own guardrail too.
@@ -174,11 +174,15 @@ Trusted senders request a generic direct-message push with
 }
 ```
 
-`messageType` accepts `moderation_notice`, `report_outcome` and
-`direct_message`. This explicit classification is the reason the hook can
+`messageType` accepts `moderation_notice`, `report_outcome`, `creator_recap`,
+and `direct_message`. This explicit classification is the reason the hook can
 trigger a message push while the raw kind-1059 relay stream cannot. The event id
 supplies replay deduplication; none of the request fields add sender or content
 metadata to the FCM payload.
+
+For `creator_recap`, wait for an inbox relay to acknowledge the recipient’s
+gift wrap, then pass that wrap’s ID as `eventId`. A tap opens Messages, where
+the app uses the ID to find the recap after it verifies and imports the wrap.
 
 `direct_message` requires a `ticket`, and the other types reject one. A missing,
 unexpected or malformed ticket is a `400` whose body never echoes the value.
@@ -275,13 +279,13 @@ Contact messages are their own delivery class:
 
 No ticket, hash or collapse pseudonym is written to logs, traces or metric
 labels. `push_internal_dm_requests_total` carries a bounded `message_type`
-label (`moderation_notice`, `report_outcome`, `direct_message`, or `unknown`
-when the request was refused before its body was read).
+label (`moderation_notice`, `report_outcome`, `creator_recap`, `direct_message`,
+or `unknown` when the request was refused before its body was read).
 
-The contract covers automated moderation notices, report outcomes, and contact
-messages authorized by a push ticket. Manual moderator replies and automated
-community warnings remain outside the classified hook until their message
-classes are added to both services.
+The contract covers automated moderation notices, report outcomes, creator
+recaps, and contact messages authorized by a push ticket. Manual moderator
+replies and automated community warnings remain outside the classified hook
+until their message classes are added to both services.
 
 Every message type requires explicit account opt-in and a capable device.
 The recipient's stored kind-3083 preference list must include kind `1059`. Each receiving
