@@ -6876,7 +6876,8 @@ mod tests {
             &user,
             &service,
             serde_json::json!({
-                "token": token, "campaignTargetTypes": ["app_route", "video_address", "creator_profile", "unknown"]
+                "token": token,
+                "campaignTargetTypes": ["app_route", "video_address", "creator_profile", "year_in_review", "unknown"]
             }),
         );
         handle_registration(&state, &event).await.unwrap();
@@ -6890,7 +6891,12 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&stored.expect("capabilities must be stored"))
                 .unwrap(),
-            vec!["app_route", "video_address", "creator_profile"]
+            vec![
+                "app_route",
+                "video_address",
+                "creator_profile",
+                "year_in_review"
+            ]
         );
         drop(conn);
 
