@@ -10,6 +10,7 @@
 use crate::{
     coalesce,
     crypto::CryptoService,
+    deleted_target,
     error::Result,
     fcm_sender, live_activity,
     models::FcmPayload,
@@ -1147,6 +1148,21 @@ async fn handle_content_event(
             kind = %event_kind,
             author = %event.pubkey,
             "Skipping pre-deletion content event from vanished author"
+        );
+        return Ok(());
+    }
+
+    if deleted_target::content_was_deleted(
+        &state.nostr_client,
+        event,
+        deleted_target::DELETION_LOOKUP_TIMEOUT,
+    )
+    .await
+    {
+        debug!(
+            event_id = %event_id,
+            kind = %event_kind,
+            "Skipping notification about content its owner deleted"
         );
         return Ok(());
     }
@@ -15681,5 +15697,98 @@ mod tests {
                 "the pseudonym reached the logs"
             );
         }
+    }
+
+    /// A comment on a video its owner deleted must not tell the owner about
+    /// it (divine-mobile#6210), while the same comment on a live video does.
+    #[tokio::test]
+    async fn comments_on_a_video_its_owner_deleted_are_not_pushed() {
+        use nostr_relay_builder::prelude::{
+            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
+        };
+
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner_keys = Keys::generate();
+        let owner = owner_keys.public_key();
+        let token = format!("deleted-target-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+
+        let video = |d: &str| {
+            EventBuilder::new(Kind::Custom(34236), "")
+                .tag(Tag::identifier(d))
+                .sign_with_keys(&owner_keys)
+                .unwrap()
+        };
+        let deleted_video = video("deleted");
+        let live_video = video("live");
+        let deletion = EventBuilder::new(Kind::EventDeletion, "")
+            .tag(Tag::event(deleted_video.id))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .sign_with_keys(&owner_keys)
+            .unwrap();
+
+        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        for event in [&deleted_video, &live_video, &deletion] {
+            database.save_event(event).await.expect("seed relay event");
+        }
+        let relay = LocalRelay::new(RelayBuilder::default().database(database));
+        relay.run().await.expect("mock relay starts");
+        let client = Client::default();
+        client
+            .add_relay(relay.url().await)
+            .await
+            .expect("add mock relay");
+        client.connect().await;
+        client
+            .wait_for_connection(std::time::Duration::from_secs(10))
+            .await;
+
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        state.nostr_client = Arc::new(client);
+
+        let commenter = Keys::generate();
+        let comment_on = |target: &Event| {
+            let id = target.id.to_hex();
+            let owner_hex = owner.to_hex();
+            EventBuilder::new(Kind::Custom(1111), "nice")
+                .tag(Tag::parse(["E", id.as_str(), "", owner_hex.as_str()]).unwrap())
+                .tag(Tag::parse(["K", "34236"]).unwrap())
+                .tag(Tag::parse(["P", owner_hex.as_str()]).unwrap())
+                .tag(Tag::parse(["e", id.as_str(), "", owner_hex.as_str()]).unwrap())
+                .tag(Tag::parse(["k", "34236"]).unwrap())
+                .tag(Tag::parse(["p", owner_hex.as_str()]).unwrap())
+                .sign_with_keys(&commenter)
+                .unwrap()
+        };
+
+        handle_content_event(
+            &state,
+            &comment_on(&deleted_video),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.get_sent_messages().len(),
+            0,
+            "a comment on a deleted video is not pushed to its owner"
+        );
+
+        handle_content_event(&state, &comment_on(&live_video), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.get_sent_messages().len(),
+            1,
+            "a comment on a live video is still pushed"
+        );
     }
 }

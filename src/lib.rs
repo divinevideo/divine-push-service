@@ -9,6 +9,7 @@ pub mod coalesce;
 pub mod config;
 pub(crate) mod contact_readiness;
 pub mod crypto;
+pub mod deleted_target;
 pub(crate) mod delivery_mode_repair;
 pub mod dm_ticket;
 pub mod error;
