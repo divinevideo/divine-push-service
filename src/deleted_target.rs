@@ -171,28 +171,45 @@ pub async fn content_was_deleted(
             None
         }
     };
-    // The revision read runs alongside the deletion reads, so it adds no wait.
-    let (by_id, by_address, revisions) =
-        tokio::join!(fetch(by_id), fetch(by_address), fetch(newest_revision));
+    // Divine's relay answers one connection's requests in order, so every
+    // read costs its full turn. The newest revision matters only once the `#a`
+    // read has found the owner's deletion and the `#e` read has not settled
+    // it, which most targets, being live, never reach. Ask for it only then.
+    let (by_id, by_address) = tokio::join!(fetch(by_id), fetch(by_address));
+    let needs_revision = !by_id
+        .as_deref()
+        .is_some_and(|deletions| deleted_by_id(&target, deletions))
+        && by_address
+            .as_deref()
+            .is_some_and(|deletions| is_deleted_by_owner(&target, deletions));
+    let revisions = if needs_revision {
+        fetch(newest_revision).await
+    } else {
+        None
+    };
     deleted_given(&target, by_id, by_address, revisions)
 }
 
-/// Decides from what the three reads returned; `None` is a read that was not
-/// made or failed.
+/// Whether the `#e` read returned the owner's deletion naming the target's id.
+/// One that names just the address, which a relay should not return there,
+/// still has to pass the revision check.
+fn deleted_by_id(target: &ContentTarget, deletions: &[Event]) -> bool {
+    let id_only = ContentTarget {
+        address: None,
+        ..target.clone()
+    };
+    is_deleted_by_owner(&id_only, deletions)
+}
+
+/// Decides from what the reads returned; `None` is a read that was not made
+/// or failed.
 fn deleted_given(
     target: &ContentTarget,
     by_id: Option<Vec<Event>>,
     by_address: Option<Vec<Event>>,
     revisions: Option<Vec<Event>>,
 ) -> bool {
-    // Only a deletion naming the id counts from the `#e` read. One that names
-    // just the address, which a relay should not return here, still has to
-    // pass the revision check below.
-    let id_only = ContentTarget {
-        address: None,
-        ..target.clone()
-    };
-    if by_id.is_some_and(|deletions| is_deleted_by_owner(&id_only, &deletions)) {
+    if by_id.is_some_and(|deletions| deleted_by_id(target, &deletions)) {
         return true;
     }
     // A deletion found by address stands unless the revision read shows
@@ -813,6 +830,86 @@ mod tests {
             .await;
 
             assert!(!deleted);
+        }
+
+        /// Counts the queries the relay receives.
+        #[derive(Debug)]
+        struct CountQueries(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+        impl QueryPolicy for CountQueries {
+            fn admit_query<'a>(
+                &'a self,
+                _: &'a Filter,
+                _: &'a std::net::SocketAddr,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PolicyResult> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    PolicyResult::Accept
+                })
+            }
+        }
+
+        /// How many queries a lookup for `interaction` sends to a relay holding `events`.
+        async fn queries_for(events: &[Event], interaction: &Event) -> (bool, usize) {
+            let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+                events: true,
+                max_events: None,
+            });
+            for event in events {
+                assert!(database.save_event(event).await.unwrap().is_success());
+            }
+            let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let relay = LocalRelay::new(
+                RelayBuilder::default()
+                    .database(database)
+                    .query_policy(CountQueries(queries.clone())),
+            );
+            relay.run().await.expect("mock relay starts");
+            let client = Client::default();
+            client
+                .add_relay(relay.url().await)
+                .await
+                .expect("add mock relay");
+            client.connect().await;
+            client.wait_for_connection(Duration::from_secs(10)).await;
+            let deleted = lookup(&relay, &client, interaction, DELETION_LOOKUP_TIMEOUT).await;
+            (deleted, queries.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// Divine's relay answers one connection's requests in order, so a
+        /// read whose answer cannot matter still costs its turn. A live
+        /// video's like needs only the two deletion reads.
+        #[tokio::test]
+        async fn a_live_addressable_target_skips_the_revision_read() {
+            let (owner, liker) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+
+            let (deleted, queries) = queries_for(
+                std::slice::from_ref(&target),
+                &like(&liker, &owner, &target, "clip"),
+            )
+            .await;
+
+            assert!(!deleted);
+            assert_eq!(queries, 2, "`#e` and `#a`, and no revision read");
+        }
+
+        #[tokio::test]
+        async fn a_deletion_found_by_address_reads_the_newest_revision() {
+            let (owner, commenter) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            // An address-only deletion: the `#e` read cannot settle it.
+            let deletion = address_only_deletion(&owner, &address(&owner, "clip"));
+
+            let (deleted, queries) = queries_for(
+                &[target.clone(), deletion],
+                &comment(&commenter, &owner, &target, "clip"),
+            )
+            .await;
+
+            assert!(deleted);
+            assert_eq!(queries, 3, "`#e`, `#a`, then the revision read");
         }
 
         /// Holds every query far past any lookup timeout.
