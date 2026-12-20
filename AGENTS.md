@@ -177,6 +177,7 @@ results influence work.
 - **62**: NIP-62 request to vanish — the account-deletion signal; honored only when a `relay` tag names `ALL_RELAYS` or the configured relay URL (NIP-62 scopes a vanish to the relays it tags), otherwise ignored. An honored request purges the account's stored state, with the deliberately-kept exceptions documented in `src/account_purge.rs`; a budget-denied one defers with a warn and the `push_account_purges_deferred_total` counter, staying unclaimed for the next fetch
 - **30000**: NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions (public, unencrypted): creators as `p` tags and, as a Divine extension, series as `a` tags holding a canonical `30005:<creator>:<d-tag>` coordinate
 - **10000**: NIP-51 mute list (public `p` tags only): nothing a listed person does sends the list's owner a push. Divine's apps publish both mutes and blocks here
+- **5**: NIP-09 deletion, read on demand and never subscribed to: before a like, repost or comment push, `src/deleted_target.rs` asks the relay whether the owner deleted the content it is about, and skips the push if so (`push_delivery_policy_total{outcome="deleted_target"}`). An address deletion counts only while no newer revision exists at the address. Fails open after `DELETION_LOOKUP_TIMEOUT` (3 s). See `docs/developer-guide.md#deleted-content`
 
 ### Redis Keys
 - `user_tokens:{pubkey}` - Set of FCM tokens registered for a pubkey

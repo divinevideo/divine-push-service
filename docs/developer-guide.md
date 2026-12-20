@@ -1387,7 +1387,8 @@ owner deleted the content the interaction is about, and sends nothing if they
 did. `src/deleted_target.rs` holds the whole feature.
 
 **What the interaction is about.** For a like (kind 7) or repost (kind 16), the
-last `e`, `a` and `p` tags, as NIP-25 asks. For a comment (kind 1111), its
+last `e`, `a` and `p` tags: NIP-25 asks this of reactions, and reposts are read
+the same way. For a comment (kind 1111), its
 NIP-22 root: `E` or `A`, with `P` as the owner, so a reply anywhere under a
 deleted video is covered too. When a top-level comment's root names an address
 but no event id, the revision's id comes from its parent `e`, provided its parent
@@ -1421,9 +1422,12 @@ when the interaction names an address, `#a` plus a read of the newest revision
 at that address. Events are handled one at a time, so a slow relay delays the
 events behind it by up to that long. When no query confirms a deletion,
 including when they fail or time out, the push is sent; a deletion one query
-found still counts if another fails. If the revision read finds nothing, the
-address deletion stands. A failed query is logged at
-`warn` as `Deletion lookup failed`. Each skipped push is counted as
+found still counts if another fails. The relay client reports a relay that
+fails or does not answer in time as an empty result, logging the failure
+itself, so the service cannot tell an unanswered query from one that found
+nothing: if the revision read comes back empty either way, the address
+deletion stands. The service logs `Deletion lookup failed` at `warn` only when
+the client has no relay to ask. Each skipped push is counted as
 `push_delivery_policy_total{outcome="deleted_target"}` and logged at `debug`.
 
 **Known gaps.**

@@ -710,9 +710,11 @@ mod tests {
         async fn a_like_on_a_live_video_is_not_deleted() {
             let (owner, liker, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
-            // A relay can store an id-only deletion before it knows the target
-            // and its author. Seed it first so the foreign deletion is actually
-            // present when the client performs its lookup.
+            // A stranger's deletion naming the video is on the relay. The
+            // in-memory relay accepts it only before it holds the video, so
+            // it is seeded first. The lookup asks for the owner's deletions,
+            // so the relay never returns it; the local owner check is covered
+            // by `ignores_a_deletion_signed_by_someone_else`.
             let (_relay, client) =
                 client_with(&[deletion(&stranger, &target, None), target.clone()]).await;
 
