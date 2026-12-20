@@ -177,14 +177,15 @@ pub async fn content_was_deleted(
     if by_id.is_some_and(|deletions| is_deleted_by_owner(&target, &deletions)) {
         return true;
     }
-    // A deletion found by address stands only while nothing newer has been
-    // published at the address, so it also needs the revision read.
-    let (Some(deletions), Some(revisions), Some((kind, identifier))) =
-        (by_address, revisions, revision)
-    else {
+    // A deletion found by address stands unless the revision read shows
+    // something newer published at the address. A failed read shows nothing,
+    // the same as one the relay left unanswered, which the relay client
+    // already reports as empty.
+    let (Some(deletions), Some((kind, identifier))) = (by_address, revision) else {
         return false;
     };
     let revisions: Vec<Event> = revisions
+        .unwrap_or_default()
         .into_iter()
         .filter(|revision| {
             revision.pubkey == target.owner

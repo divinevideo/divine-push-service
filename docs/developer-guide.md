@@ -1429,8 +1429,9 @@ including when they fail or time out, the push is sent; a deletion one query
 found still counts if another fails. The relay client reports a relay that
 fails or does not answer in time as an empty result, logging the failure
 itself, so the service cannot tell an unanswered query from one that found
-nothing: if the revision read comes back empty either way, the address
-deletion stands. The service logs `Deletion lookup failed` at `warn` only when
+nothing. So a deletion found by address stands unless the revision read shows a
+newer revision; a revision read that comes back empty or fails shows none. The
+service logs `Deletion lookup failed` at `warn` only when
 `profile_client` never added the main relay; a relay it added but cannot reach
 comes back empty like any other. Each skipped push is counted as
 `push_delivery_policy_total{outcome="deleted_target"}` and logged at `debug`.
