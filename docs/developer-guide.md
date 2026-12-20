@@ -1404,11 +1404,15 @@ video's `d` tag from its file, so posting the same file again after deleting it
 reuses the address; that later video is live, and its likes, reposts and
 comments still notify the owner.
 
-**Where it is checked.** In `send_notification_trigger_to_user`, when the first
-recipient has passed the token, mute and preference gates, and before anything
-is claimed, coalesced or charged to a budget. The answer is reused for the
-event's other recipients, and an event nobody can be pushed for makes no relay
-read. Mentions, new posts and direct messages are not checked.
+**Where it is checked.** In `send_notification_trigger_to_user`, once the first
+recipient has passed the token, mute and preference gates and claimed its
+delivery, and before anything is coalesced or charged to a budget. The answer
+is reused for the event's other recipients, and an event nobody can be pushed
+for makes no relay read. Because the claim comes first, a replayed event, or
+the same event on another replica, stops at the claim without asking the relay
+again. A deleted target keeps the claim, since a deletion is final; a shutdown
+during the lookup releases it, so the replay retries. Mentions, new posts and
+direct messages are not checked.
 
 **Cost and failure.** Up to three queries run in parallel on the main relay
 client, each asking for one result, with a three-second timeout
