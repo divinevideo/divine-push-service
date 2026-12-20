@@ -1387,8 +1387,9 @@ owner deleted the content the interaction is about, and sends nothing if they
 did. `src/deleted_target.rs` holds the whole feature.
 
 **What the interaction is about.** For a like (kind 7) or repost (kind 16), the
-last `e`, `a` and `p` tags: NIP-25 asks this of reactions, and reposts are read
-the same way. For a comment (kind 1111), its
+last `e`, `a` and `p` tags. NIP-25 asks a reaction's target to be its last `e`
+and `p`; the last `a`, and reposts, are read the same way. For a comment (kind
+1111), its
 NIP-22 root: `E` or `A`, with `P` as the owner, so a reply anywhere under a
 deleted video is covered too. When a top-level comment's root names an address
 but no event id, the revision's id comes from its parent `e`, provided its parent
@@ -1443,6 +1444,14 @@ once at `debug`.
 
 **Known gaps.**
 
+- For up to about three minutes after a deletion, the lookup cannot see
+  it. Divine's relay answers these reads from ClickHouse, which holds an event
+  only once its write batch is flushed (`BATCH_INTERVAL_MS`, 180 s as
+  deployed), and its memory of events not yet flushed holds replaceable
+  revisions, not deletions. Likes, reposts and comments in that window still
+  push. The same memory is what lets the revision read see a video posted again
+  at a deleted address before its own flush; if it misses one, interactions
+  with that video in its first minutes can be skipped.
 - A like or repost already buffered for a digest before the deletion can still
   be counted in that digest.
 - A reply whose root names only an address cannot match a deletion that names

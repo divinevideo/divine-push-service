@@ -27,8 +27,9 @@ pub struct ContentTarget {
 
 /// The target of a like (kind 7), repost (kind 16) or comment (kind 1111).
 ///
-/// Likes and reposts name their target with `e`, `a` and `p`; the last of each
-/// wins, as NIP-25 asks of reactions. A comment's target is its NIP-22 root
+/// Likes and reposts name their target with `e`, `a` and `p`, and the last of
+/// each is read. NIP-25 asks that of a reaction's `e` and `p`; reading the
+/// last `a`, and reposts, the same way follows from it. A comment's target is its NIP-22 root
 /// (`E`, `A`, `P`), so a reply to a comment under a deleted video counts too.
 /// NIP-22 also allows an address-only root. For a top-level comment whose
 /// parent names that same address, its lowercase `e` identifies the revision.
