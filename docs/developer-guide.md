@@ -1423,8 +1423,8 @@ events behind it by up to that long. When no query confirms a deletion,
 including when they fail or time out, the push is sent; a deletion one query
 found still counts if another fails. If the revision read finds nothing, the
 address deletion stands. A failed query is logged at
-`warn` as `Deletion lookup failed`, and a skipped push at `debug`. No metric
-counts either.
+`warn` as `Deletion lookup failed`. Each skipped push is counted as
+`push_delivery_policy_total{outcome="deleted_target"}` and logged at `debug`.
 
 **Known gaps.**
 

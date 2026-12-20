@@ -2822,6 +2822,7 @@ async fn send_notification_trigger_to_user(
             deleted = copy.is_target_deleted(state, event) => deleted,
         };
         if deleted {
+            crate::notification_delivery::outcome("deleted_target");
             return Ok(());
         }
     }
@@ -15844,9 +15845,20 @@ mod tests {
         );
 
         add_awake_test_token(&pool, &owner, &token).await.unwrap();
-        handle_content_event(&state, &parent, CancellationToken::new())
-            .await
-            .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        {
+            let _local = metrics::set_default_local_recorder(&recorder);
+            handle_content_event(&state, &parent, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        metrics.run_upkeep();
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(r#"push_delivery_policy_total{outcome="deleted_target"} 1"#),
+            "the skip is counted: {rendered}"
+        );
         assert_eq!(
             mock.get_sent_messages().len(),
             0,
