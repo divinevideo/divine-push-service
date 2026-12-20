@@ -45,6 +45,8 @@ New-post notifications are the one type not anchored to a `p` tag on the trigger
 
 Nothing a muted or blocked person does sends a push to the person who muted them. The service reads the public `p` tags of each user's NIP-51 mute list (kind 10000), where Divine's apps publish both. Moderation notices, report outcomes and campaigns are not affected. See [the developer guide](docs/developer-guide.md#muted-and-blocked-people).
 
+A like, repost or comment on content its owner deleted (NIP-09) sends no push. Before sending one, the service asks the relay for the owner's deletion, and sends the push anyway when the relay does not confirm one within three seconds. See [the developer guide](docs/developer-guide.md#deleted-content).
+
 Divine video comments are NIP-22 `kind:1111` and notify both the root video author and the direct parent author (deduplicated when they coincide). Follow notifications are not handled by this service, so it does not subscribe to kind 3 contact lists.
 
 Each FCM message carries a stable `data` payload with routing and presentation fields. Routing to the correct video uses the authoritative addressable coordinate from the triggering event, never a coordinate synthesized from the recipient's pubkey. The full payload contract is documented in the [developer guide](docs/developer-guide.md#fcm-payload-format).

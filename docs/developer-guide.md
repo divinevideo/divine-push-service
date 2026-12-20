@@ -40,6 +40,7 @@ sequenceDiagram
 | 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges every account-scoped record it holds for the signer — see [Account deletion](#account-deletion) |
 | 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions: creators as `p` tags and series as `a` tags (a Divine extension). Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
 | 10000 | Client → Relay → Service | NIP-51 mute list: the public `p` tags name people whose actions must not push the list's owner — see [Muted and blocked people](#muted-and-blocked-people) |
+| 5 | Client → Relay, read by Service on demand | NIP-09 deletion request. Not subscribed to: the service asks the relay for the owner's deletion before a like, repost or comment push — see [Deleted content](#deleted-content) |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
 
@@ -1375,6 +1376,55 @@ is on a list, and no metric label names either person. Skips are counted as
 to report, `push_coalesce_skipped_total` with reason `muted_people`. The lists
 themselves are public events: with debug logging on, the relay client prints each
 one it receives, as it does every other event.
+
+## Deleted content
+
+A video stays reachable after its owner deletes it with NIP-09: someone may
+still have it on screen, and a relay that never received the deletion keeps
+serving it. A like, repost or comment on it would then tell the owner about a
+video they deleted. Before sending one, the service asks the relay whether the
+owner deleted the content the interaction is about, and sends nothing if they
+did. `src/deleted_target.rs` holds the whole feature.
+
+**What the interaction is about.** For a like (kind 7) or repost (kind 16), the
+last `e`, `a` and `p` tags, as NIP-25 asks. For a comment (kind 1111), its
+NIP-22 root: `E` or `A`, with `P` as the owner, so a reply anywhere under a
+deleted video is covered too. When a top-level comment's root names an address
+but no event id, the revision's id comes from its parent `e`, provided its parent
+`a` names the same address. An address counts only when the pubkey inside it is
+the owner's.
+
+**What counts as a deletion.** A kind 5 event signed by the owner that names the
+content's event id in an `e` tag or its address in an `a` tag. A deletion signed
+by anyone else is ignored. The service checks each returned deletion's id and
+signature itself, because the relay client skips verification for an event id
+it has already verified.
+
+**Where it is checked.** In `send_notification_trigger_to_user`, when the first
+recipient has passed the token, mute and preference gates, and before anything
+is claimed, coalesced or charged to a budget. The answer is reused for the
+event's other recipients, and an event nobody can be pushed for makes no relay
+read. Mentions, new posts and direct messages are not checked.
+
+**Cost and failure.** Up to two queries run in parallel on the main relay
+client, `#e` when the content's event id is known and `#a` when the interaction
+names an address, each asking for one result, with a three-second timeout
+(`DELETION_LOOKUP_TIMEOUT`). Events are handled one at a time, so a slow relay
+delays the events behind it by up to that long. When neither query confirms a
+deletion, including when both fail or time out, the push is sent; a deletion
+one query found still counts if the other fails. A failed query is logged at
+`warn` as `Deletion lookup failed`, and a skipped push at `debug`. No metric
+counts either.
+
+**Known gaps.**
+
+- A like or repost already buffered for a digest before the deletion can still
+  be counted in that digest.
+- A deletion by address covers every revision at that address, including one
+  republished after the deletion: telling them apart would need a third read for
+  the revision's timestamp.
+- A reply whose root names only an address cannot match a deletion that names
+  only the root's event id.
 
 ## Redis Keys
 
