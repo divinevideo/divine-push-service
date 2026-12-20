@@ -1447,14 +1447,18 @@ once at `debug`.
 
 **Known gaps.**
 
-- For up to about three minutes after a deletion, the lookup cannot see
-  it. Divine's relay answers these reads from ClickHouse, which holds an event
-  only once its write batch is flushed (`BATCH_INTERVAL_MS`, 180 s as
-  deployed), and its memory of events not yet flushed holds replaceable
-  revisions, not deletions. Likes, reposts and comments in that window still
-  push. The same memory is what lets the revision read see a video posted again
-  at a deleted address before its own flush; if it misses one, interactions
-  with that video in its first minutes can be skipped.
+- Until the relay has stored a deletion, the lookup cannot see it. Divine's
+  relay answers these reads from ClickHouse, which holds an event only once its
+  write batch is flushed: every 180 s as deployed (`BATCH_INTERVAL_MS`), or
+  later if a flush is retried. Likes, reposts and comments in that window
+  still push. The relay keeps unstored events in memory only to serve
+  replaceable revisions, and only when it runs with
+  `RELAY_SERVE_QUEUED_REVISIONS` (off by default); it records deletions there
+  only to hide the revisions they cover, and never serves one.
+- A video posted again at a deleted address is invisible to the revision read
+  for the same window after it is posted, unless the relay serves unstored
+  revisions as above. Until then the old deletion stands, and likes, reposts
+  and comments on the new video send no push.
 - A like or repost already buffered for a digest before the deletion can still
   be counted in that digest.
 - A reply whose root names only an address cannot match a deletion that names
