@@ -1152,21 +1152,6 @@ async fn handle_content_event(
         return Ok(());
     }
 
-    if deleted_target::content_was_deleted(
-        &state.nostr_client,
-        event,
-        deleted_target::DELETION_LOOKUP_TIMEOUT,
-    )
-    .await
-    {
-        debug!(
-            event_id = %event_id,
-            kind = %event_kind,
-            "Skipping notification about content its owner deleted"
-        );
-        return Ok(());
-    }
-
     // A single event can now yield more than one notification type, so the log
     // carries the per-type breakdown rather than one type for the whole event.
     // A bare count would leave the type most likely to need operational
@@ -1190,7 +1175,7 @@ async fn handle_content_event(
 
     // The recipient-independent copy resolves at most once for the event, and
     // only if some recipient survives the gates in `send_notification_to_user`.
-    let copy = LazyEventCopy::for_targets(&targets);
+    let copy = LazyEventData::for_targets(&targets);
 
     send_notifications_sequential(state, event, targets, &copy, token).await
 }
@@ -1216,7 +1201,7 @@ async fn send_notifications_sequential(
     state: &AppState,
     event: &Event,
     targets: Vec<NotificationTarget>,
-    copy: &LazyEventCopy,
+    copy: &LazyEventData,
     token: CancellationToken,
 ) -> Result<()> {
     let mut first_error = None;
@@ -1261,7 +1246,7 @@ async fn send_notifications_bounded(
     state: &AppState,
     event: &Event,
     targets: Vec<NotificationTarget>,
-    copy: &LazyEventCopy,
+    copy: &LazyEventData,
     token: CancellationToken,
     concurrency: usize,
 ) -> Result<()> {
@@ -1323,7 +1308,7 @@ async fn deliver_notification_target(
     state: &AppState,
     event: &Event,
     target: NotificationTarget,
-    copy: &LazyEventCopy,
+    copy: &LazyEventData,
     token: CancellationToken,
 ) -> Result<()> {
     let recipient_pubkey = target.recipient;
@@ -1372,7 +1357,7 @@ async fn handle_video_content_event(
     // Mentions remain inline and small. The resolved sender name, when mentions
     // needed it, is carried into the durable watcher job so later pages do not
     // repeat profile lookup work.
-    let copy = LazyEventCopy::for_targets(&mention_targets);
+    let copy = LazyEventData::for_targets(&mention_targets);
 
     let mention_result = if !mention_targets.is_empty() {
         info!(
@@ -1592,7 +1577,7 @@ async fn process_fanout_job(
             // not: if this page exhausts its retries, an episode still moves on
             // to its series' watchers instead of silencing them too.
             let next_stage =
-                fanout_successor_job(&job, 0, episode.as_ref(), &LazyEventCopy::for_targets(&[]))?;
+                fanout_successor_job(&job, 0, episode.as_ref(), &LazyEventData::for_targets(&[]))?;
             schedule_fanout_retry(
                 state,
                 job_json,
@@ -1613,11 +1598,11 @@ async fn process_fanout_job(
         .collect();
     let targets = watcher_page_targets(page.watchers, &event.pubkey, &mentioned);
     let copy = match &job.sender_name {
-        Some(sender_name) => LazyEventCopy::resolved(EventScopedCopy {
+        Some(sender_name) => LazyEventData::resolved(EventScopedCopy {
             sender_name: sender_name.clone(),
             formatted_content: None,
         }),
-        None => LazyEventCopy::for_targets(&targets),
+        None => LazyEventData::for_targets(&targets),
     };
 
     if !targets.is_empty() {
@@ -1676,7 +1661,7 @@ fn fanout_successor_job(
     job: &NewPostFanoutJob,
     next_cursor: u64,
     episode: Option<&SeriesCoordinate>,
-    copy: &LazyEventCopy,
+    copy: &LazyEventData,
 ) -> Result<Option<String>> {
     let (series, cursor) = match (next_cursor, &job.series, episode) {
         (0, None, Some(episode)) => (Some(episode.as_str().to_string()), 0),
@@ -1987,7 +1972,8 @@ fn renders_event_content(notification_type: NotificationType) -> bool {
     }
 }
 
-/// The event-scoped copy, resolved at most once and only if it is needed.
+/// Lazy event-scoped delivery data: payload copy and target deletion status.
+/// Both are resolved at most once, when a recipient reaches the relevant gate.
 ///
 /// Resolving once per event rather than once per recipient is the point of the
 /// `EventScopedCopy` split. Resolving it *eagerly* is not: every gate in
@@ -2023,17 +2009,21 @@ fn renders_event_content(notification_type: NotificationType) -> bool {
 /// bell fan-out is precisely where that multiplies. A degraded name on one
 /// event is cheaper than stalling the handler for every other user's
 /// notifications.
-struct LazyEventCopy {
+struct LazyEventData {
     cell: tokio::sync::OnceCell<EventScopedCopy>,
+    // An event may have multiple recipients. Query only when the first
+    // eligible recipient reaches delivery, before claiming or coalescing.
+    target_deleted: tokio::sync::OnceCell<bool>,
     /// Whether any target renders the event body, decided over the whole target
     /// list rather than the one recipient that happens to resolve it first.
     needs_content: bool,
 }
 
-impl LazyEventCopy {
+impl LazyEventData {
     fn for_targets(targets: &[NotificationTarget]) -> Self {
         Self {
             cell: tokio::sync::OnceCell::new(),
+            target_deleted: tokio::sync::OnceCell::new(),
             needs_content: targets
                 .iter()
                 .any(|target| renders_event_content(target.notification_type)),
@@ -2044,12 +2034,35 @@ impl LazyEventCopy {
     fn resolved(copy: EventScopedCopy) -> Self {
         Self {
             cell: tokio::sync::OnceCell::new_with(Some(copy)),
+            target_deleted: tokio::sync::OnceCell::new(),
             needs_content: false,
         }
     }
 
     fn is_resolved(&self) -> bool {
         self.cell.initialized()
+    }
+
+    async fn is_target_deleted(&self, state: &AppState, event: &Event) -> bool {
+        *self
+            .target_deleted
+            .get_or_init(|| async {
+                let deleted = deleted_target::content_was_deleted(
+                    &state.nostr_client,
+                    event,
+                    deleted_target::DELETION_LOOKUP_TIMEOUT,
+                )
+                .await;
+                if deleted {
+                    debug!(
+                        event_id = %event.id,
+                        kind = %event.kind,
+                        "Skipping notification about content its owner deleted"
+                    );
+                }
+                deleted
+            })
+            .await
     }
 
     async fn get(&self, state: &AppState, event: Option<&Event>) -> &EventScopedCopy {
@@ -2430,7 +2443,7 @@ async fn send_notification_to_user(
     event: &Event,
     target_pubkey: &PublicKey,
     notification_type: NotificationType,
-    copy: &LazyEventCopy,
+    copy: &LazyEventData,
     token: CancellationToken,
 ) -> Result<()> {
     send_notification_trigger_to_user(
@@ -2462,7 +2475,7 @@ pub async fn send_direct_message_notification(
     kind: DirectMessageKind,
     token: CancellationToken,
 ) -> Result<()> {
-    let copy = LazyEventCopy::resolved(EventScopedCopy {
+    let copy = LazyEventData::resolved(EventScopedCopy {
         sender_name: String::new(),
         formatted_content: None,
     });
@@ -2538,7 +2551,7 @@ async fn send_notification_trigger_to_user(
     trigger: DeliveryTrigger<'_>,
     target_pubkey: &PublicKey,
     notification_type: NotificationType,
-    copy: &LazyEventCopy,
+    copy: &LazyEventData,
     token: CancellationToken,
 ) -> Result<()> {
     let event_id = trigger.event_id();
@@ -2684,6 +2697,20 @@ async fn send_notification_trigger_to_user(
                 notification_type = ?delivery_type,
                 "Notification type disabled by user preferences - skipping"
             );
+            return Ok(());
+        }
+    }
+
+    // The event loop is sequential, and most public relay interactions have
+    // no eligible push recipient. Defer the relay lookup until after the
+    // token, mute and preference gates, but before claims or coalescing.
+    if let Some(event) = trigger.nostr_event() {
+        let deleted = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(crate::error::ServiceError::Cancelled),
+            deleted = copy.is_target_deleted(state, event) => deleted,
+        };
+        if deleted {
             return Ok(());
         }
     }
@@ -3714,8 +3741,8 @@ mod tests {
     }
 
     /// Event-scoped copy for tests that exercise delivery rather than copy.
-    fn test_copy() -> LazyEventCopy {
-        LazyEventCopy::resolved(EventScopedCopy {
+    fn test_copy() -> LazyEventData {
+        LazyEventData::resolved(EventScopedCopy {
             sender_name: "tester".to_string(),
             formatted_content: None,
         })
@@ -8510,7 +8537,7 @@ mod tests {
         // need not be one that renders the body. Deciding `needs_content` from
         // the full list keeps that ordering from silently downgrading a mention
         // to raw, unparsed content.
-        let bell_first = LazyEventCopy::for_targets(&[
+        let bell_first = LazyEventData::for_targets(&[
             NotificationTarget {
                 recipient: Keys::generate().public_key(),
                 notification_type: NotificationType::NewPost,
@@ -8522,7 +8549,7 @@ mod tests {
         ]);
         assert!(bell_first.needs_content);
 
-        let bells_only = LazyEventCopy::for_targets(&[NotificationTarget {
+        let bells_only = LazyEventData::for_targets(&[NotificationTarget {
             recipient: Keys::generate().public_key(),
             notification_type: NotificationType::NewPost,
         }]);
@@ -8588,7 +8615,7 @@ mod tests {
             .sign_with_keys(&author)
             .unwrap();
 
-        let copy = LazyEventCopy::for_targets(&[NotificationTarget {
+        let copy = LazyEventData::for_targets(&[NotificationTarget {
             recipient,
             notification_type: NotificationType::Mention,
         }]);
@@ -8634,7 +8661,7 @@ mod tests {
             .sign_with_keys(&author)
             .unwrap();
 
-        let copy = LazyEventCopy::for_targets(&[NotificationTarget {
+        let copy = LazyEventData::for_targets(&[NotificationTarget {
             recipient: recipient.public_key(),
             notification_type: NotificationType::Mention,
         }]);
@@ -9283,7 +9310,7 @@ mod tests {
             FcmClient::new_with_impl(Box::new(mock.clone())),
         );
         let event = test_event_id(10594);
-        let copy = LazyEventCopy::for_targets(&[]);
+        let copy = LazyEventData::for_targets(&[]);
         // Hold payload resolution at the await between acquiring the claim and
         // rechecking budget eligibility. No timing-based gap is needed.
         let (resume, wait) = tokio::sync::oneshot::channel();
@@ -9795,7 +9822,7 @@ mod tests {
             &event,
             &owner,
             NotificationType::Like,
-            &LazyEventCopy::for_targets(&[]),
+            &LazyEventData::for_targets(&[]),
             CancellationToken::new(),
         )
         .await
@@ -9823,7 +9850,7 @@ mod tests {
                     .tag(Tag::public_key(owner))
                     .sign_with_keys(&Keys::generate())
                     .unwrap();
-                let copy = LazyEventCopy::for_targets(&[]);
+                let copy = LazyEventData::for_targets(&[]);
                 send_notification_to_user(
                     &state,
                     &event,
@@ -10160,7 +10187,7 @@ mod tests {
             &state,
             &event,
             targets,
-            &LazyEventCopy::for_targets(&[]),
+            &LazyEventData::for_targets(&[]),
             token,
             4,
         )
@@ -15703,15 +15730,34 @@ mod tests {
     /// it (divine-mobile#6210), while the same comment on a live video does.
     #[tokio::test]
     async fn comments_on_a_video_its_owner_deleted_are_not_pushed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use nostr_relay_builder::prelude::{
-            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
+            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, PolicyResult, QueryPolicy,
+            RelayBuilder,
         };
+
+        #[derive(Debug)]
+        struct CountQueries(Arc<AtomicUsize>);
+
+        impl QueryPolicy for CountQueries {
+            fn admit_query<'a>(
+                &'a self,
+                _: &'a Filter,
+                _: &'a std::net::SocketAddr,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PolicyResult> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    PolicyResult::Accept
+                })
+            }
+        }
 
         let pool = test_redis_pool().await.expect("Redis required");
         let owner_keys = Keys::generate();
         let owner = owner_keys.public_key();
         let token = format!("deleted-target-{}", owner.to_hex());
-        add_awake_test_token(&pool, &owner, &token).await.unwrap();
 
         let video = |d: &str| {
             EventBuilder::new(Kind::Custom(34236), "")
@@ -15734,7 +15780,12 @@ mod tests {
         for event in [&deleted_video, &live_video, &deletion] {
             database.save_event(event).await.expect("seed relay event");
         }
-        let relay = LocalRelay::new(RelayBuilder::default().database(database));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let relay = LocalRelay::new(
+            RelayBuilder::default()
+                .database(database)
+                .query_policy(CountQueries(queries.clone())),
+        );
         relay.run().await.expect("mock relay starts");
         let client = Client::default();
         client
@@ -15769,18 +15820,50 @@ mod tests {
                 .unwrap()
         };
 
-        handle_content_event(
-            &state,
-            &comment_on(&deleted_video),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let parent = comment_on(&deleted_video);
+        handle_content_event(&state, &parent, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            0,
+            "unregistered recipients must not cause a relay lookup"
+        );
+
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        handle_content_event(&state, &parent, CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(
             mock.get_sent_messages().len(),
             0,
             "a comment on a deleted video is not pushed to its owner"
         );
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+
+        let commenter_pubkey = commenter.public_key();
+        let commenter_token = format!("deleted-target-{}", commenter_pubkey.to_hex());
+        add_awake_test_token(&pool, &commenter_pubkey, &commenter_token)
+            .await
+            .unwrap();
+        let reply = EventBuilder::new(Kind::Custom(1111), "reply")
+            .tag(Tag::parse(["E", &deleted_video.id.to_hex()]).unwrap())
+            .tag(Tag::parse(["K", "34236"]).unwrap())
+            .tag(Tag::parse(["P", &owner.to_hex()]).unwrap())
+            .tag(Tag::event(parent.id))
+            .tag(Tag::parse(["k", "1111"]).unwrap())
+            .tag(Tag::public_key(commenter_pubkey))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        handle_content_event(&state, &reply, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            2,
+            "a reply with two eligible recipients needs only one lookup"
+        );
+        assert!(mock.get_sent_messages().is_empty());
 
         handle_content_event(&state, &comment_on(&live_video), CancellationToken::new())
             .await
@@ -15790,5 +15873,13 @@ mod tests {
             1,
             "a comment on a live video is still pushed"
         );
+        assert_eq!(queries.load(Ordering::Relaxed), 3);
+
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+        redis_store::remove_token(&pool, &commenter_pubkey, &commenter_token)
+            .await
+            .unwrap();
     }
 }
