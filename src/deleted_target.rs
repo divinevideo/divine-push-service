@@ -17,8 +17,8 @@ pub const DELETION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// The content a like, repost or comment notification is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentTarget {
-    /// The event id the interaction names.
-    pub id: EventId,
+    /// The event id the interaction names, when available.
+    pub id: Option<EventId>,
     /// The addressable coordinate (`kind:pubkey:d`) the interaction names, if any.
     pub address: Option<String>,
     /// Whoever published the target, and so the only account whose deletion counts.
@@ -30,6 +30,8 @@ pub struct ContentTarget {
 /// Likes and reposts name their target with `e`, `a` and `p`; the last of each
 /// wins, as NIP-25 asks of reactions. A comment's target is its NIP-22 root
 /// (`E`, `A`, `P`), so a reply to a comment under a deleted video counts too.
+/// NIP-22 also allows an address-only root. For a top-level comment whose
+/// parent names that same address, its lowercase `e` identifies the revision.
 /// Returns `None` for other kinds, or when the event names no target or owner.
 pub fn content_target(event: &Event) -> Option<ContentTarget> {
     let uppercase = match event.kind.as_u16() {
@@ -37,7 +39,7 @@ pub fn content_target(event: &Event) -> Option<ContentTarget> {
         1111 => true,
         _ => return None,
     };
-    let last = |letter: Alphabet| {
+    let last = |letter: Alphabet, uppercase: bool| {
         let kind = TagKind::single_letter(letter, uppercase);
         event
             .tags
@@ -46,10 +48,28 @@ pub fn content_target(event: &Event) -> Option<ContentTarget> {
             .filter_map(|tag| tag.content())
             .last()
     };
+    let owner = PublicKey::from_hex(last(Alphabet::P, uppercase)?).ok()?;
+    let address = last(Alphabet::A, uppercase).filter(|address| {
+        Coordinate::from_kpi_format(address).is_ok_and(|coordinate| coordinate.public_key == owner)
+    });
+    let id = last(Alphabet::E, uppercase)
+        .or_else(|| {
+            // The parent id is the root revision only when both addresses
+            // agree. For a nested reply it identifies a different event.
+            if uppercase && address.is_some() && last(Alphabet::A, false) == address {
+                last(Alphabet::E, false)
+            } else {
+                None
+            }
+        })
+        .and_then(|id| EventId::from_hex(id).ok());
+    if id.is_none() && address.is_none() {
+        return None;
+    }
     Some(ContentTarget {
-        id: EventId::from_hex(last(Alphabet::E)?).ok()?,
-        address: last(Alphabet::A).map(str::to_owned),
-        owner: PublicKey::from_hex(last(Alphabet::P)?).ok()?,
+        id,
+        address: address.map(str::to_owned),
+        owner,
     })
 }
 
@@ -58,13 +78,13 @@ pub fn content_target(event: &Event) -> Option<ContentTarget> {
 /// A deletion counts only when the owner signed it (NIP-09: a deletion by
 /// anyone else is ignored) and it names the target's id or its address.
 pub fn is_deleted_by_owner(target: &ContentTarget, deletions: &[Event]) -> bool {
-    let id = target.id.to_hex();
+    let id = target.id.map(|id| id.to_hex());
     deletions.iter().any(|deletion| {
         deletion.kind == Kind::EventDeletion
             && deletion.pubkey == target.owner
             && deletion.tags.iter().any(|tag| {
                 let value = tag.content();
-                (tag.kind() == TagKind::e() && value == Some(id.as_str()))
+                (tag.kind() == TagKind::e() && id.is_some() && value == id.as_deref())
                     || (tag.kind() == TagKind::single_letter(Alphabet::A, false)
                         && target.address.is_some()
                         && value == target.address.as_deref())
@@ -74,47 +94,37 @@ pub fn is_deleted_by_owner(target: &ContentTarget, deletions: &[Event]) -> bool 
 
 /// Whether the content `event` interacts with was deleted by its owner.
 ///
-/// Fails open: a lookup that errors or times out answers `false`, so a relay
-/// outage delays a push by at most [`DELETION_LOOKUP_TIMEOUT`] and never
-/// silences it.
+/// Fails open when neither lookup confirms a deletion. A failed lookup
+/// cannot discard a deletion already found by the other lookup.
 pub async fn content_was_deleted(client: &Client, event: &Event, timeout: Duration) -> bool {
     let Some(target) = content_target(event) else {
         return false;
     };
-    let by_owner = Filter::new().kind(Kind::EventDeletion).author(target.owner);
-    let by_id = client.fetch_events(by_owner.clone().event(target.id), timeout);
-    let deletions = match &target.address {
-        Some(address) => {
-            let by_address = client.fetch_events(
-                by_owner.custom_tag(SingleLetterTag::lowercase(Alphabet::A), address),
-                timeout,
-            );
-            let (by_id, by_address) = tokio::join!(by_id, by_address);
-            by_id.and_then(|id_hits| {
-                by_address.map(|address_hits| {
-                    id_hits
-                        .into_iter()
-                        .chain(address_hits)
-                        .collect::<Vec<Event>>()
-                })
-            })
+    // One matching deletion is sufficient. Limit each query to a single hit.
+    let by_owner = Filter::new()
+        .kind(Kind::EventDeletion)
+        .author(target.owner)
+        .limit(1);
+    let by_id = target.id.map(|id| by_owner.clone().event(id));
+    let by_address = target
+        .address
+        .as_ref()
+        .map(|address| by_owner.custom_tag(SingleLetterTag::lowercase(Alphabet::A), address));
+
+    let lookup = async |filter: Option<Filter>| {
+        let Some(filter) = filter else {
+            return false;
+        };
+        match client.fetch_events(filter, timeout).await {
+            Ok(deletions) => is_deleted_by_owner(&target, &deletions.to_vec()),
+            Err(e) => {
+                warn!(event_id = %event.id, error = %e, "Deletion lookup failed");
+                false
+            }
         }
-        None => by_id
-            .await
-            .map(|hits| hits.into_iter().collect::<Vec<Event>>()),
     };
-    match deletions {
-        Ok(deletions) => is_deleted_by_owner(&target, &deletions),
-        Err(e) => {
-            warn!(
-                event_id = %event.id,
-                target_id = %target.id,
-                error = %e,
-                "Deletion lookup failed; sending the push anyway"
-            );
-            false
-        }
-    }
+    let (by_id, by_address) = tokio::join!(lookup(by_id), lookup(by_address));
+    by_id || by_address
 }
 
 #[cfg(test)]
@@ -152,13 +162,13 @@ mod tests {
             .unwrap()
     }
 
-    /// A top-level comment shaped like divine-mobile's NIP-22 comment.
+    /// A NIP-22 top-level comment on an addressable event. The root is an
+    /// address, while the parent also names the revision by event id.
     fn comment(author: &Keys, owner: &Keys, target: &Event, d: &str) -> Event {
         let id = target.id.to_hex();
         let owner_hex = owner.public_key().to_hex();
         let addr = address(owner, d);
         EventBuilder::new(Kind::Custom(1111), "nice")
-            .tag(tag(&["E", &id, "", &owner_hex]))
             .tag(tag(&["A", &addr, ""]))
             .tag(tag(&["K", "34236"]))
             .tag(tag(&["P", &owner_hex]))
@@ -204,7 +214,7 @@ mod tests {
             assert_eq!(
                 found,
                 Some(ContentTarget {
-                    id: target.id,
+                    id: Some(target.id),
                     address: Some(address(&owner, "clip")),
                     owner: owner.public_key(),
                 })
@@ -227,7 +237,7 @@ mod tests {
 
             let found = content_target(&reaction).expect("a reaction has a target");
 
-            assert_eq!(found.id, target.id);
+            assert_eq!(found.id, Some(target.id));
             assert_eq!(found.owner, owner.public_key());
         }
 
@@ -244,7 +254,7 @@ mod tests {
 
             let found = content_target(&repost).expect("a repost has a target");
 
-            assert_eq!(found.id, target.id);
+            assert_eq!(found.id, Some(target.id));
             assert_eq!(found.owner, owner.public_key());
             assert_eq!(found.address, None);
         }
@@ -273,8 +283,37 @@ mod tests {
 
             let found = content_target(&reply).expect("a reply has a root");
 
-            assert_eq!(found.id, target.id);
+            assert_eq!(found.id, Some(target.id));
             assert_eq!(found.owner, owner.public_key());
+        }
+
+        #[test]
+        fn reads_the_revision_of_a_top_level_addressable_comment() {
+            let (owner, commenter) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+
+            let found = content_target(&comment(&commenter, &owner, &target, "clip")).unwrap();
+
+            assert_eq!(found.id, Some(target.id));
+            assert_eq!(found.address, Some(address(&owner, "clip")));
+            assert_eq!(found.owner, owner.public_key());
+        }
+
+        #[test]
+        fn ignores_an_address_owned_by_another_author() {
+            let (owner, liker, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            let reaction = EventBuilder::new(Kind::Reaction, "+")
+                .tag(tag(&["e", &target.id.to_hex()]))
+                .tag(tag(&["a", &address(&other, "clip")]))
+                .tag(tag(&["p", &owner.public_key().to_hex()]))
+                .sign_with_keys(&liker)
+                .unwrap();
+
+            let found = content_target(&reaction).unwrap();
+
+            assert_eq!(found.id, Some(target.id));
+            assert_eq!(found.address, None);
         }
 
         #[test]
@@ -303,7 +342,7 @@ mod tests {
 
         fn target_of(owner: &Keys, target: &Event, d: &str) -> ContentTarget {
             ContentTarget {
-                id: target.id,
+                id: Some(target.id),
                 address: Some(address(owner, d)),
                 owner: owner.public_key(),
             }
@@ -429,6 +468,43 @@ mod tests {
             .await;
 
             assert!(deleted);
+        }
+
+        #[tokio::test]
+        async fn a_reply_with_an_address_only_root_detects_a_deletion() {
+            let (owner, commenter, replier) =
+                (Keys::generate(), Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            let addr = address(&owner, "clip");
+            let parent = comment(&commenter, &owner, &target, "clip");
+            let reply = EventBuilder::new(Kind::Custom(1111), "reply")
+                .tag(tag(&["A", &addr]))
+                .tag(tag(&["K", "34236"]))
+                .tag(tag(&["P", &owner.public_key().to_hex()]))
+                .tag(tag(&["e", &parent.id.to_hex()]))
+                .tag(tag(&["k", "1111"]))
+                .tag(tag(&["p", &commenter.public_key().to_hex()]))
+                .sign_with_keys(&replier)
+                .unwrap();
+
+            let root = content_target(&reply).unwrap();
+            assert_eq!(root.id, None, "the parent's id is not the root id");
+            assert_eq!(root.address.as_deref(), Some(addr.as_str()));
+
+            let (_relay, client) =
+                client_with(&[target, address_only_deletion(&owner, &addr)]).await;
+            assert!(content_was_deleted(&client, &reply, DELETION_LOOKUP_TIMEOUT).await);
+        }
+
+        #[tokio::test]
+        async fn a_top_level_addressable_comment_detects_a_deletion_by_revision_id() {
+            let (owner, commenter) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            let interaction = comment(&commenter, &owner, &target, "clip");
+            let (_relay, client) =
+                client_with(&[target.clone(), deletion(&owner, &target, None)]).await;
+
+            assert!(content_was_deleted(&client, &interaction, DELETION_LOOKUP_TIMEOUT).await);
         }
 
         #[tokio::test]
