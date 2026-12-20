@@ -1433,8 +1433,9 @@ nothing. So a deletion found by address stands unless the revision read shows a
 newer revision; a revision read that comes back empty or fails shows none. The
 service logs `Deletion lookup failed` at `warn` only when
 `profile_client` never added the main relay; a relay it added but cannot reach
-comes back empty like any other. Each skipped push is counted as
-`push_delivery_policy_total{outcome="deleted_target"}` and logged at `debug`.
+comes back empty like any other. Each recipient skipped is counted as
+`push_delivery_policy_total{outcome="deleted_target"}`, and the event is logged
+once at `debug`.
 
 **Known gaps.**
 
@@ -1442,6 +1443,8 @@ comes back empty like any other. Each skipped push is counted as
   be counted in that digest.
 - A reply whose root names only an address cannot match a deletion that names
   only the root's event id.
+- A reply to a comment its author deleted still notifies that author while the
+  video it sits under is live: a comment's target is its root, not its parent.
 
 ## Redis Keys
 
