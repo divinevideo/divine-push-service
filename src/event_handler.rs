@@ -2011,8 +2011,9 @@ fn renders_event_content(notification_type: NotificationType) -> bool {
 /// notifications.
 struct LazyEventData {
     cell: tokio::sync::OnceCell<EventScopedCopy>,
-    // An event may have multiple recipients. Query only when the first
-    // eligible recipient reaches delivery, before claiming or coalescing.
+    /// Whether the owner deleted the content this event interacts with. Looked
+    /// up once, when the first eligible recipient reaches delivery, before
+    /// anything is claimed or coalesced, and reused for the other recipients.
     target_deleted: tokio::sync::OnceCell<bool>,
     /// Whether any target renders the event body, decided over the whole target
     /// list rather than the one recipient that happens to resolve it first.
