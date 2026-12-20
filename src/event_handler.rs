@@ -2012,8 +2012,8 @@ fn renders_event_content(notification_type: NotificationType) -> bool {
 struct LazyEventData {
     cell: tokio::sync::OnceCell<EventScopedCopy>,
     /// Whether the owner deleted the content this event interacts with. Looked
-    /// up once, when the first eligible recipient has claimed delivery and
-    /// before anything is coalesced, and reused for the other recipients.
+    /// up once, by the first recipient to reach `stop_for_deleted_target`, and
+    /// reused for the other recipients.
     target_deleted: tokio::sync::OnceCell<bool>,
     /// Whether any target renders the event body, decided over the whole target
     /// list rather than the one recipient that happens to resolve it first.
@@ -2551,6 +2551,46 @@ async fn delivery_tokens(
     }
 }
 
+/// Whether to stop one recipient's delivery because the owner deleted the
+/// content the event interacts with.
+///
+/// The event loop is sequential, and most public relay interactions have no
+/// eligible push recipient, so the relay lookup waits until the token, mute
+/// and preference gates pass. It also waits for the recipient's claim: a
+/// replayed event, or the same event on another replica, stops at
+/// `AlreadyClaimed` instead of repeating it. A deleted target keeps the claim,
+/// because a deletion is final; a cancelled lookup releases it.
+async fn stop_for_deleted_target(
+    state: &AppState,
+    trigger: &DeliveryTrigger<'_>,
+    copy: &LazyEventData,
+    token: &CancellationToken,
+    recipient_claim: &redis_store::RecipientEventClaim,
+    target_pubkey: &PublicKey,
+) -> Result<bool> {
+    let Some(event) = trigger.nostr_event() else {
+        return Ok(false);
+    };
+    let deleted = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            info!(event_id = %event.id, target_pubkey = %target_pubkey, "Cancelled while checking for a deleted target.");
+            if let Err(e) = redis_store::release_recipient_event_claim(
+                &state.redis_pool,
+                recipient_claim,
+            ).await {
+                error!(event_id = %event.id, target_pubkey = %target_pubkey, error = %e, "Failed to release unstarted recipient claim during cancellation");
+            }
+            return Err(crate::error::ServiceError::Cancelled);
+        }
+        deleted = copy.is_target_deleted(state, event) => deleted,
+    };
+    if deleted {
+        crate::notification_delivery::outcome("deleted_target");
+    }
+    Ok(deleted)
+}
+
 async fn send_notification_trigger_to_user(
     state: &AppState,
     trigger: DeliveryTrigger<'_>,
@@ -2804,31 +2844,25 @@ async fn send_notification_trigger_to_user(
         }
     };
 
-    // The event loop is sequential, and most public relay interactions have
-    // no eligible push recipient, so the relay lookup waits until the token,
-    // mute and preference gates pass. It also waits for the claim: a replayed
-    // event, or the same event on another replica, stops at `AlreadyClaimed`
-    // above instead of repeating it. A deleted target keeps the claim, because
-    // a deletion is final. Coalescing comes after it.
-    if let Some(event) = trigger.nostr_event() {
-        let deleted = tokio::select! {
-            biased;
-            _ = token.cancelled() => {
-                info!(event_id = %event_id, target_pubkey = %target_pubkey, "Cancelled while checking for a deleted target.");
-                if let Err(e) = redis_store::release_recipient_event_claim(
-                    &state.redis_pool,
-                    &recipient_claim,
-                ).await {
-                    error!(event_id = %event_id, target_pubkey = %target_pubkey, error = %e, "Failed to release unstarted recipient claim during cancellation");
-                }
-                return Err(crate::error::ServiceError::Cancelled);
-            }
-            deleted = copy.is_target_deleted(state, event) => deleted,
-        };
-        if deleted {
-            crate::notification_delivery::outcome("deleted_target");
-            return Ok(());
-        }
+    // A like or repost bound for a digest is checked before it joins one.
+    // Every other push is checked after the budget pre-check below, so a push
+    // the budget refuses never waits on the relay.
+    let coalescing = matches!(
+        delivery_type,
+        NotificationType::Like | NotificationType::Repost
+    ) && delivery_mode == preferences::DeliveryMode::Summarized;
+    if coalescing
+        && stop_for_deleted_target(
+            state,
+            &trigger,
+            copy,
+            &token,
+            &recipient_claim,
+            target_pubkey,
+        )
+        .await?
+    {
+        return Ok(());
     }
 
     // Carry the generation retained before preflight into the atomic ingest.
@@ -2840,7 +2874,6 @@ async fn send_notification_trigger_to_user(
         NotificationType::Like | NotificationType::Repost
     ) {
         if let Some(event) = trigger.nostr_event() {
-            let coalescing = delivery_mode == preferences::DeliveryMode::Summarized;
             let target = coalesce_target(event);
             if target.is_none()
                 && (!coalescing || state.settings.service.coalesce_immediate_limit == 0)
@@ -2954,6 +2987,20 @@ async fn send_notification_trigger_to_user(
                 return Err(error);
             }
         }
+    }
+
+    if !coalescing
+        && stop_for_deleted_target(
+            state,
+            &trigger,
+            copy,
+            &token,
+            &recipient_claim,
+            target_pubkey,
+        )
+        .await?
+    {
+        return Ok(());
     }
 
     // This delivery pays for the event's copy — once, for all recipients.
@@ -15744,6 +15791,30 @@ mod tests {
         }
     }
 
+    /// Counts the queries a test relay receives, to see which deliveries ask
+    /// it whether content was deleted.
+    #[derive(Debug)]
+    struct CountQueries(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl nostr_relay_builder::prelude::QueryPolicy for CountQueries {
+        fn admit_query<'a>(
+            &'a self,
+            _: &'a Filter,
+            _: &'a std::net::SocketAddr,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = nostr_relay_builder::prelude::PolicyResult>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                nostr_relay_builder::prelude::PolicyResult::Accept
+            })
+        }
+    }
+
     /// A comment on a video its owner deleted must not tell the owner about
     /// it (divine-mobile#6210), while the same comment on a live video does.
     #[tokio::test]
@@ -15751,26 +15822,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use nostr_relay_builder::prelude::{
-            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, PolicyResult, QueryPolicy,
-            RelayBuilder,
+            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
         };
-
-        #[derive(Debug)]
-        struct CountQueries(Arc<AtomicUsize>);
-
-        impl QueryPolicy for CountQueries {
-            fn admit_query<'a>(
-                &'a self,
-                _: &'a Filter,
-                _: &'a std::net::SocketAddr,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PolicyResult> + Send + 'a>>
-            {
-                Box::pin(async move {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                    PolicyResult::Accept
-                })
-            }
-        }
 
         let pool = test_redis_pool().await.expect("Redis required");
         let owner_keys = Keys::generate();
@@ -16151,6 +16204,87 @@ mod tests {
         assert!(
             exists(disposition(&on_live)).await,
             "a like on a live video is still coalesced"
+        );
+
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+    }
+
+    /// The budget pre-check is there so likes the budget will refuse do no
+    /// slow work on the sequential handler. The deletion lookup is slow work:
+    /// a push refused because the recipient has the app open makes no read.
+    #[tokio::test]
+    async fn a_push_the_budget_refuses_makes_no_deletion_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner_keys = Keys::generate();
+        let owner = owner_keys.public_key();
+        let token = format!("deleted-target-active-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        crate::activity::record_activity(
+            &pool,
+            &owner,
+            &crate::activity::ActivityUpdate {
+                session_id: uuid::Uuid::new_v4(),
+                sequence: 1,
+                visit: 1,
+                state: crate::activity::ActivityState::Foreground,
+            },
+        )
+        .await
+        .unwrap();
+
+        let queries = Arc::new(AtomicUsize::new(0));
+        let relay =
+            LocalRelay::new(RelayBuilder::default().query_policy(CountQueries(queries.clone())));
+        relay.run().await.expect("mock relay starts");
+        let client = Client::default();
+        client
+            .add_relay(relay.url().await)
+            .await
+            .expect("add mock relay");
+        client.connect().await;
+        client
+            .wait_for_connection(std::time::Duration::from_secs(10))
+            .await;
+
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        state.profile_client = Arc::new(client);
+        state.settings.nostr.relay_url = relay.url().await.to_string();
+
+        let video = EventBuilder::new(Kind::Custom(34236), "")
+            .tag(Tag::identifier("clip"))
+            .sign_with_keys(&owner_keys)
+            .unwrap();
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(video.id))
+            .tag(Tag::parse(["a", &format!("34236:{}:clip", owner.to_hex())]).unwrap())
+            .tag(Tag::public_key(owner))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+
+        handle_content_event(&state, &like, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            mock.get_sent_messages().is_empty(),
+            "the open app refuses the push"
+        );
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            0,
+            "a refused push must not wait on the relay"
         );
 
         redis_store::remove_token(&pool, &owner, &token)
