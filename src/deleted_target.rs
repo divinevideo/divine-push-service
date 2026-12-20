@@ -597,6 +597,26 @@ mod tests {
             ));
         }
 
+        /// A revision read that fails shows no newer revision, like one the
+        /// relay leaves unanswered, so a deletion found by address stands.
+        #[test]
+        fn a_failed_revision_read_keeps_an_address_deletion_standing() {
+            let owner = Keys::generate();
+            let revision = at(&owner, 900);
+            let target = ContentTarget {
+                id: Some(revision.id),
+                address: Some(address(&owner, "clip")),
+                owner: owner.public_key(),
+            };
+
+            assert!(deleted_given(
+                &target,
+                None,
+                Some(vec![deletion_at(&owner, 1_000)]),
+                None,
+            ));
+        }
+
         #[test]
         fn reads_an_identifier_that_contains_a_colon() {
             let owner = Keys::generate().public_key().to_hex();
