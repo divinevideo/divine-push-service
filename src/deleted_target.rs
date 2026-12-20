@@ -187,7 +187,7 @@ pub async fn content_was_deleted(client: &Client, event: &Event, timeout: Durati
 mod tests {
     use super::*;
     use nostr_relay_builder::prelude::{
-        LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
+        LocalRelay, MemoryDatabase, MemoryDatabaseOptions, PolicyResult, QueryPolicy, RelayBuilder,
     };
 
     const VIDEO_KIND: u16 = 34236;
@@ -727,7 +727,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_lookup_with_no_reachable_relay_fails_open() {
+        async fn a_lookup_with_no_relay_configured_fails_open() {
             let (owner, liker) = (Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
             let client = Client::default();
@@ -740,6 +740,69 @@ mod tests {
             .await;
 
             assert!(!deleted);
+        }
+
+        /// Holds every query far past any lookup timeout.
+        #[derive(Debug)]
+        struct StallQueries;
+
+        impl QueryPolicy for StallQueries {
+            fn admit_query<'a>(
+                &'a self,
+                _: &'a Filter,
+                _: &'a std::net::SocketAddr,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PolicyResult> + Send + 'a>>
+            {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    PolicyResult::Accept
+                })
+            }
+        }
+
+        /// A relay that holds the owner's deletion but does not answer in time.
+        /// The lookup gives up at its timeout and lets the push through.
+        #[tokio::test]
+        async fn a_lookup_the_relay_does_not_answer_in_time_fails_open_at_the_timeout() {
+            let (owner, liker) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            let addr = address(&owner, "clip");
+            let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+                events: true,
+                max_events: None,
+            });
+            for event in [target.clone(), deletion(&owner, &target, Some(&addr))] {
+                assert!(database.save_event(&event).await.unwrap().is_success());
+            }
+            let relay = LocalRelay::new(
+                RelayBuilder::default()
+                    .database(database)
+                    .query_policy(StallQueries),
+            );
+            relay.run().await.expect("mock relay starts");
+            let client = Client::default();
+            client
+                .add_relay(relay.url().await)
+                .await
+                .expect("add mock relay");
+            client.connect().await;
+            client.wait_for_connection(Duration::from_secs(10)).await;
+
+            let timeout = Duration::from_millis(300);
+            let started = std::time::Instant::now();
+            let deleted = tokio::time::timeout(
+                Duration::from_secs(5),
+                content_was_deleted(&client, &like(&liker, &owner, &target, "clip"), timeout),
+            )
+            .await
+            .expect("the lookup gives up at its own timeout");
+
+            assert!(!deleted);
+            assert!(
+                started.elapsed() >= timeout,
+                "the lookup waited for the relay until the timeout: {:?}",
+                started.elapsed()
+            );
         }
     }
 }
