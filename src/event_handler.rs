@@ -16033,4 +16033,128 @@ mod tests {
             .await
             .unwrap();
     }
+
+    /// A Summarized recipient's likes are coalesced into digests. A like on a
+    /// video its owner deleted must be dropped before it joins one, while a
+    /// like on a live video still records its coalescing decision.
+    #[tokio::test]
+    async fn likes_on_a_video_its_owner_deleted_never_reach_a_digest() {
+        use nostr_relay_builder::prelude::{
+            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
+        };
+
+        let _guard = crate::coalesce::test_lock().lock().await;
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner_keys = Keys::generate();
+        let owner = owner_keys.public_key();
+        let token = format!("deleted-target-digest-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        choose_delivery(&pool, &owner, preferences::DeliveryMode::Summarized).await;
+
+        let video = |d: &str| {
+            EventBuilder::new(Kind::Custom(34236), "")
+                .tag(Tag::identifier(d))
+                .sign_with_keys(&owner_keys)
+                .unwrap()
+        };
+        let address = |d: &str| format!("34236:{}:{d}", owner.to_hex());
+        let (deleted_video, live_video) = (video("deleted"), video("live"));
+        let deletion = EventBuilder::new(Kind::EventDeletion, "")
+            .tag(Tag::event(deleted_video.id))
+            .tag(Tag::parse(["a", &address("deleted")]).unwrap())
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .sign_with_keys(&owner_keys)
+            .unwrap();
+        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        for event in [&deleted_video, &live_video, &deletion] {
+            assert!(database.save_event(event).await.unwrap().is_success());
+        }
+        let relay = LocalRelay::new(RelayBuilder::default().database(database));
+        relay.run().await.expect("mock relay starts");
+        let client = Client::default();
+        client
+            .add_relay(relay.url().await)
+            .await
+            .expect("add mock relay");
+        client.connect().await;
+        client
+            .wait_for_connection(std::time::Duration::from_secs(10))
+            .await;
+
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        state.profile_client = Arc::new(client);
+        state.settings.nostr.relay_url = relay.url().await.to_string();
+
+        let like_on = |target: &Event, d: &str| {
+            EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::event(target.id))
+                .tag(Tag::parse(["a", &address(d)]).unwrap())
+                .tag(Tag::public_key(owner))
+                .tag(Tag::parse(["k", "34236"]).unwrap())
+                .sign_with_keys(&Keys::generate())
+                .unwrap()
+        };
+        let disposition = |like: &Event| {
+            format!(
+                "{}{}:{}",
+                crate::coalesce::DISP_PREFIX,
+                like.id.to_hex(),
+                owner.to_hex()
+            )
+        };
+        let exists = |key: String| {
+            let pool = pool.clone();
+            async move {
+                let mut conn = pool.get().await.unwrap();
+                redis::cmd("EXISTS")
+                    .arg(key)
+                    .query_async::<i64>(&mut *conn)
+                    .await
+                    .unwrap()
+                    == 1
+            }
+        };
+
+        let on_deleted = like_on(&deleted_video, "deleted");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        {
+            let _local = metrics::set_default_local_recorder(&recorder);
+            handle_content_event(&state, &on_deleted, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        metrics.run_upkeep();
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(r#"push_delivery_policy_total{outcome="deleted_target"} 1"#),
+            "the skip is counted: {rendered}"
+        );
+        assert!(
+            !exists(disposition(&on_deleted)).await,
+            "a like on a deleted video records no coalescing decision"
+        );
+        assert!(mock.get_sent_messages().is_empty());
+
+        let on_live = like_on(&live_video, "live");
+        handle_content_event(&state, &on_live, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            exists(disposition(&on_live)).await,
+            "a like on a live video is still coalesced"
+        );
+
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+    }
 }
