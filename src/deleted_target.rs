@@ -78,27 +78,54 @@ pub fn content_target(event: &Event) -> Option<ContentTarget> {
 /// A deletion counts only when the owner signed it (NIP-09: a deletion by
 /// anyone else is ignored) and it names the target's id or its address.
 pub fn is_deleted_by_owner(target: &ContentTarget, deletions: &[Event]) -> bool {
+    deletions
+        .iter()
+        .any(|deletion| is_owners_deletion_of(target, deletion))
+}
+
+/// Whether `deletion` is the owner's verified deletion naming `target`'s id or address.
+fn is_owners_deletion_of(target: &ContentTarget, deletion: &Event) -> bool {
     let id = target.id.map(|id| id.to_hex());
-    deletions.iter().any(|deletion| {
-        deletion.kind == Kind::EventDeletion
-            && deletion.pubkey == target.owner
-            && deletion.tags.iter().any(|tag| {
-                let value = tag.content();
-                (tag.kind() == TagKind::e() && id.is_some() && value == id.as_deref())
-                    || (tag.kind() == TagKind::single_letter(Alphabet::A, false)
-                        && target.address.is_some()
-                        && value == target.address.as_deref())
-            })
-            // The SDK can skip verification for previously seen event ids.
-            // Verify the actual returned deletion before suppressing a push.
-            && deletion.verify().is_ok()
-    })
+    deletion.kind == Kind::EventDeletion
+        && deletion.pubkey == target.owner
+        && deletion.tags.iter().any(|tag| {
+            let value = tag.content();
+            (tag.kind() == TagKind::e() && id.is_some() && value == id.as_deref())
+                || (tag.kind() == TagKind::single_letter(Alphabet::A, false)
+                    && target.address.is_some()
+                    && value == target.address.as_deref())
+        })
+        // The SDK can skip verification for previously seen event ids.
+        // Verify the actual returned deletion before suppressing a push.
+        && deletion.verify().is_ok()
+}
+
+/// Whether an address deletion still covers the newest revision at its address.
+///
+/// NIP-09 limits an `a` deletion to the revisions published up to its
+/// `created_at`. Divine derives a video's `d` tag from its file, so posting
+/// the same file again after deleting it reuses the address: that later
+/// revision is live, and interactions with it must still notify the owner.
+/// No revision at all means nothing at the address outlived the deletion.
+fn covers_newest_revision(deletion: &Event, revisions: &[Event]) -> bool {
+    revisions
+        .iter()
+        .all(|revision| revision.created_at <= deletion.created_at)
+}
+
+/// The kind and `d` identifier an address names. Unlike
+/// `Coordinate::from_kpi_format`, keeps an identifier that contains `:`.
+fn kind_and_identifier(address: &str) -> Option<(Kind, &str)> {
+    let mut parts = address.splitn(3, ':');
+    let kind = parts.next()?.parse::<u16>().ok().map(Kind::from)?;
+    parts.next()?;
+    Some((kind, parts.next()?))
 }
 
 /// Whether the content `event` interacts with was deleted by its owner.
 ///
-/// Fails open when neither lookup confirms a deletion. A failed lookup
-/// cannot discard a deletion already found by the other lookup.
+/// Fails open when no lookup confirms a deletion. A failed lookup cannot
+/// discard a deletion already found by another lookup.
 pub async fn content_was_deleted(client: &Client, event: &Event, timeout: Duration) -> bool {
     let Some(target) = content_target(event) else {
         return false;
@@ -113,21 +140,47 @@ pub async fn content_was_deleted(client: &Client, event: &Event, timeout: Durati
         .address
         .as_ref()
         .map(|address| by_owner.custom_tag(SingleLetterTag::lowercase(Alphabet::A), address));
+    let revision = target.address.as_deref().and_then(kind_and_identifier);
+    let newest_revision = revision.map(|(kind, identifier)| {
+        Filter::new()
+            .kind(kind)
+            .author(target.owner)
+            .identifier(identifier)
+            .limit(1)
+    });
 
-    let lookup = async |filter: Option<Filter>| {
-        let Some(filter) = filter else {
-            return false;
-        };
-        match client.fetch_events(filter, timeout).await {
-            Ok(deletions) => is_deleted_by_owner(&target, &deletions.to_vec()),
-            Err(e) => {
-                warn!(event_id = %event.id, error = %e, "Deletion lookup failed");
-                false
-            }
+    let fetch = async |filter: Option<Filter>| match client.fetch_events(filter?, timeout).await {
+        Ok(events) => Some(events.to_vec()),
+        Err(e) => {
+            warn!(event_id = %event.id, error = %e, "Deletion lookup failed");
+            None
         }
     };
-    let (by_id, by_address) = tokio::join!(lookup(by_id), lookup(by_address));
-    by_id || by_address
+    // The revision read runs alongside the deletion reads, so it adds no wait.
+    let (by_id, by_address, revisions) =
+        tokio::join!(fetch(by_id), fetch(by_address), fetch(newest_revision));
+
+    if by_id.is_some_and(|deletions| is_deleted_by_owner(&target, &deletions)) {
+        return true;
+    }
+    // A deletion found by address stands only while nothing newer has been
+    // published at the address, so it also needs the revision read.
+    let (Some(deletions), Some(revisions), Some((kind, identifier))) =
+        (by_address, revisions, revision)
+    else {
+        return false;
+    };
+    let revisions: Vec<Event> = revisions
+        .into_iter()
+        .filter(|revision| {
+            revision.pubkey == target.owner
+                && revision.kind == kind
+                && revision.tags.identifier() == Some(identifier)
+        })
+        .collect();
+    deletions.iter().any(|deletion| {
+        is_owners_deletion_of(&target, deletion) && covers_newest_revision(deletion, &revisions)
+    })
 }
 
 #[cfg(test)]
@@ -427,6 +480,63 @@ mod tests {
         }
     }
 
+    mod covers_newest_revision {
+        use super::*;
+
+        fn at(owner: &Keys, created_at: u64) -> Event {
+            EventBuilder::new(Kind::Custom(VIDEO_KIND), "")
+                .tag(Tag::identifier("clip"))
+                .custom_created_at(Timestamp::from(created_at))
+                .sign_with_keys(owner)
+                .unwrap()
+        }
+
+        fn deletion_at(owner: &Keys, created_at: u64) -> Event {
+            EventBuilder::new(Kind::EventDeletion, "")
+                .tag(tag(&["a", &address(owner, "clip")]))
+                .custom_created_at(Timestamp::from(created_at))
+                .sign_with_keys(owner)
+                .unwrap()
+        }
+
+        #[test]
+        fn covers_a_revision_published_before_or_with_the_deletion() {
+            let owner = Keys::generate();
+            let deletion = deletion_at(&owner, 1_000);
+
+            assert!(covers_newest_revision(&deletion, &[at(&owner, 999)]));
+            assert!(covers_newest_revision(&deletion, &[at(&owner, 1_000)]));
+        }
+
+        #[test]
+        fn does_not_cover_a_revision_published_after_the_deletion() {
+            let owner = Keys::generate();
+
+            assert!(!covers_newest_revision(
+                &deletion_at(&owner, 1_000),
+                &[at(&owner, 1_001)]
+            ));
+        }
+
+        #[test]
+        fn covers_an_address_with_no_revision_left() {
+            let owner = Keys::generate();
+
+            assert!(covers_newest_revision(&deletion_at(&owner, 1_000), &[]));
+        }
+
+        #[test]
+        fn reads_an_identifier_that_contains_a_colon() {
+            let owner = Keys::generate().public_key().to_hex();
+
+            assert_eq!(
+                kind_and_identifier(&format!("34236:{owner}:a:b")),
+                Some((Kind::Custom(VIDEO_KIND), "a:b"))
+            );
+            assert_eq!(kind_and_identifier("not-an-address"), None);
+        }
+    }
+
     mod content_was_deleted {
         use super::*;
 
@@ -530,6 +640,70 @@ mod tests {
                 client_with(&[target.clone(), deletion(&owner, &target, None)]).await;
 
             assert!(content_was_deleted(&client, &interaction, DELETION_LOOKUP_TIMEOUT).await);
+        }
+
+        /// The owner deletes a video, then posts the same file again. Divine
+        /// derives the `d` tag from the file, so the new video has the same
+        /// address as the deleted one, and the old deletion's `a` tag names it.
+        /// NIP-09 limits an address deletion to revisions published up to its
+        /// `created_at`, so the new video is live.
+        async fn republished_at_a_deleted_address(owner: &Keys) -> (Event, LocalRelay, Client) {
+            let now = Timestamp::now().as_secs();
+            let at = |secs: u64| Timestamp::from(secs);
+            let first = EventBuilder::new(Kind::Custom(VIDEO_KIND), "")
+                .tag(Tag::identifier("clip"))
+                .custom_created_at(at(now - 20))
+                .sign_with_keys(owner)
+                .unwrap();
+            let deleted = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(tag(&["e", &first.id.to_hex()]))
+                .tag(tag(&["a", &address(owner, "clip")]))
+                .tag(tag(&["k", "34236"]))
+                .custom_created_at(at(now - 10))
+                .sign_with_keys(owner)
+                .unwrap();
+            let republished = EventBuilder::new(Kind::Custom(VIDEO_KIND), "")
+                .tag(Tag::identifier("clip"))
+                .custom_created_at(at(now))
+                .sign_with_keys(owner)
+                .unwrap();
+            let (relay, client) = client_with(&[first, deleted, republished.clone()]).await;
+            (republished, relay, client)
+        }
+
+        #[tokio::test]
+        async fn a_like_on_a_video_republished_at_a_deleted_address_is_not_deleted() {
+            let (owner, liker) = (Keys::generate(), Keys::generate());
+            let (republished, _relay, client) = republished_at_a_deleted_address(&owner).await;
+
+            let deleted = content_was_deleted(
+                &client,
+                &like(&liker, &owner, &republished, "clip"),
+                DELETION_LOOKUP_TIMEOUT,
+            )
+            .await;
+
+            assert!(!deleted);
+        }
+
+        #[tokio::test]
+        async fn a_reply_under_a_video_republished_at_a_deleted_address_is_not_deleted() {
+            let (owner, commenter, replier) =
+                (Keys::generate(), Keys::generate(), Keys::generate());
+            let (republished, _relay, client) = republished_at_a_deleted_address(&owner).await;
+            let parent = comment(&commenter, &owner, &republished, "clip");
+            // An address-only root: the lookup has no event id to go on.
+            let reply = EventBuilder::new(Kind::Custom(1111), "reply")
+                .tag(tag(&["A", &address(&owner, "clip")]))
+                .tag(tag(&["K", "34236"]))
+                .tag(tag(&["P", &owner.public_key().to_hex()]))
+                .tag(tag(&["e", &parent.id.to_hex()]))
+                .tag(tag(&["k", "1111"]))
+                .tag(tag(&["p", &commenter.public_key().to_hex()]))
+                .sign_with_keys(&replier)
+                .unwrap();
+
+            assert!(!content_was_deleted(&client, &reply, DELETION_LOOKUP_TIMEOUT).await);
         }
 
         #[tokio::test]

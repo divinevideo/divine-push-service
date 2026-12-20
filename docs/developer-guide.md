@@ -1398,7 +1398,11 @@ the owner's.
 content's event id in an `e` tag or its address in an `a` tag. A deletion signed
 by anyone else is ignored. The service checks each returned deletion's id and
 signature itself, because the relay client skips verification for an event id
-it has already verified.
+it has already verified. A deletion that names only the address covers only the
+revisions published up to its `created_at`, as NIP-09 says. The apps derive a
+video's `d` tag from its file, so posting the same file again after deleting it
+reuses the address; that later video is live, and its likes, reposts and
+comments still notify the owner.
 
 **Where it is checked.** In `send_notification_trigger_to_user`, when the first
 recipient has passed the token, mute and preference gates, and before anything
@@ -1406,13 +1410,15 @@ is claimed, coalesced or charged to a budget. The answer is reused for the
 event's other recipients, and an event nobody can be pushed for makes no relay
 read. Mentions, new posts and direct messages are not checked.
 
-**Cost and failure.** Up to two queries run in parallel on the main relay
-client, `#e` when the content's event id is known and `#a` when the interaction
-names an address, each asking for one result, with a three-second timeout
-(`DELETION_LOOKUP_TIMEOUT`). Events are handled one at a time, so a slow relay
-delays the events behind it by up to that long. When neither query confirms a
-deletion, including when both fail or time out, the push is sent; a deletion
-one query found still counts if the other fails. A failed query is logged at
+**Cost and failure.** Up to three queries run in parallel on the main relay
+client, each asking for one result, with a three-second timeout
+(`DELETION_LOOKUP_TIMEOUT`): `#e` when the content's event id is known, and,
+when the interaction names an address, `#a` plus a read of the newest revision
+at that address. Events are handled one at a time, so a slow relay delays the
+events behind it by up to that long. When no query confirms a deletion,
+including when they fail or time out, the push is sent; a deletion one query
+found still counts if another fails. If the revision read finds nothing, the
+address deletion stands. A failed query is logged at
 `warn` as `Deletion lookup failed`, and a skipped push at `debug`. No metric
 counts either.
 
@@ -1420,9 +1426,6 @@ counts either.
 
 - A like or repost already buffered for a digest before the deletion can still
   be counted in that digest.
-- A deletion by address covers every revision at that address, including one
-  republished after the deletion: telling them apart would need a third read for
-  the revision's timestamp.
 - A reply whose root names only an address cannot match a deletion that names
   only the root's event id.
 
