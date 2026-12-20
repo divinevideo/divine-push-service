@@ -2559,7 +2559,9 @@ async fn delivery_tokens(
 /// and preference gates pass. It also waits for the recipient's claim: a
 /// replayed event, or the same event on another replica, stops at
 /// `AlreadyClaimed` instead of repeating it. A deleted target keeps the claim,
-/// because a deletion is final; a cancelled lookup releases it.
+/// so a replay does not ask again; a push skipped wrongly, as for a video
+/// posted again at a deleted address before the relay stored it, is therefore
+/// not retried. A cancelled lookup releases the claim.
 async fn stop_for_deleted_target(
     state: &AppState,
     trigger: &DeliveryTrigger<'_>,

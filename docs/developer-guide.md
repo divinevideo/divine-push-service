@@ -1389,12 +1389,11 @@ did. `src/deleted_target.rs` holds the whole feature.
 **What the interaction is about.** For a like (kind 7) or repost (kind 16), the
 last `e`, `a` and `p` tags. NIP-25 asks a reaction's target to be its last `e`
 and `p`; the last `a`, and reposts, are read the same way. For a comment (kind
-1111), its
-NIP-22 root: `E` or `A`, with `P` as the owner, so a reply anywhere under a
-deleted video is covered too. When a top-level comment's root names an address
-but no event id, the revision's id comes from its parent `e`, provided its parent
-`a` names the same address. An address counts only when the pubkey inside it is
-the owner's.
+1111), its NIP-22 root: `E` or `A`, with `P` as the owner, so a reply anywhere
+under a deleted video is covered too. When a top-level comment's root names an
+address but no event id, the revision's id comes from its parent `e`, provided
+its parent `a` names the same address. An address counts only when the pubkey
+inside it is the owner's.
 
 **What counts as a deletion.** A kind 5 event signed by the owner that names the
 content's event id in an `e` tag or its address in an `a` tag. A deletion signed
@@ -1406,19 +1405,21 @@ video's `d` tag from its file, so posting the same file again after deleting it
 reuses the address; that later video is live, and its likes, reposts and
 comments still notify the owner.
 
-**Where it is checked.** In `send_notification_trigger_to_user`, once the first
-recipient has passed the token, mute and preference gates and claimed its
+**Where it is checked.** In `send_notification_trigger_to_user`, for each
+recipient that has passed the token, mute and preference gates and claimed its
 delivery. A like or repost bound for a digest (Summarized mode) is checked
 before it joins one. Every other push is checked after the read-only budget
 pre-check allows it and before its copy is resolved, so a push the budget
 refuses, for instance because the app is open, never waits on the relay;
-nothing has been reserved by then. The answer is reused for the event's other
-recipients, and an event nobody can be pushed for makes no relay read. Because
-the claim comes first, a replayed event, or
-the same event on another replica, stops at the claim without asking the relay
-again. A deleted target keeps the claim, since a deletion is final; a shutdown
-during the lookup releases it, so the replay retries. Mentions, new posts and
-direct messages are not checked.
+nothing has been reserved by then. The first recipient to reach the check asks
+the relay, and the event's other recipients reuse its answer, so an event
+nobody can be pushed for makes no relay read. Because the claim comes first, a
+replayed event, or the same event on another replica, stops at the claim
+without asking the relay again. A skipped push keeps the claim, so a replay
+does not ask again either; that includes a push skipped wrongly in the
+re-posted video case under known gaps, which is therefore not retried. A
+shutdown during the lookup releases the claim, so the replay retries. Mentions,
+new posts and direct messages are not checked.
 
 **Cost and failure.** Two queries go to the main relay together, each asking
 for one result with a three-second timeout (`DELETION_LOOKUP_TIMEOUT`): `#e`
@@ -1432,16 +1433,16 @@ three seconds, or six when that third read is needed. The queries go through
 only the first time it sees it, so a video revision fetched on the client that
 carries the live subscription would never reach the listener, and its own
 new-post and mention pushes would be lost. Events are handled one at a time, so
-a slow relay delays the events behind it by as long. When no query confirms a deletion,
-including when they fail or time out, the push is sent; a deletion one query
-found still counts if another fails. The relay client reports a relay that
-fails or does not answer in time as an empty result, logging the failure
+a slow relay delays the events behind it by as long. When no query confirms a
+deletion, including when they fail or time out, the push is sent; a deletion
+one query found still counts if another fails. The relay client reports a relay
+that fails or does not answer in time as an empty result, logging the failure
 itself, so the service cannot tell an unanswered query from one that found
 nothing. So a deletion found by address stands unless the revision read shows a
 newer revision; a revision read that comes back empty or fails shows none. The
-service logs `Deletion lookup failed` at `warn` only when
-`profile_client` never added the main relay; a relay it added but cannot reach
-comes back empty like any other. Each recipient skipped is counted as
+service logs `Deletion lookup failed` at `warn` only when `profile_client`
+never added the main relay; a relay it added but cannot reach comes back empty
+like any other. Each recipient skipped is counted as
 `push_delivery_policy_total{outcome="deleted_target"}`, and the event is logged
 once at `debug`.
 
@@ -1450,8 +1451,8 @@ once at `debug`.
 - Until the relay has stored a deletion, the lookup cannot see it. Divine's
   relay answers these reads from ClickHouse, which holds an event only once its
   write batch is flushed: every 180 s as deployed (`BATCH_INTERVAL_MS`), or
-  later if a flush is retried. Likes, reposts and comments in that window
-  still push. The relay keeps unstored events in memory only to serve
+  later if a flush is retried, and the relay's short read cache can add a few
+  seconds more. Likes, reposts and comments in that window still push. The relay keeps unstored events in memory only to serve
   replaceable revisions, and only when it runs with
   `RELAY_SERVE_QUEUED_REVISIONS` (off by default); it records deletions there
   only to hide the revisions they cover, and never serves one.
