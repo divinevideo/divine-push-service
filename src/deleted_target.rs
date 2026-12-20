@@ -173,14 +173,32 @@ pub async fn content_was_deleted(
     // The revision read runs alongside the deletion reads, so it adds no wait.
     let (by_id, by_address, revisions) =
         tokio::join!(fetch(by_id), fetch(by_address), fetch(newest_revision));
+    deleted_given(&target, by_id, by_address, revisions)
+}
 
-    if by_id.is_some_and(|deletions| is_deleted_by_owner(&target, &deletions)) {
+/// Decides from what the three reads returned; `None` is a read that was not
+/// made or failed.
+fn deleted_given(
+    target: &ContentTarget,
+    by_id: Option<Vec<Event>>,
+    by_address: Option<Vec<Event>>,
+    revisions: Option<Vec<Event>>,
+) -> bool {
+    // Only a deletion naming the id counts from the `#e` read. One that names
+    // just the address, which a relay should not return here, still has to
+    // pass the revision check below.
+    let id_only = ContentTarget {
+        address: None,
+        ..target.clone()
+    };
+    if by_id.is_some_and(|deletions| is_deleted_by_owner(&id_only, &deletions)) {
         return true;
     }
     // A deletion found by address stands unless the revision read shows
     // something newer published at the address. A failed read shows nothing,
     // the same as one the relay left unanswered, which the relay client
     // already reports as empty.
+    let revision = target.address.as_deref().and_then(kind_and_identifier);
     let (Some(deletions), Some((kind, identifier))) = (by_address, revision) else {
         return false;
     };
@@ -194,7 +212,7 @@ pub async fn content_was_deleted(
         })
         .collect();
     deletions.iter().any(|deletion| {
-        is_owners_deletion_of(&target, deletion) && covers_newest_revision(deletion, &revisions)
+        is_owners_deletion_of(target, deletion) && covers_newest_revision(deletion, &revisions)
     })
 }
 
@@ -538,6 +556,27 @@ mod tests {
             let owner = Keys::generate();
 
             assert!(covers_newest_revision(&deletion_at(&owner, 1_000), &[]));
+        }
+
+        /// The `#e` read should only return deletions naming the id, but the
+        /// relay client does not check results against the filter. An
+        /// address-only deletion arriving there must not skip the revision check.
+        #[test]
+        fn an_address_deletion_from_the_id_read_still_needs_the_revision_check() {
+            let owner = Keys::generate();
+            let republished = at(&owner, 1_001);
+            let target = ContentTarget {
+                id: Some(republished.id),
+                address: Some(address(&owner, "clip")),
+                owner: owner.public_key(),
+            };
+
+            assert!(!deleted_given(
+                &target,
+                Some(vec![deletion_at(&owner, 1_000)]),
+                None,
+                Some(vec![republished]),
+            ));
         }
 
         #[test]
