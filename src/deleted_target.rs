@@ -436,7 +436,14 @@ mod tests {
                 max_events: None,
             });
             for event in events {
-                database.save_event(event).await.expect("seed relay event");
+                assert!(
+                    database
+                        .save_event(event)
+                        .await
+                        .expect("seed relay event")
+                        .is_success(),
+                    "test event was rejected by the relay database"
+                );
             }
             let relay = LocalRelay::new(RelayBuilder::default().database(database));
             relay.run().await.expect("mock relay starts");
@@ -529,12 +536,11 @@ mod tests {
         async fn a_like_on_a_live_video_is_not_deleted() {
             let (owner, liker, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
-            // A stranger's deletion naming the video is stored too: it must not count.
-            let (_relay, client) = client_with(&[
-                target.clone(),
-                deletion(&stranger, &target, Some(&address(&owner, "clip"))),
-            ])
-            .await;
+            // A relay can store an id-only deletion before it knows the target
+            // and its author. Seed it first so the foreign deletion is actually
+            // present when the client performs its lookup.
+            let (_relay, client) =
+                client_with(&[deletion(&stranger, &target, None), target.clone()]).await;
 
             let deleted = content_was_deleted(
                 &client,
