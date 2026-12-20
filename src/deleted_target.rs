@@ -89,6 +89,9 @@ pub fn is_deleted_by_owner(target: &ContentTarget, deletions: &[Event]) -> bool 
                         && target.address.is_some()
                         && value == target.address.as_deref())
             })
+            // The SDK can skip verification for previously seen event ids.
+            // Verify the actual returned deletion before suppressing a push.
+            && deletion.verify().is_ok()
     })
 }
 
@@ -379,6 +382,21 @@ mod tests {
                 &target_of(&owner, &target, "clip"),
                 &[deletion(&stranger, &target, Some(&address(&owner, "clip")))]
             ));
+        }
+
+        #[test]
+        fn ignores_a_deletion_with_an_invalid_id_or_signature() {
+            let (owner, stranger) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            let valid = deletion(&owner, &target, None);
+            let mut invalid_id = valid.clone();
+            invalid_id.content = "changed".to_string();
+            let mut invalid_signature = valid;
+            invalid_signature.sig = deletion(&stranger, &target, None).sig;
+
+            let target = target_of(&owner, &target, "clip");
+            assert!(!is_deleted_by_owner(&target, &[invalid_id]));
+            assert!(!is_deleted_by_owner(&target, &[invalid_signature]));
         }
 
         #[test]
