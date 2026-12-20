@@ -1415,11 +1415,15 @@ again. A deleted target keeps the claim, since a deletion is final; a shutdown
 during the lookup releases it, so the replay retries. Mentions, new posts and
 direct messages are not checked.
 
-**Cost and failure.** Up to three queries run in parallel on the main relay
-client, each asking for one result, with a three-second timeout
+**Cost and failure.** Up to three queries run in parallel against the main
+relay, each asking for one result, with a three-second timeout
 (`DELETION_LOOKUP_TIMEOUT`): `#e` when the content's event id is known, and,
 when the interaction names an address, `#a` plus a read of the newest revision
-at that address. Events are handled one at a time, so a slow relay delays the
+at that address. They go through `profile_client`, never `nostr_client`: the
+relay client announces an event id only the first time it sees it, so a video
+revision fetched on the client that carries the live subscription would never
+reach the listener, and its own new-post and mention pushes would be lost.
+Events are handled one at a time, so a slow relay delays the
 events behind it by up to that long. When no query confirms a deletion,
 including when they fail or time out, the push is sent; a deletion one query
 found still counts if another fails. The relay client reports a relay that
@@ -1427,7 +1431,8 @@ fails or does not answer in time as an empty result, logging the failure
 itself, so the service cannot tell an unanswered query from one that found
 nothing: if the revision read comes back empty either way, the address
 deletion stands. The service logs `Deletion lookup failed` at `warn` only when
-the client has no relay to ask. Each skipped push is counted as
+`profile_client` never added the main relay; a relay it added but cannot reach
+comes back empty like any other. Each skipped push is counted as
 `push_delivery_policy_total{outcome="deleted_target"}` and logged at `debug`.
 
 **Known gaps.**

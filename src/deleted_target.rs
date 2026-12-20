@@ -122,11 +122,22 @@ fn kind_and_identifier(address: &str) -> Option<(Kind, &str)> {
     Some((kind, parts.next()?))
 }
 
-/// Whether the content `event` interacts with was deleted by its owner.
+/// Whether the content `event` interacts with was deleted by its owner,
+/// asking only `relay` through `client`.
+///
+/// `client` must not be the one the live listener reads notifications from.
+/// The SDK announces an event id only the first time a client sees it, so a
+/// video revision fetched here on that client would never reach the listener,
+/// and its own new-post and mention pushes would be lost.
 ///
 /// Fails open when no lookup confirms a deletion. A failed lookup cannot
 /// discard a deletion already found by another lookup.
-pub async fn content_was_deleted(client: &Client, event: &Event, timeout: Duration) -> bool {
+pub async fn content_was_deleted(
+    client: &Client,
+    relay: &str,
+    event: &Event,
+    timeout: Duration,
+) -> bool {
     let Some(target) = content_target(event) else {
         return false;
     };
@@ -149,7 +160,10 @@ pub async fn content_was_deleted(client: &Client, event: &Event, timeout: Durati
             .limit(1)
     });
 
-    let fetch = async |filter: Option<Filter>| match client.fetch_events(filter?, timeout).await {
+    let fetch = async |filter: Option<Filter>| match client
+        .fetch_events_from([relay], filter?, timeout)
+        .await
+    {
         Ok(events) => Some(events.to_vec()),
         Err(e) => {
             warn!(event_id = %event.id, error = %e, "Deletion lookup failed");
@@ -567,15 +581,27 @@ mod tests {
             (relay, client)
         }
 
+        /// The lookup, asking `relay` through `client`.
+        async fn lookup(
+            relay: &LocalRelay,
+            client: &Client,
+            event: &Event,
+            timeout: Duration,
+        ) -> bool {
+            let url = relay.url().await;
+            content_was_deleted(client, url.as_str(), event, timeout).await
+        }
+
         #[tokio::test]
         async fn a_like_on_a_video_its_owner_deleted_is_deleted() {
             let (owner, liker) = (Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
             let addr = address(&owner, "clip");
-            let (_relay, client) =
+            let (relay, client) =
                 client_with(&[target.clone(), deletion(&owner, &target, Some(&addr))]).await;
 
-            let deleted = content_was_deleted(
+            let deleted = lookup(
+                &relay,
                 &client,
                 &like(&liker, &owner, &target, "clip"),
                 DELETION_LOOKUP_TIMEOUT,
@@ -589,13 +615,14 @@ mod tests {
         async fn a_comment_on_a_video_deleted_by_address_only_is_deleted() {
             let (owner, commenter) = (Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
-            let (_relay, client) = client_with(&[
+            let (relay, client) = client_with(&[
                 target.clone(),
                 address_only_deletion(&owner, &address(&owner, "clip")),
             ])
             .await;
 
-            let deleted = content_was_deleted(
+            let deleted = lookup(
+                &relay,
                 &client,
                 &comment(&commenter, &owner, &target, "clip"),
                 DELETION_LOOKUP_TIMEOUT,
@@ -626,9 +653,9 @@ mod tests {
             assert_eq!(root.id, None, "the parent's id is not the root id");
             assert_eq!(root.address.as_deref(), Some(addr.as_str()));
 
-            let (_relay, client) =
+            let (relay, client) =
                 client_with(&[target, address_only_deletion(&owner, &addr)]).await;
-            assert!(content_was_deleted(&client, &reply, DELETION_LOOKUP_TIMEOUT).await);
+            assert!(lookup(&relay, &client, &reply, DELETION_LOOKUP_TIMEOUT).await);
         }
 
         #[tokio::test]
@@ -636,10 +663,10 @@ mod tests {
             let (owner, commenter) = (Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
             let interaction = comment(&commenter, &owner, &target, "clip");
-            let (_relay, client) =
+            let (relay, client) =
                 client_with(&[target.clone(), deletion(&owner, &target, None)]).await;
 
-            assert!(content_was_deleted(&client, &interaction, DELETION_LOOKUP_TIMEOUT).await);
+            assert!(lookup(&relay, &client, &interaction, DELETION_LOOKUP_TIMEOUT).await);
         }
 
         /// The owner deletes a video, then posts the same file again. Divine
@@ -674,9 +701,10 @@ mod tests {
         #[tokio::test]
         async fn a_like_on_a_video_republished_at_a_deleted_address_is_not_deleted() {
             let (owner, liker) = (Keys::generate(), Keys::generate());
-            let (republished, _relay, client) = republished_at_a_deleted_address(&owner).await;
+            let (republished, relay, client) = republished_at_a_deleted_address(&owner).await;
 
-            let deleted = content_was_deleted(
+            let deleted = lookup(
+                &relay,
                 &client,
                 &like(&liker, &owner, &republished, "clip"),
                 DELETION_LOOKUP_TIMEOUT,
@@ -690,7 +718,7 @@ mod tests {
         async fn a_reply_under_a_video_republished_at_a_deleted_address_is_not_deleted() {
             let (owner, commenter, replier) =
                 (Keys::generate(), Keys::generate(), Keys::generate());
-            let (republished, _relay, client) = republished_at_a_deleted_address(&owner).await;
+            let (republished, relay, client) = republished_at_a_deleted_address(&owner).await;
             let parent = comment(&commenter, &owner, &republished, "clip");
             // An address-only root: the lookup has no event id to go on.
             let reply = EventBuilder::new(Kind::Custom(1111), "reply")
@@ -703,7 +731,7 @@ mod tests {
                 .sign_with_keys(&replier)
                 .unwrap();
 
-            assert!(!content_was_deleted(&client, &reply, DELETION_LOOKUP_TIMEOUT).await);
+            assert!(!lookup(&relay, &client, &reply, DELETION_LOOKUP_TIMEOUT).await);
         }
 
         #[tokio::test]
@@ -715,10 +743,11 @@ mod tests {
             // it is seeded first. The lookup asks for the owner's deletions,
             // so the relay never returns it; the local owner check is covered
             // by `ignores_a_deletion_signed_by_someone_else`.
-            let (_relay, client) =
+            let (relay, client) =
                 client_with(&[deletion(&stranger, &target, None), target.clone()]).await;
 
-            let deleted = content_was_deleted(
+            let deleted = lookup(
+                &relay,
                 &client,
                 &like(&liker, &owner, &target, "clip"),
                 DELETION_LOOKUP_TIMEOUT,
@@ -736,6 +765,7 @@ mod tests {
 
             let deleted = content_was_deleted(
                 &client,
+                "ws://127.0.0.1:9",
                 &like(&liker, &owner, &target, "clip"),
                 Duration::from_millis(200),
             )
@@ -794,7 +824,12 @@ mod tests {
             let started = std::time::Instant::now();
             let deleted = tokio::time::timeout(
                 Duration::from_secs(5),
-                content_was_deleted(&client, &like(&liker, &owner, &target, "clip"), timeout),
+                lookup(
+                    &relay,
+                    &client,
+                    &like(&liker, &owner, &target, "clip"),
+                    timeout,
+                ),
             )
             .await
             .expect("the lookup gives up at its own timeout");

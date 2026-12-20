@@ -2048,8 +2048,12 @@ impl LazyEventData {
         *self
             .target_deleted
             .get_or_init(|| async {
+                // Not `nostr_client`: what a lookup fetches there would never
+                // reach the live listener. `profile_client` also holds the
+                // main relay, and nothing reads its notifications.
                 let deleted = deleted_target::content_was_deleted(
-                    &state.nostr_client,
+                    &state.profile_client,
+                    &state.settings.nostr.relay_url,
                     event,
                     deleted_target::DELETION_LOOKUP_TIMEOUT,
                 )
@@ -15817,7 +15821,10 @@ mod tests {
             pool.clone(),
             FcmClient::new_with_impl(Box::new(mock.clone())),
         );
-        state.nostr_client = Arc::new(client);
+        // The lookup must use the query client and the configured main relay,
+        // never the subscription client, which stays without a relay here.
+        state.profile_client = Arc::new(client);
+        state.settings.nostr.relay_url = relay.url().await.to_string();
 
         let commenter = Keys::generate();
         let comment_on = |target: &Event| {
@@ -15970,7 +15977,10 @@ mod tests {
             pool.clone(),
             FcmClient::new_with_impl(Box::new(mock.clone())),
         );
-        state.nostr_client = Arc::new(client);
+        // The lookup must use the query client and the configured main relay,
+        // never the subscription client, which stays without a relay here.
+        state.profile_client = Arc::new(client);
+        state.settings.nostr.relay_url = relay.url().await.to_string();
 
         let video = EventBuilder::new(Kind::Custom(34236), "")
             .tag(Tag::identifier("clip"))

@@ -97,7 +97,10 @@ impl AppState {
             Arc::new(client)
         };
 
-        // Create dedicated profile client for metadata queries
+        // Create a client for one-off queries: profile metadata, and the
+        // deleted-content lookup on the main relay. Nothing reads its
+        // notifications, so what these queries fetch cannot hide an event
+        // from the live subscription on `nostr_client`.
         let profile_client = {
             let profile_opts = ClientOptions::default();
 
