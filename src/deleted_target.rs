@@ -11,7 +11,8 @@ use std::time::Duration;
 use nostr_sdk::prelude::*;
 use tracing::warn;
 
-/// How long the deletion lookup may hold up a push before it is sent anyway.
+/// How long each relay read of the deletion lookup may wait. A lookup that
+/// also needs the revision read can take twice as long.
 pub const DELETION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The content a like, repost or comment notification is about.

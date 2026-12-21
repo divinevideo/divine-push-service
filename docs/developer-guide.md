@@ -1432,17 +1432,20 @@ three seconds, or six when that third read is needed. The queries go through
 `profile_client`, never `nostr_client`: the relay client announces an event id
 only the first time it sees it, so a video revision fetched on the client that
 carries the live subscription would never reach the listener, and its own
-new-post and mention pushes would be lost. Events are handled one at a time, so
-a slow relay delays the events behind it by as long. When no query confirms a
-deletion, including when they fail or time out, the push is sent; a deletion
-one query found still counts if another fails. The relay client reports a relay
-that fails or does not answer in time as an empty result, logging the failure
-itself, so the service cannot tell an unanswered query from one that found
-nothing. So a deletion found by address stands unless the revision read shows a
-newer revision; a revision read that comes back empty or fails shows none. The
-service logs `Deletion lookup failed` at `warn` only when `profile_client`
-never added the main relay; a relay it added but cannot reach comes back empty
-like any other. Each recipient skipped is counted as
+new-post and mention pushes would be lost. `profile_client` also carries the
+mention parser's profile reads, including those from the new-post fan-out and
+digest flush workers, on the same connection to the main relay, so a slow
+profile read can hold the lookup's reads past their timeout. Events are handled
+one at a time, so a slow relay delays the events behind it by as long. When no
+query confirms a deletion, including when they fail or time out, the push is
+sent; a deletion one query found still counts if another fails. The relay
+client reports a relay that fails or does not answer in time as an empty
+result, logging the failure itself, so the service cannot tell an unanswered
+query from one that found nothing. So a deletion found by address stands unless
+the revision read shows a newer revision; a revision read that comes back empty
+or fails shows none. The service logs `Deletion lookup failed` at `warn` only
+when `profile_client` never added the main relay; a relay it added but cannot
+reach comes back empty like any other. Each recipient skipped is counted as
 `push_delivery_policy_total{outcome="deleted_target"}`, and the event is logged
 once at `debug`.
 
@@ -1452,18 +1455,20 @@ once at `debug`.
   relay answers these reads from ClickHouse, which holds an event only once its
   write batch is flushed: every 180 s as deployed (`BATCH_INTERVAL_MS`), or
   later if a flush is retried, and the relay's short read cache can add a few
-  seconds more. Likes, reposts and comments in that window still push. The relay keeps unstored events in memory only to serve
-  replaceable revisions, and only when it runs with
-  `RELAY_SERVE_QUEUED_REVISIONS` (off by default); it records deletions there
-  only to hide the revisions they cover, and never serves one.
+  seconds more. Likes, reposts and comments in that window still push. The
+  relay serves unstored events from memory only for replaceable revisions, and
+  only when it runs with `RELAY_SERVE_QUEUED_REVISIONS` (off by default); it
+  records deletions there only to hide the revisions they cover, and never
+  serves one.
 - A video posted again at a deleted address is invisible to the revision read
   for the same window after it is posted, unless the relay serves unstored
   revisions as above. Until then the old deletion stands, and likes, reposts
   and comments on the new video send no push.
 - A like or repost already buffered for a digest before the deletion can still
   be counted in that digest.
-- A reply whose root names only an address cannot match a deletion that names
-  only the root's event id.
+- An interaction that names its target only by address (a reply with an
+  address-only root, or a like or repost without an `e` tag) cannot match a
+  deletion that names only the event id.
 - A reply to a comment its author deleted still notifies that author while the
   video it sits under is live: a comment's target is its root, not its parent.
 
