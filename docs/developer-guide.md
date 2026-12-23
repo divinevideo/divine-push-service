@@ -1403,7 +1403,10 @@ it has already verified. A deletion that names only the address covers only the
 revisions published up to its `created_at`, as NIP-09 says. The apps derive a
 video's `d` tag from its file, so posting the same file again after deleting it
 reuses the address; that later video is live, and its likes, reposts and
-comments still notify the owner.
+comments still notify the owner. The revision compared with the deletion is the
+one the interaction names, when it names one, so a late like on the deleted
+revision is still skipped after a re-post; only an interaction that names no
+revision is compared with the newest one at the address.
 
 **Where it is checked.** In `send_notification_trigger_to_user`, for each
 recipient that has passed the token, mute and preference gates and claimed its
@@ -1425,8 +1428,9 @@ new posts and direct messages are not checked.
 for one result with a three-second timeout (`DELETION_LOOKUP_TIMEOUT`): `#e`
 when the content's event id is known, and `#a` when the interaction names an
 address. Only when the `#a` read finds the owner's deletion and the `#e` read
-has not settled it does a third read ask for the newest revision at that
-address. Divine's relay answers one connection's requests in order, so the
+has not settled it does a third read ask for the revision: the one the
+interaction names, by id, or the newest at the address when it names none.
+Divine's relay answers one connection's requests in order, so the
 reads' times add up rather than overlap; a lookup on a slow relay takes up to
 three seconds, or six when that third read is needed. The queries go through
 `profile_client`, never `nostr_client`: the relay client announces an event id
@@ -1442,10 +1446,11 @@ sent; a deletion one query found still counts if another fails. The relay
 client reports a relay that fails or does not answer in time as an empty
 result, logging the failure itself, so the service cannot tell an unanswered
 query from one that found nothing. So a deletion found by address stands unless
-the revision read shows a newer revision; a revision read that comes back empty
-or fails shows none. The service logs `Deletion lookup failed` at `warn` only
-when `profile_client` never added the main relay; a relay it added but cannot
-reach comes back empty like any other. Each recipient skipped is counted as
+the revision read shows that revision was published after it; a revision read
+that comes back empty or fails shows none. The service logs
+`Deletion lookup failed` at `warn` only when `profile_client` never added the
+main relay; a relay it added but cannot reach comes back empty like any other.
+Each recipient skipped is counted as
 `push_delivery_policy_total{outcome="deleted_target"}`, and the event is logged
 once at `debug`.
 

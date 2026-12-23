@@ -102,14 +102,18 @@ fn is_owners_deletion_of(target: &ContentTarget, deletion: &Event) -> bool {
         && deletion.verify().is_ok()
 }
 
-/// Whether an address deletion still covers the newest revision at its address.
+/// Whether an address deletion covers the revision the revision read returned:
+/// the one the interaction names, or, when it names none, the newest at the
+/// address.
 ///
 /// NIP-09 limits an `a` deletion to the revisions published up to its
 /// `created_at`. Divine derives a video's `d` tag from its file, so posting
 /// the same file again after deleting it reuses the address: that later
-/// revision is live, and interactions with it must still notify the owner.
-/// No revision at all means nothing at the address outlived the deletion.
-fn covers_newest_revision(deletion: &Event, revisions: &[Event]) -> bool {
+/// revision is live, and interactions with it must still notify the owner,
+/// while a late interaction with the deleted revision must not. No revision
+/// at all means the relay shows nothing at the address that outlived the
+/// deletion.
+fn covers_revision(deletion: &Event, revisions: &[Event]) -> bool {
     revisions
         .iter()
         .all(|revision| revision.created_at <= deletion.created_at)
@@ -153,13 +157,16 @@ pub async fn content_was_deleted(
         .address
         .as_ref()
         .map(|address| by_owner.custom_tag(SingleLetterTag::lowercase(Alphabet::A), address));
+    // The revision an address deletion is compared with: the one the
+    // interaction names, read by id, or with no id the newest at the address.
     let revision = target.address.as_deref().and_then(kind_and_identifier);
-    let newest_revision = revision.map(|(kind, identifier)| {
-        Filter::new()
+    let revision_read = revision.map(|(kind, identifier)| match target.id {
+        Some(id) => Filter::new().id(id).limit(1),
+        None => Filter::new()
             .kind(kind)
             .author(target.owner)
             .identifier(identifier)
-            .limit(1)
+            .limit(1),
     });
 
     let fetch = async |filter: Option<Filter>| match client
@@ -173,9 +180,9 @@ pub async fn content_was_deleted(
         }
     };
     // Divine's relay answers one connection's requests in order, so every
-    // read costs its full turn. The newest revision matters only once the `#a`
-    // read has found the owner's deletion and the `#e` read has not settled
-    // it, which most targets, being live, never reach. Ask for it only then.
+    // read costs its full turn. The revision matters only once the `#a` read
+    // has found the owner's deletion and the `#e` read has not settled it,
+    // which most targets, being live, never reach. Ask for it only then.
     let (by_id, by_address) = tokio::join!(fetch(by_id), fetch(by_address));
     let needs_revision = !by_id
         .as_deref()
@@ -184,7 +191,7 @@ pub async fn content_was_deleted(
             .as_deref()
             .is_some_and(|deletions| is_deleted_by_owner(&target, deletions));
     let revisions = if needs_revision {
-        fetch(newest_revision).await
+        fetch(revision_read).await
     } else {
         None
     };
@@ -213,10 +220,10 @@ fn deleted_given(
     if by_id.is_some_and(|deletions| deleted_by_id(target, &deletions)) {
         return true;
     }
-    // A deletion found by address stands unless the revision read shows
-    // something newer published at the address. A failed read shows nothing,
-    // the same as one the relay left unanswered, which the relay client
-    // already reports as empty.
+    // A deletion found by address stands unless the revision read shows the
+    // revision the interaction names, or with no id the newest at the address,
+    // was published after it. A failed read shows nothing, the same as one the
+    // relay left unanswered, which the relay client already reports as empty.
     let revision = target.address.as_deref().and_then(kind_and_identifier);
     let (Some(deletions), Some((kind, identifier))) = (by_address, revision) else {
         return false;
@@ -225,13 +232,14 @@ fn deleted_given(
         .unwrap_or_default()
         .into_iter()
         .filter(|revision| {
-            revision.pubkey == target.owner
+            target.id.is_none_or(|id| revision.id == id)
+                && revision.pubkey == target.owner
                 && revision.kind == kind
                 && revision.tags.identifier() == Some(identifier)
         })
         .collect();
     deletions.iter().any(|deletion| {
-        is_owners_deletion_of(target, deletion) && covers_newest_revision(deletion, &revisions)
+        is_owners_deletion_of(target, deletion) && covers_revision(deletion, &revisions)
     })
 }
 
@@ -532,7 +540,7 @@ mod tests {
         }
     }
 
-    mod covers_newest_revision {
+    mod covers_revision {
         use super::*;
 
         fn at(owner: &Keys, created_at: u64) -> Event {
@@ -556,15 +564,15 @@ mod tests {
             let owner = Keys::generate();
             let deletion = deletion_at(&owner, 1_000);
 
-            assert!(covers_newest_revision(&deletion, &[at(&owner, 999)]));
-            assert!(covers_newest_revision(&deletion, &[at(&owner, 1_000)]));
+            assert!(covers_revision(&deletion, &[at(&owner, 999)]));
+            assert!(covers_revision(&deletion, &[at(&owner, 1_000)]));
         }
 
         #[test]
         fn does_not_cover_a_revision_published_after_the_deletion() {
             let owner = Keys::generate();
 
-            assert!(!covers_newest_revision(
+            assert!(!covers_revision(
                 &deletion_at(&owner, 1_000),
                 &[at(&owner, 1_001)]
             ));
@@ -574,7 +582,7 @@ mod tests {
         fn covers_an_address_with_no_revision_left() {
             let owner = Keys::generate();
 
-            assert!(covers_newest_revision(&deletion_at(&owner, 1_000), &[]));
+            assert!(covers_revision(&deletion_at(&owner, 1_000), &[]));
         }
 
         /// The `#e` read should only return deletions naming the id, but the
@@ -615,6 +623,27 @@ mod tests {
                 None,
                 Some(vec![deletion_at(&owner, 1_000)]),
                 None,
+            ));
+        }
+
+        /// When the interaction names a revision, only that revision can lift
+        /// an address deletion. A newer one returned in its place, which the
+        /// relay client would not reject, must not.
+        #[test]
+        fn only_the_named_revision_can_lift_an_address_deletion() {
+            let owner = Keys::generate();
+            let deleted = at(&owner, 900);
+            let target = ContentTarget {
+                id: Some(deleted.id),
+                address: Some(address(&owner, "clip")),
+                owner: owner.public_key(),
+            };
+
+            assert!(deleted_given(
+                &target,
+                None,
+                Some(vec![deletion_at(&owner, 1_000)]),
+                Some(vec![at(&owner, 1_001)]),
             ));
         }
 
@@ -813,6 +842,47 @@ mod tests {
             assert!(!lookup(&relay, &client, &reply, DELETION_LOOKUP_TIMEOUT).await);
         }
 
+        /// An address-only deletion covers the revisions published up to it,
+        /// whatever came later. When an interaction names the revision it is
+        /// about, that revision decides, not the newest one at the address: a
+        /// late like on the deleted revision stays deleted after a re-post,
+        /// and a like on the re-post does not.
+        #[tokio::test]
+        async fn likes_on_the_old_and_new_revision_after_an_address_only_deletion() {
+            let (owner, liker) = (Keys::generate(), Keys::generate());
+            let now = Timestamp::now().as_secs();
+            let at = |secs: u64| Timestamp::from(secs);
+            let first = EventBuilder::new(Kind::Custom(VIDEO_KIND), "")
+                .tag(Tag::identifier("clip"))
+                .custom_created_at(at(now - 20))
+                .sign_with_keys(&owner)
+                .unwrap();
+            let deletion = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(tag(&["a", &address(&owner, "clip")]))
+                .tag(tag(&["k", "34236"]))
+                .custom_created_at(at(now - 10))
+                .sign_with_keys(&owner)
+                .unwrap();
+            let reposted = EventBuilder::new(Kind::Custom(VIDEO_KIND), "")
+                .tag(Tag::identifier("clip"))
+                .custom_created_at(at(now))
+                .sign_with_keys(&owner)
+                .unwrap();
+            let (relay, client) = client_with(&[first.clone(), deletion, reposted.clone()]).await;
+
+            let on_old = like(&liker, &owner, &first, "clip");
+            let on_new = like(&liker, &owner, &reposted, "clip");
+
+            assert!(
+                lookup(&relay, &client, &on_old, DELETION_LOOKUP_TIMEOUT).await,
+                "the like names the revision the deletion covers"
+            );
+            assert!(
+                !lookup(&relay, &client, &on_new, DELETION_LOOKUP_TIMEOUT).await,
+                "the like names the revision posted after the deletion"
+            );
+        }
+
         #[tokio::test]
         async fn a_like_on_a_live_video_is_not_deleted() {
             let (owner, liker, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
@@ -917,7 +987,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_deletion_found_by_address_reads_the_newest_revision() {
+        async fn a_deletion_found_by_address_reads_the_revision() {
             let (owner, commenter) = (Keys::generate(), Keys::generate());
             let target = video(&owner, "clip");
             // An address-only deletion: the `#e` read cannot settle it.
@@ -931,6 +1001,83 @@ mod tests {
 
             assert!(deleted);
             assert_eq!(queries, 3, "`#e`, `#a`, then the revision read");
+        }
+
+        /// Records the filters the relay receives.
+        #[derive(Debug)]
+        struct RecordQueries(std::sync::Arc<std::sync::Mutex<Vec<Filter>>>);
+
+        impl QueryPolicy for RecordQueries {
+            fn admit_query<'a>(
+                &'a self,
+                filter: &'a Filter,
+                _: &'a std::net::SocketAddr,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PolicyResult> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(filter.clone());
+                    PolicyResult::Accept
+                })
+            }
+        }
+
+        /// The revision read for an interaction that names a revision asks
+        /// for that revision by id. The newest one at the address would decide
+        /// wrongly whenever the named revision is not the newest, and the test
+        /// relay drops replaced revisions, so the read itself is checked.
+        #[tokio::test]
+        async fn the_revision_read_asks_for_the_named_revision_by_id() {
+            let (owner, liker) = (Keys::generate(), Keys::generate());
+            let target = video(&owner, "clip");
+            let deletion = address_only_deletion(&owner, &address(&owner, "clip"));
+            let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+                events: true,
+                max_events: None,
+            });
+            for event in [&target, &deletion] {
+                assert!(database.save_event(event).await.unwrap().is_success());
+            }
+            let filters = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let relay = LocalRelay::new(
+                RelayBuilder::default()
+                    .database(database)
+                    .query_policy(RecordQueries(filters.clone())),
+            );
+            relay.run().await.expect("mock relay starts");
+            let client = Client::default();
+            client
+                .add_relay(relay.url().await)
+                .await
+                .expect("add mock relay");
+            client.connect().await;
+            client.wait_for_connection(Duration::from_secs(10)).await;
+
+            lookup(
+                &relay,
+                &client,
+                &like(&liker, &owner, &target, "clip"),
+                DELETION_LOOKUP_TIMEOUT,
+            )
+            .await;
+
+            let filters = filters.lock().unwrap();
+            let revision_read = filters
+                .iter()
+                .find(|filter| {
+                    filter
+                        .kinds
+                        .as_ref()
+                        .is_none_or(|kinds| !kinds.contains(&Kind::EventDeletion))
+                })
+                .expect("an address deletion makes the lookup read the revision");
+            assert_eq!(
+                revision_read
+                    .ids
+                    .as_ref()
+                    .map(|ids| ids.iter().copied().collect::<Vec<_>>()),
+                Some(vec![target.id]),
+                "the named revision, by id: {revision_read:?}"
+            );
         }
 
         /// Holds every query far past any lookup timeout.
