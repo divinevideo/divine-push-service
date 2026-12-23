@@ -111,8 +111,10 @@ fn is_owners_deletion_of(target: &ContentTarget, deletion: &Event) -> bool {
 /// the same file again after deleting it reuses the address: that later
 /// revision is live, and interactions with it must still notify the owner,
 /// while a late interaction with the deleted revision must not. No revision
-/// at all means the relay shows nothing at the address that outlived the
-/// deletion.
+/// at all lets the deletion stand: for the newest-revision read it means
+/// nothing at the address outlived the deletion; for a read by id it means the
+/// relay does not serve that revision, because the deletion hides it, it was
+/// replaced (on a relay that drops replaced revisions), or it is not stored yet.
 fn covers_revision(deletion: &Event, revisions: &[Event]) -> bool {
     revisions
         .iter()

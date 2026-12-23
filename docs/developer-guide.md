@@ -1459,8 +1459,8 @@ once at `debug`.
 - Until the relay has stored a deletion, the lookup cannot see it. Divine's
   relay answers these reads from ClickHouse, which holds an event only once its
   write batch is flushed: every 180 s as deployed (`BATCH_INTERVAL_MS`), or
-  later if a flush is retried, and the relay's short read cache can add a few
-  seconds more. Likes, reposts and comments in that window still push. The
+  later if a flush is retried, and the relay's short read cache or replica lag
+  can add more. Likes, reposts and comments in that window still push. The
   relay serves unstored events from memory only for replaceable revisions, and
   only when it runs with `RELAY_SERVE_QUEUED_REVISIONS` (off by default); it
   records deletions there only to hide the revisions they cover, and never
@@ -1469,6 +1469,11 @@ once at `debug`.
   for the same window after it is posted, unless the relay serves unstored
   revisions as above. Until then the old deletion stands, and likes, reposts
   and comments on the new video send no push.
+- On a relay that drops a revision once a newer one replaces it, an
+  interaction naming a revision posted after an address deletion and later
+  replaced (a re-post that was then edited) reads nothing by id, so the
+  deletion stands and the push is skipped. Divine's relay keeps every revision
+  readable by id, so this does not happen there.
 - A like or repost already buffered for a digest before the deletion can still
   be counted in that digest.
 - An interaction that names its target only by address (a reply with an
