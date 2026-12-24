@@ -40,6 +40,7 @@ sequenceDiagram
 | 62 | Client → Relay → Service | NIP-62 request to vanish: the account was deleted and the service purges every account-scoped record it holds for the signer — see [Account deletion](#account-deletion) |
 | 30000 | Client → Relay → Service | NIP-51 people list; `d=notify` carries new-post ("bell") subscriptions: creators as `p` tags and series as `a` tags (a Divine extension). Public and unencrypted, and addressed to the world rather than `p`-tagged to the service |
 | 10000 | Client → Relay → Service | NIP-51 mute list: the public `p` tags name people whose actions must not push the list's owner — see [Muted and blocked people](#muted-and-blocked-people) |
+| 5 | Client → Relay, read by Service on demand | NIP-09 deletion request. Not subscribed to: the service asks the relay for the owner's deletion before a like, repost or comment push — see [Deleted content](#deleted-content) |
 
 See [NIP-XX Push Notifications](nip-xx-push-notifications.md) for the full protocol specification.
 
@@ -1375,6 +1376,111 @@ is on a list, and no metric label names either person. Skips are counted as
 to report, `push_coalesce_skipped_total` with reason `muted_people`. The lists
 themselves are public events: with debug logging on, the relay client prints each
 one it receives, as it does every other event.
+
+## Deleted content
+
+A video stays reachable after its owner deletes it with NIP-09: someone may
+still have it on screen, and a relay that never received the deletion keeps
+serving it. A like, repost or comment on it would then tell the owner about a
+video they deleted. Before sending one, the service asks the relay whether the
+owner deleted the content the interaction is about, and sends nothing if they
+did. `src/deleted_target.rs` holds the whole feature.
+
+**What the interaction is about.** For a like (kind 7) or repost (kind 16), the
+last `e`, `a` and `p` tags. NIP-25 asks a reaction's target to be its last `e`
+and `p`; the last `a`, and reposts, are read the same way. For a comment (kind
+1111), its NIP-22 root: `E` or `A`, with `P` as the owner, so a reply anywhere
+under a deleted video is covered too. When a top-level comment's root names an
+address but no event id, the revision's id comes from its parent `e`, provided
+its parent `a` names the same address. An address counts only when the pubkey
+inside it is the owner's.
+
+**What counts as a deletion.** A kind 5 event signed by the owner that names the
+content's event id in an `e` tag or its address in an `a` tag. A deletion signed
+by anyone else is ignored. The service checks each returned deletion's id and
+signature itself, because the relay client skips verification for an event id
+it has already verified. A deletion that names only the address covers only the
+revisions published up to its `created_at`, as NIP-09 says. The apps derive a
+video's `d` tag from its file, so posting the same file again after deleting it
+reuses the address; that later video is live, and its likes, reposts and
+comments still notify the owner. The revision compared with the deletion is the
+one the interaction names, when it names one, so a late like on the deleted
+revision is still skipped after a re-post; only an interaction that names no
+revision is compared with the newest one at the address.
+
+**Where it is checked.** In `send_notification_trigger_to_user`, for each
+recipient that has passed the token, mute and preference gates and claimed its
+delivery. A like or repost bound for a digest (Summarized mode) is checked
+before it joins one. Every other push is checked after the read-only budget
+pre-check allows it and before its copy is resolved, so a push the budget
+refuses, for instance because the app is open, never waits on the relay;
+nothing has been reserved by then. The first recipient to reach the check asks
+the relay, and the event's other recipients reuse its answer, so an event
+nobody can be pushed for makes no relay read. Because the claim comes first, a
+replayed event, or the same event on another replica, stops at the claim
+without asking the relay again. A skipped push keeps the claim, so a replay
+does not ask again either; that includes a push skipped wrongly in the
+re-posted video case under known gaps, which is therefore not retried. A
+shutdown during the lookup releases the claim, so the replay retries. Mentions,
+new posts and direct messages are not checked.
+
+**Cost and failure.** Two queries go to the main relay together, each asking
+for one result with a three-second timeout (`DELETION_LOOKUP_TIMEOUT`): `#e`
+when the content's event id is known, and `#a` when the interaction names an
+address. Only when the `#a` read finds the owner's deletion and the `#e` read
+has not settled it does a third read ask for the revision: the one the
+interaction names, by id, or the newest at the address when it names none.
+Divine's relay answers one connection's requests in order, so the
+reads' times add up rather than overlap; a lookup on a slow relay takes up to
+three seconds, or six when that third read is needed. The queries go through
+`profile_client`, never `nostr_client`: the relay client announces an event id
+only the first time it sees it, so a video revision fetched on the client that
+carries the live subscription would never reach the listener, and its own
+new-post and mention pushes would be lost. `profile_client` also carries the
+mention parser's profile reads, including those from the new-post fan-out and
+digest flush workers, on the same connection to the main relay, so a slow
+profile read can hold the lookup's reads past their timeout. Events are handled
+one at a time, so a slow relay delays the events behind it by as long. When no
+query confirms a deletion, including when they fail or time out, the push is
+sent; a deletion one query found still counts if another fails. The relay
+client reports a relay that fails or does not answer in time as an empty
+result, logging the failure itself, so the service cannot tell an unanswered
+query from one that found nothing. So a deletion found by address stands unless
+the revision read shows that revision was published after it; a revision read
+that comes back empty or fails shows none. The service logs
+`Deletion lookup failed` at `warn` only when `profile_client` never added the
+main relay; a relay it added but cannot reach comes back empty like any other.
+Each recipient skipped is counted as
+`push_delivery_policy_total{outcome="deleted_target"}`, and the event is logged
+once at `debug`.
+
+**Known gaps.**
+
+- Until the relay has stored a deletion, the lookup cannot see it. Divine's
+  relay answers these reads from ClickHouse, which holds an event only once its
+  write batch is flushed: every 180 s as deployed (`BATCH_INTERVAL_MS`), or
+  later if a flush is retried, and the relay's short read cache or replica lag
+  can add more. Likes, reposts and comments in that window still push. The
+  relay serves unstored events from memory only for replaceable revisions, and
+  only when it runs with `RELAY_SERVE_QUEUED_REVISIONS` (off by default); it
+  records deletions there only to hide the revisions they cover, and never
+  serves one.
+- A video posted again at a deleted address is invisible to the revision read
+  for the same window after it is posted, unless the relay serves unstored
+  revisions as above. Until then the old deletion stands, and likes, reposts
+  and comments on the new video send no push.
+- On a relay that drops a revision once a newer one replaces it, an
+  interaction naming a revision posted after an address deletion and later
+  replaced (a re-post that was then edited) reads nothing by id, so the
+  deletion stands and the push is skipped. Divine's relay keeps every revision
+  readable by id, so this does not happen there.
+- A like or repost already buffered for a digest before the deletion can still
+  be counted in that digest.
+- An interaction that names its target only by address (a reply with an
+  address-only root, or a like or repost without an `e` tag) cannot match a
+  deletion that names only the event id.
+- A reply to a comment its author deleted still notifies that author while the
+  video it sits under is live: a comment's target is its root, not its parent.
 
 ## Redis Keys
 
