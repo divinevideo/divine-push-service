@@ -1294,7 +1294,7 @@ async fn presence_ttl_defaults_to_constant_and_honors_custom_override() {
             visit: 1,
             state: ActivityState::Foreground,
         },
-        150,
+        135,
     )
     .await
     .unwrap();
@@ -1304,7 +1304,7 @@ async fn presence_ttl_defaults_to_constant_and_honors_custom_override() {
         .await
         .unwrap();
     assert!(
-        (145..=150).contains(&custom_ttl),
+        (130..=135).contains(&custom_ttl),
         "record_activity_with_ttl must apply the explicit TTL, got {custom_ttl}"
     );
 }

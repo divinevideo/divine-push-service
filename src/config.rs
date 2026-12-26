@@ -1726,10 +1726,6 @@ mod tests {
                 settings.service.delivery.presence_ttl_secs,
                 crate::activity::PRESENCE_TTL_SECS
             );
-            assert!(
-                settings.service.delivery.presence_ttl_secs >= 105,
-                "{filename} default must stay safely above deployed clients' 90s heartbeat interval"
-            );
         }
 
         const NAME: &str = "NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS";
@@ -1737,5 +1733,28 @@ mod tests {
         std::env::set_var(NAME, "135");
         let settings = Settings::new().unwrap();
         assert_eq!(settings.service.delivery.presence_ttl_secs, 135);
+    }
+
+    #[test]
+    fn default_presence_lease_covers_mobile_heartbeat_retry_scenarios() {
+        let ttl = crate::notification_delivery::DeliverySettings::default().presence_ttl_secs;
+        let heartbeat = 90;
+        let signing = 15;
+        let post_timeout = 15;
+        let retry_backoff = [5, 15, 30];
+        let successful_post = 5;
+
+        let after_lost_post =
+            heartbeat + signing + post_timeout + retry_backoff[0] + signing + successful_post;
+        assert!(
+            ttl > after_lost_post,
+            "presence must outlast a timed-out POST followed by a re-signed retry at {after_lost_post}s"
+        );
+
+        let after_quick_failures = heartbeat + retry_backoff.iter().sum::<u64>() + successful_post;
+        assert!(
+            ttl > after_quick_failures,
+            "presence must outlast three quick failures followed by renewal at {after_quick_failures}s"
+        );
     }
 }

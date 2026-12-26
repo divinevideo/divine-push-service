@@ -22,16 +22,12 @@ pub(crate) const SESSIONS_INDEX_PREFIX: &str = "notification_activity_sessions:"
 const WORK_GENERATION_PREFIX: &str = "notification_work_generation:";
 /// Default foreground presence lease duration in seconds.
 ///
-/// Coupled to the mobile client's foreground heartbeat interval
-/// (`NotificationActivitySessionCoordinator.heartbeatInterval = 90s` in
-/// `divine-mobile`, with retry backoff `5s / 15s / 30s / 60s` and up to 15s
-/// silent Keycast signing). `120s` leaves 30s of signing/network/retry headroom
-/// past the 90s heartbeat while reducing the push blackout when iOS suspends
-/// an app before its `background` activity POST completes (from 180s to 120s).
-/// Overridable at runtime via `service.delivery.presence_ttl_secs`
-/// (`NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`); do not lower below
-/// ~105-120s until deployed mobile clients ship a shorter heartbeat interval.
-pub const PRESENCE_TTL_SECS: u64 = 120;
+/// Mobile sends a heartbeat every 90s. The 60s margin gives retries time for
+/// signing, the POST, and backoff. A shorter lease lets pushes resume sooner
+/// when iOS suspends the app before its background report reaches the service.
+/// Override via `service.delivery.presence_ttl_secs` or
+/// `NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`.
+pub const PRESENCE_TTL_SECS: u64 = 150;
 const SESSION_TTL_SECS: u64 = 604800;
 /// Bound retained sessions while allowing multiple devices and process restarts.
 pub const MAX_SESSIONS_PER_ACCOUNT: u64 = 128;

@@ -28,14 +28,8 @@ pub struct DeliverySettings {
     pub max_event_age_secs: u64,
     pub min_interval_secs: u64,
     pub absence_cap: u64,
-    /// Foreground presence lease duration in seconds.
-    ///
-    /// Coupled to the mobile client's foreground heartbeat interval
-    /// (`heartbeatInterval = 90s` in `divine-mobile`, with retry backoff
-    /// `5s / 15s / 30s / 60s` and up to 15s silent Keycast signing). Keep at
-    /// least `105-120s` while 90s-heartbeat clients are deployed so active
-    /// sessions do not lose foreground suppression between normal heartbeats.
-    /// Lower below 120s only after clients ship a shorter heartbeat interval.
+    /// Foreground presence lease in seconds, defaulting to [`crate::activity::PRESENCE_TTL_SECS`].
+    /// Lower values give mobile clients less time to renew after a failed heartbeat.
     pub presence_ttl_secs: u64,
 }
 
