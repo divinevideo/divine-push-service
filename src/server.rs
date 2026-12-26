@@ -70,6 +70,7 @@ pub struct ServerState {
     relay_notify_token: Option<String>,
     direct_message_delivery: Arc<dyn DirectMessageDelivery>,
     activity_pool: Option<crate::redis_store::RedisPool>,
+    presence_ttl_secs: u64,
 }
 
 impl ServerState {
@@ -86,6 +87,7 @@ impl ServerState {
             internal_api_token: app_state.settings.server.internal_api_token.clone(),
             relay_notify_token: app_state.settings.server.relay_notify_token.clone(),
             activity_pool: Some(app_state.redis_pool.clone()),
+            presence_ttl_secs: app_state.settings.service.delivery.presence_ttl_secs,
             direct_message_delivery: Arc::new(AppDirectMessageDelivery { app_state, token }),
         }
     }
@@ -206,7 +208,14 @@ async fn activity(
             "Activity authority unavailable",
         );
     };
-    match crate::activity::record_activity(pool, &recipient, &update).await {
+    match crate::activity::record_activity_with_ttl(
+        pool,
+        &recipient,
+        &update,
+        state.presence_ttl_secs,
+    )
+    .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(ServiceError::ActivitySessionLimit) => error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -549,6 +558,7 @@ mod tests {
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
             activity_pool: None,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(MockDelivery::default()),
         }
     }
@@ -697,6 +707,7 @@ mod tests {
     async fn server_state_uses_the_runtime_internal_api_token() {
         let mut settings = crate::config::Settings::new().unwrap();
         settings.server.internal_api_token = Some("runtime-token".to_string());
+        settings.service.delivery.presence_ttl_secs = 135;
         let redis_pool = crate::redis_store::create_pool(&settings.redis.url, 1)
             .await
             .unwrap();
@@ -721,6 +732,58 @@ mod tests {
         );
 
         assert_eq!(state.internal_api_token.as_deref(), Some("runtime-token"));
+        assert_eq!(state.presence_ttl_secs, 135);
+    }
+
+    #[tokio::test]
+    async fn activity_endpoint_applies_configured_presence_ttl() {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let pool = crate::redis_store::create_pool(&url, 2).await.unwrap();
+        let owner = nostr_sdk::Keys::generate().public_key();
+        crate::redis_store::add_or_update_token(
+            &pool,
+            &owner,
+            &format!("synthetic-activity-ttl-{}", owner.to_hex()),
+        )
+        .await
+        .unwrap();
+        let mut state = server_state(Arc::new(TaskHealth::new()));
+        state.activity_pool = Some(pool.clone());
+        state.presence_ttl_secs = 145;
+        let body = serde_json::json!({
+            "recipientPubkey": owner.to_hex(),
+            "sessionId": uuid::Uuid::new_v4(),
+            "sequence": 1,
+            "visit": 1,
+            "state": "foreground",
+        });
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/v1/activity")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let mut conn = pool.get().await.unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(format!(
+                "{}{}",
+                crate::activity::ACTIVE_PREFIX,
+                owner.to_hex()
+            ))
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            (140..=145).contains(&ttl),
+            "configured presence_ttl_secs must set the active lease TTL, got {ttl}"
+        );
     }
 
     async fn get_health(health: Arc<TaskHealth>) -> (StatusCode, serde_json::Value) {
@@ -813,6 +876,7 @@ mod tests {
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
             activity_pool: None,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(MockDelivery::default()),
         })
         .oneshot(
@@ -927,6 +991,7 @@ mod tests {
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
             activity_pool: None,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: delivery.clone(),
         };
         for message_type in ["moderation_notice", "report_outcome", "creator_recap"] {
@@ -955,6 +1020,7 @@ mod tests {
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
             activity_pool: None,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: delivery,
         }
     }
@@ -1245,6 +1311,7 @@ mod tests {
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
             activity_pool: None,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(FailingDelivery(ServiceError::Internal(
                 "private Redis host".to_string(),
             ))),
@@ -1274,6 +1341,7 @@ mod tests {
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
             activity_pool: None,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(FailingDelivery(ServiceError::Cancelled)),
         };
         let response = router(state)

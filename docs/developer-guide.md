@@ -1451,8 +1451,9 @@ that comes back empty or fails shows none. The service logs
 `Deletion lookup failed` at `warn` only when `profile_client` never added the
 main relay; a relay it added but cannot reach comes back empty like any other.
 Each recipient skipped is counted as
-`push_delivery_policy_total{outcome="deleted_target"}`, and the event is logged
-once at `debug`.
+`push_delivery_policy_total{outcome="deleted_target"}` and logged at `info` as
+`Suppressing push notification`; the event itself is also logged once at
+`debug`.
 
 **Known gaps.**
 

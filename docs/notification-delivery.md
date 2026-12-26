@@ -30,8 +30,16 @@ daily bounds and foreground suppression apply to their social pushes:
 - Direct messages bypass both the absence/rolling two-push allowance and the
   six-hour gap. They neither spend nonurgent allowance nor advance its cooldown.
 - No push while any of the account's devices is in the foreground. Presence
-  lapses 180 seconds after a session's last foreground report, so a crashed
-  app cannot suppress pushes indefinitely.
+  lapses `presence_ttl_secs` (150 seconds by default) after a session's last
+  foreground report. This lets pushes resume up to 30 seconds sooner when iOS
+  suspends the app before its background report reaches the service. Deployed
+  mobile clients heartbeat every 90 seconds and retry after 5, 15, 30, then 60
+  seconds. Silent Keycast signing can take up to 15 seconds before each POST,
+  which has its own 15-second timeout. A timed-out POST, first retry delay, and
+  two 15-second signatures leave 10 seconds for the retry POST to arrive. Three
+  immediate failures use 50 seconds of backoff, leaving 10 seconds for the
+  next attempt to sign and send. A slower retry can arrive after the lease
+  expires, when an eligible push can reach an app that is still in the foreground.
 - Social pushes, digests and campaigns share rolling bounds of five per hour
   and twenty per day. Moderation notices and report outcomes have their own
   five-per-hour, twenty-per-day bounds, counted separately: in Instant mode
@@ -59,10 +67,13 @@ when the allowance is exhausted.
 
 `service.delivery` accepts `quiet_start_hour` (21), `quiet_end_hour` (7),
 `hourly_cap` (5), `daily_cap` (20), `max_event_age_secs` (3600),
-`min_interval_secs` (21600), and `absence_cap` (2). Startup rejects settings
-that weaken the visit policy: quiet hours must wrap midnight and cover
-21:00–06:59, the gap must be at least six hours, and the absence cap must be 1
-or 2.
+`min_interval_secs` (21600), `absence_cap` (2), and `presence_ttl_secs` (150,
+overridable via `NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`). Startup
+rejects settings that weaken the visit policy: quiet hours must wrap midnight
+and cover 21:00–06:59, the gap must be at least six hours, the absence cap must
+be 1 or 2, and `presence_ttl_secs` must be between 1 and 180 seconds. Values
+below 105 seconds log a startup warning. Values below the default leave less
+time for a failed heartbeat to recover.
 
 Quiet hours use each device's local time. For a recipient in Summarized mode,
 social notifications and summaries suppressed at night are not queued for
@@ -180,6 +191,25 @@ before the final quiet-hours and device recheck, so those outcomes can include
 recipients who would have been held for quiet hours or had no eligible device at
 send time. Once the sender lookup has run, and for coalesced likes, the order is
 unchanged.
+
+Search `info` logs for `Suppressing push notification` when presence, the
+delivery budget, a stale visit, a missing activity target, or a deleted target
+stops an individual push. Contact reservation refusals also use this message.
+Each line carries `event_id`, `target_pubkey`, `notification_type`, `outcome`,
+`stage`, and, for a cooldown, `retry_after_secs`. The final checks use
+`no_eligible_tokens` when no device is still eligible and
+`reservation_invalidated` when the reservation has become invalid, such as when
+the app comes to the foreground. Contact devices refused at dispatch are
+counted as `suppressed_count` in `FCM notification send summary`.
+
+Earlier checks have other signals. When the initial device check rules out all
+devices, including for quiet hours or an unknown timezone, look for
+`No eligible FCM tokens for recipient` and the `quiet_hours` or
+`timezone_unknown` counters. Disabled preferences and the per-creator new-post
+window have their own log messages. The early contact gate records a counter
+when contact delivery is disabled, unready, or unconfigured, or when it rejects
+a ticket. Expired events and mute skips also only increment counters. A digest
+refused by the delivery budget is logged at `debug`.
 
 The additional Redis state is:
 

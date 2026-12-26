@@ -1266,3 +1266,61 @@ async fn dm_provider_preflight_cannot_reenter_a_full_hour() {
         .unwrap());
     }
 }
+
+#[tokio::test]
+async fn presence_ttl_defaults_to_constant_and_bounds_custom_overrides() {
+    let (pool, owner) = setup().await;
+    let session = Uuid::new_v4();
+    update(&pool, &owner, session, 1, 1, ActivityState::Foreground).await;
+    let mut conn = pool.get().await.unwrap();
+    let active_key = format!("{}{}", activity::ACTIVE_PREFIX, owner.to_hex());
+    let default_ttl: i64 = redis::cmd("TTL")
+        .arg(&active_key)
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        ((activity::PRESENCE_TTL_SECS as i64 - 5)..=(activity::PRESENCE_TTL_SECS as i64))
+            .contains(&default_ttl),
+        "default record_activity must use PRESENCE_TTL_SECS ({}), got {default_ttl}",
+        activity::PRESENCE_TTL_SECS
+    );
+
+    for (sequence, requested_ttl, expected_ttl) in [
+        (2, 135, 135),
+        (3, u64::MAX, activity::MAX_PRESENCE_TTL_SECS as i64),
+    ] {
+        activity::record_activity_with_ttl(
+            &pool,
+            &owner,
+            &ActivityUpdate {
+                session_id: session,
+                sequence,
+                visit: 1,
+                state: ActivityState::Foreground,
+            },
+            requested_ttl,
+        )
+        .await
+        .unwrap();
+        let (ttl, score, (now, _)): (i64, i64, (i64, i64)) = redis::pipe()
+            .cmd("TTL")
+            .arg(&active_key)
+            .cmd("ZSCORE")
+            .arg(&active_key)
+            .arg(session.to_string())
+            .cmd("TIME")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            (expected_ttl - 5..=expected_ttl).contains(&ttl),
+            "TTL {requested_ttl} must yield a key expiry near {expected_ttl}s, got {ttl}s"
+        );
+        assert!(
+            (expected_ttl - 5..=expected_ttl).contains(&(score - now)),
+            "TTL {requested_ttl} must yield a session expiry near {expected_ttl}s, got {}s",
+            score - now
+        );
+    }
+}

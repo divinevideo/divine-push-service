@@ -914,7 +914,12 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 27] = [
+        let must_be_positive: [(&str, u64, &str); 28] = [
+            (
+                "service.delivery.presence_ttl_secs",
+                self.service.delivery.presence_ttl_secs,
+                "foreground presence expires immediately and never suppresses pushes while the app is open",
+            ),
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -1058,6 +1063,19 @@ impl Settings {
                     "{name} must be greater than zero: at 0, {consequence}"
                 )));
             }
+        }
+
+        let max_presence_ttl_secs = crate::activity::MAX_PRESENCE_TTL_SECS;
+        if delivery.presence_ttl_secs > max_presence_ttl_secs {
+            return Err(ConfigError::Message(format!(
+                "service.delivery.presence_ttl_secs must be at most {max_presence_ttl_secs} seconds"
+            )));
+        }
+        if delivery.presence_ttl_secs < 105 {
+            tracing::warn!(
+                presence_ttl_secs = delivery.presence_ttl_secs,
+                "service.delivery.presence_ttl_secs is below 105s; deployed mobile clients heartbeat every 90s and may lose foreground suppression between heartbeats"
+            );
         }
 
         // Checked arithmetic: these values are environment-overridable, so a
@@ -1273,7 +1291,10 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 27] = [
+        let cases: [ZeroCase; 28] = [
+            ("service.delivery.presence_ttl_secs", |s| {
+                s.service.delivery.presence_ttl_secs = 0
+            }),
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1693,5 +1714,71 @@ mod tests {
             ..Default::default()
         };
         assert!(la.validate().is_err());
+    }
+
+    #[test]
+    fn presence_ttl_is_shipped_with_safe_default_and_env_override() {
+        assert_eq!(
+            crate::notification_delivery::DeliverySettings::default().presence_ttl_secs,
+            150
+        );
+        for filename in ["settings.yaml", "settings.development.yaml"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("config")
+                .join(filename);
+            let raw = std::fs::read_to_string(&path).expect("shipped config is readable");
+            assert!(
+                raw.contains("presence_ttl_secs:"),
+                "{filename} must carry presence_ttl_secs"
+            );
+            let settings = load_runtime_settings(filename);
+            assert_eq!(
+                settings.service.delivery.presence_ttl_secs,
+                crate::activity::PRESENCE_TTL_SECS
+            );
+        }
+
+        const NAME: &str = "NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS";
+        let _guard = EnvVarGuard(NAME);
+        std::env::set_var(NAME, "135");
+        let settings = Settings::new().unwrap();
+        assert_eq!(settings.service.delivery.presence_ttl_secs, 135);
+    }
+
+    #[test]
+    fn default_presence_lease_leaves_mobile_heartbeat_retry_headroom() {
+        let ttl = crate::notification_delivery::DeliverySettings::default().presence_ttl_secs;
+        let heartbeat = 90;
+        let signing = 15;
+        let post_timeout = 15;
+        let retry_backoff = [5, 15, 30];
+        let retry_headroom = 10;
+
+        // The first attempt and the retry both sign. Leave time for the retry POST.
+        let retry_signed_at = heartbeat + signing + post_timeout + retry_backoff[0] + signing;
+        assert!(
+            ttl >= retry_signed_at + retry_headroom,
+            "presence must leave {retry_headroom}s for the retry POST after signing at {retry_signed_at}s"
+        );
+
+        // After three immediate failures the remaining time includes both signing and the POST.
+        let retry_starts_at = heartbeat + retry_backoff.iter().sum::<u64>();
+        assert!(
+            ttl >= retry_starts_at + retry_headroom,
+            "presence must leave {retry_headroom}s to sign and send the retry starting at {retry_starts_at}s"
+        );
+    }
+
+    #[test]
+    fn presence_ttl_rejects_values_above_the_previous_fixed_lease() {
+        let mut settings = load_runtime_settings("settings.yaml");
+        settings.service.delivery.presence_ttl_secs = 180;
+        assert!(settings.validate().is_ok());
+
+        for ttl in [181, u64::MAX] {
+            settings.service.delivery.presence_ttl_secs = ttl;
+            let error = settings.validate().unwrap_err().to_string();
+            assert!(error.contains("service.delivery.presence_ttl_secs must be at most 180"));
+        }
     }
 }

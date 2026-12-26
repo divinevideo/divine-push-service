@@ -19,6 +19,10 @@ service:
     quiet_end_hour: 7
     min_interval_secs: 21600
     absence_cap: 2
+    # Foreground presence lease (NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS).
+    # Mobile heartbeats every 90s. The extra 60s gives retries time for signing,
+    # the POST, and backoff. Accepted range: 1 to 180 seconds.
+    presence_ttl_secs: 150
   # Service's own keypair for NIP-42 auth and NIP-44 encryption
   # Load from env: NOSTR_PUSH__SERVICE__PRIVATE_KEY_HEX
   process_window_days: 7
