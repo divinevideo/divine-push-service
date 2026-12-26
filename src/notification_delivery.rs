@@ -28,6 +28,15 @@ pub struct DeliverySettings {
     pub max_event_age_secs: u64,
     pub min_interval_secs: u64,
     pub absence_cap: u64,
+    /// Foreground presence lease duration in seconds.
+    ///
+    /// Coupled to the mobile client's foreground heartbeat interval
+    /// (`heartbeatInterval = 90s` in `divine-mobile`, with retry backoff
+    /// `5s / 15s / 30s / 60s` and up to 15s silent Keycast signing). Keep at
+    /// least `105-120s` while 90s-heartbeat clients are deployed so active
+    /// sessions do not lose foreground suppression between normal heartbeats.
+    /// Lower below 120s only after clients ship a shorter heartbeat interval.
+    pub presence_ttl_secs: u64,
 }
 
 impl Default for DeliverySettings {
@@ -40,6 +49,7 @@ impl Default for DeliverySettings {
             max_event_age_secs: 3600,
             min_interval_secs: 21600,
             absence_cap: 2,
+            presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
         }
     }
 }
@@ -114,7 +124,7 @@ pub enum BudgetDecision {
 impl BudgetDecision {
     /// Policy outcome label for a refusal. Each cause keeps its own label so an
     /// exhausted absence allowance is not reported as an hourly/daily cap.
-    fn refusal_outcome(self) -> Option<&'static str> {
+    pub fn refusal_outcome(self) -> Option<&'static str> {
         match self {
             Self::Allowed => None,
             Self::Active => Some("active"),
@@ -231,6 +241,20 @@ pub enum ContactDecision {
     Disabled,
 }
 
+impl ContactDecision {
+    /// Policy outcome label for a refusal, matching `push_delivery_policy_total`.
+    pub fn refusal_outcome(self) -> Option<&'static str> {
+        match self {
+            Self::Allowed => None,
+            Self::Coalesced => Some("dm_coalesced"),
+            Self::Active => Some("active"),
+            Self::StaleVisit => Some("stale_visit"),
+            Self::Capped => Some("dm_contact_capped"),
+            Self::Disabled => Some("dm_ticket_rejected"),
+        }
+    }
+}
+
 /// Reserve one contact push for `identity` under the ticket pseudonym
 /// `window`.
 ///
@@ -333,13 +357,8 @@ pub async fn reserve_contact_message(
         4 => ContactDecision::Capped,
         _ => ContactDecision::Disabled,
     };
-    match decision {
-        ContactDecision::Allowed => {}
-        ContactDecision::Coalesced => outcome("dm_coalesced"),
-        ContactDecision::Active => outcome("active"),
-        ContactDecision::StaleVisit => outcome("stale_visit"),
-        ContactDecision::Capped => outcome("dm_contact_capped"),
-        ContactDecision::Disabled => outcome("dm_ticket_rejected"),
+    if let Some(reason) = decision.refusal_outcome() {
+        outcome(reason);
     }
     Ok(decision)
 }
@@ -818,7 +837,7 @@ pub(crate) fn outcome(reason: &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use super::BudgetDecision;
+    use super::{BudgetDecision, ContactDecision};
 
     #[test]
     fn each_budget_refusal_reports_its_own_policy_outcome() {
@@ -834,6 +853,21 @@ mod tests {
                 "cooldown",
             ),
             (BudgetDecision::Capped, "frequency_capped"),
+        ];
+        for (decision, label) in refusals {
+            assert_eq!(decision.refusal_outcome(), Some(label), "{decision:?}");
+        }
+    }
+
+    #[test]
+    fn each_contact_refusal_reports_its_own_policy_outcome() {
+        assert_eq!(ContactDecision::Allowed.refusal_outcome(), None);
+        let refusals = [
+            (ContactDecision::Coalesced, "dm_coalesced"),
+            (ContactDecision::Active, "active"),
+            (ContactDecision::StaleVisit, "stale_visit"),
+            (ContactDecision::Capped, "dm_contact_capped"),
+            (ContactDecision::Disabled, "dm_ticket_rejected"),
         ];
         for (decision, label) in refusals {
             assert_eq!(decision.refusal_outcome(), Some(label), "{decision:?}");

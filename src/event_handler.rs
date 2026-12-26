@@ -2551,6 +2551,46 @@ async fn delivery_tokens(
     }
 }
 
+/// Emit a structured `info!` line whenever an eligible push notification is
+/// suppressed by delivery policy, presence, budget, or deleted-target checks.
+///
+/// Matches `"Found FCM tokens for recipient"` / `"No eligible FCM tokens for
+/// recipient"` at `INFO` level so operators can distinguish foreground-presence
+/// drops from cap, cooldown, or deleted-target drops directly in logs. Never
+/// receives or emits tokens, DM tickets/hashes/pseudonyms, or mute-list data.
+fn log_delivery_suppressed(
+    event_id: &EventId,
+    target_pubkey: &PublicKey,
+    notification_type: NotificationType,
+    outcome: &'static str,
+    stage: &'static str,
+    retry_after_secs: Option<u64>,
+) {
+    let target_pubkey = target_pubkey
+        .to_bech32()
+        .unwrap_or_else(|_| target_pubkey.to_hex());
+    if let Some(retry_after_secs) = retry_after_secs {
+        info!(
+            event_id = %event_id,
+            target_pubkey = %target_pubkey,
+            notification_type = ?notification_type,
+            outcome,
+            stage,
+            retry_after_secs,
+            "Suppressing push notification"
+        );
+    } else {
+        info!(
+            event_id = %event_id,
+            target_pubkey = %target_pubkey,
+            notification_type = ?notification_type,
+            outcome,
+            stage,
+            "Suppressing push notification"
+        );
+    }
+}
+
 /// Whether to stop one recipient's delivery because the owner deleted the
 /// content the event interacts with.
 ///
@@ -2569,6 +2609,7 @@ async fn stop_for_deleted_target(
     token: &CancellationToken,
     recipient_claim: &redis_store::RecipientEventClaim,
     target_pubkey: &PublicKey,
+    notification_type: NotificationType,
 ) -> Result<bool> {
     let Some(event) = trigger.nostr_event() else {
         return Ok(false);
@@ -2589,6 +2630,14 @@ async fn stop_for_deleted_target(
     };
     if deleted {
         crate::notification_delivery::outcome("deleted_target");
+        log_delivery_suppressed(
+            &event.id,
+            target_pubkey,
+            notification_type,
+            "deleted_target",
+            "deleted_target",
+            None,
+        );
     }
     Ok(deleted)
 }
@@ -2861,6 +2910,7 @@ async fn send_notification_trigger_to_user(
             &token,
             &recipient_claim,
             target_pubkey,
+            delivery_type,
         )
         .await?
     {
@@ -2883,6 +2933,14 @@ async fn send_notification_trigger_to_user(
                 // Without a post reference there is no activity to count and
                 // no post for an Instant notification to open.
                 crate::notification_delivery::outcome("missing_activity_target");
+                log_delivery_suppressed(
+                    &event_id,
+                    target_pubkey,
+                    delivery_type,
+                    "missing_activity_target",
+                    "coalesce",
+                    None,
+                );
                 return Ok(());
             }
             if let Some(target) = target.filter(|_| coalescing) {
@@ -2907,6 +2965,14 @@ async fn send_notification_trigger_to_user(
                 match decision {
                     Ok(coalesce::CoalesceDecision::StaleVisit) => {
                         crate::notification_delivery::outcome("stale_visit");
+                        log_delivery_suppressed(
+                            &event_id,
+                            target_pubkey,
+                            delivery_type,
+                            "stale_visit",
+                            "coalesce",
+                            None,
+                        );
                         return Ok(());
                     }
                     Ok(coalesce::CoalesceDecision::Immediate {
@@ -2982,7 +3048,23 @@ async fn send_notification_trigger_to_user(
         .await
         {
             Ok(crate::notification_delivery::BudgetDecision::Allowed) => {}
-            Ok(_) => return Ok(()),
+            Ok(decision) => {
+                let retry_after_secs = match decision {
+                    crate::notification_delivery::BudgetDecision::Cooldown { retry_after_secs } => {
+                        Some(retry_after_secs)
+                    }
+                    _ => None,
+                };
+                log_delivery_suppressed(
+                    &event_id,
+                    target_pubkey,
+                    delivery_type,
+                    decision.refusal_outcome().unwrap_or("unknown"),
+                    "budget_preflight",
+                    retry_after_secs,
+                );
+                return Ok(());
+            }
             Err(error) => {
                 redis_store::release_recipient_event_claim(&state.redis_pool, &recipient_claim)
                     .await?;
@@ -2999,6 +3081,7 @@ async fn send_notification_trigger_to_user(
             &token,
             &recipient_claim,
             target_pubkey,
+            delivery_type,
         )
         .await?
     {
@@ -3054,6 +3137,14 @@ async fn send_notification_trigger_to_user(
             .filter(|token| awake.contains(token))
             .collect();
         if eligible.is_empty() {
+            log_delivery_suppressed(
+                &event_id,
+                target_pubkey,
+                delivery_type,
+                "no_eligible_tokens",
+                "token_recheck",
+                None,
+            );
             return Ok(Vec::new());
         }
         if let Some(contact) = trigger.contact() {
@@ -3061,7 +3152,7 @@ async fn send_notification_trigger_to_user(
                 hourly_cap: state.settings.dm.contact_hourly_cap,
                 window_secs: state.settings.dm.contact_window_secs,
             };
-            if crate::notification_delivery::reserve_contact_message(
+            let decision = crate::notification_delivery::reserve_contact_message(
                 &state.redis_pool,
                 target_pubkey,
                 &work_identity,
@@ -3069,9 +3160,16 @@ async fn send_notification_trigger_to_user(
                 Some(visit_generation),
                 limits,
             )
-            .await?
-                != crate::notification_delivery::ContactDecision::Allowed
-            {
+            .await?;
+            if decision != crate::notification_delivery::ContactDecision::Allowed {
+                log_delivery_suppressed(
+                    &event_id,
+                    target_pubkey,
+                    delivery_type,
+                    decision.refusal_outcome().unwrap_or("unknown"),
+                    "reserve_contact",
+                    None,
+                );
                 return Ok(Vec::new());
             }
             if !crate::notification_delivery::validate_contact_reservation(
@@ -3084,11 +3182,19 @@ async fn send_notification_trigger_to_user(
             )
             .await?
             {
+                log_delivery_suppressed(
+                    &event_id,
+                    target_pubkey,
+                    delivery_type,
+                    "reservation_invalidated",
+                    "validate_contact",
+                    None,
+                );
                 return Ok(Vec::new());
             }
             return Ok(eligible);
         }
-        if crate::notification_delivery::reserve_budget_for_class(
+        let decision = crate::notification_delivery::reserve_budget_for_class(
             &state.redis_pool,
             target_pubkey,
             &work_identity,
@@ -3096,9 +3202,22 @@ async fn send_notification_trigger_to_user(
             Some(visit_generation),
             delivery_class,
         )
-        .await?
-            != crate::notification_delivery::BudgetDecision::Allowed
-        {
+        .await?;
+        if decision != crate::notification_delivery::BudgetDecision::Allowed {
+            let retry_after_secs = match decision {
+                crate::notification_delivery::BudgetDecision::Cooldown { retry_after_secs } => {
+                    Some(retry_after_secs)
+                }
+                _ => None,
+            };
+            log_delivery_suppressed(
+                &event_id,
+                target_pubkey,
+                delivery_type,
+                decision.refusal_outcome().unwrap_or("unknown"),
+                "reserve_budget",
+                retry_after_secs,
+            );
             return Ok(Vec::new());
         }
         if !crate::notification_delivery::validate_reservation_for_class(
@@ -3111,6 +3230,14 @@ async fn send_notification_trigger_to_user(
         )
         .await?
         {
+            log_delivery_suppressed(
+                &event_id,
+                target_pubkey,
+                delivery_type,
+                "reservation_invalidated",
+                "validate_budget",
+                None,
+            );
             return Ok(Vec::new());
         }
         Ok::<_, crate::error::ServiceError>(eligible)
@@ -16288,6 +16415,542 @@ mod tests {
             0,
             "a refused push must not wait on the relay"
         );
+
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn budget_preflight_suppression_logs_exact_outcome_and_context() {
+        let pool = test_redis_pool().await.expect("Redis required");
+
+        // Active foreground presence refusal in check_budget_for_class preflight.
+        let active_owner = Keys::generate().public_key();
+        let active_token = format!("suppress-log-active-{}", active_owner.to_hex());
+        add_awake_test_token(&pool, &active_owner, &active_token)
+            .await
+            .unwrap();
+        crate::activity::record_activity(
+            &pool,
+            &active_owner,
+            &crate::activity::ActivityUpdate {
+                session_id: uuid::Uuid::new_v4(),
+                sequence: 1,
+                visit: 1,
+                state: crate::activity::ActivityState::Foreground,
+            },
+        )
+        .await
+        .unwrap();
+        let mock = MockFcmSender::new();
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        let active_event = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(test_event_id(21_001)))
+            .tag(Tag::public_key(active_owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+
+        let logs = CapturedLogs::default();
+        let _guard = logs.capture();
+        send_notification_to_user(
+            &state,
+            &active_event,
+            &active_owner,
+            NotificationType::Like,
+            &LazyEventData::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let active_lines = logs.lines_with("Suppressing push notification");
+        assert_eq!(
+            active_lines.len(),
+            1,
+            "expected one suppression log: {active_lines:?}"
+        );
+        let line = &active_lines[0];
+        assert!(line.contains("outcome=\"active\""), "{line}");
+        assert!(line.contains("stage=\"budget_preflight\""), "{line}");
+        assert!(line.contains(&active_event.id.to_hex()), "{line}");
+        assert!(line.contains(&active_owner.to_bech32().unwrap()), "{line}");
+        assert!(line.contains("notification_type=Like"), "{line}");
+        assert!(mock.get_sent_messages().is_empty());
+
+        // Frequency-capped refusal in check_budget_for_class preflight.
+        let capped_owner = Keys::generate().public_key();
+        let capped_token = format!("suppress-log-capped-{}", capped_owner.to_hex());
+        add_awake_test_token(&pool, &capped_owner, &capped_token)
+            .await
+            .unwrap();
+        let mut capped_settings = crate::config::Settings::new().unwrap();
+        capped_settings.service.delivery.hourly_cap = 1;
+        let capped_mock = MockFcmSender::new();
+        let capped_state = test_app_state(
+            capped_settings,
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(capped_mock.clone())),
+        );
+        let first_like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(test_event_id(21_002)))
+            .tag(Tag::public_key(capped_owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &capped_state,
+            &first_like,
+            &capped_owner,
+            NotificationType::Like,
+            &LazyEventData::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let second_like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(test_event_id(21_003)))
+            .tag(Tag::public_key(capped_owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &capped_state,
+            &second_like,
+            &capped_owner,
+            NotificationType::Like,
+            &LazyEventData::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let cap_lines: Vec<String> = logs
+            .lines_with("Suppressing push notification")
+            .into_iter()
+            .filter(|l| l.contains(&second_like.id.to_hex()))
+            .collect();
+        assert_eq!(cap_lines.len(), 1, "{cap_lines:?}");
+        assert!(
+            cap_lines[0].contains("outcome=\"frequency_capped\""),
+            "{}",
+            cap_lines[0]
+        );
+        assert!(
+            cap_lines[0].contains("stage=\"budget_preflight\""),
+            "{}",
+            cap_lines[0]
+        );
+        assert!(
+            cap_lines[0].contains(&capped_owner.to_bech32().unwrap()),
+            "{}",
+            cap_lines[0]
+        );
+        assert!(
+            cap_lines[0].contains("notification_type=Like"),
+            "{}",
+            cap_lines[0]
+        );
+
+        // Cooldown and allowance_exhausted refusals in Summarized mode.
+        let sum_owner = Keys::generate().public_key();
+        let sum_token = format!("suppress-log-summarized-{}", sum_owner.to_hex());
+        add_awake_test_token(&pool, &sum_owner, &sum_token)
+            .await
+            .unwrap();
+        preferences::set_user_preferences(
+            &pool,
+            &sum_owner.to_hex(),
+            &UserPreferences {
+                delivery_mode: preferences::DeliveryMode::Summarized,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sum_mock = MockFcmSender::new();
+        let mut sum_state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(sum_mock.clone())),
+        );
+        // `test_app_state` zeroes cooldown and raises absence_cap for unrelated tests.
+        sum_state.settings.service.delivery.min_interval_secs = 21_600;
+        sum_state.settings.service.delivery.absence_cap = 2;
+        let first_comment = EventBuilder::new(Kind::Custom(1111), "first")
+            .tag(Tag::event(test_event_id(21_004)))
+            .tag(Tag::public_key(sum_owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &sum_state,
+            &first_comment,
+            &sum_owner,
+            NotificationType::Comment,
+            &LazyEventData::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let second_comment = EventBuilder::new(Kind::Custom(1111), "second")
+            .tag(Tag::event(test_event_id(21_005)))
+            .tag(Tag::public_key(sum_owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &sum_state,
+            &second_comment,
+            &sum_owner,
+            NotificationType::Comment,
+            &LazyEventData::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let cooldown_lines: Vec<String> = logs
+            .lines_with("Suppressing push notification")
+            .into_iter()
+            .filter(|l| l.contains(&second_comment.id.to_hex()))
+            .collect();
+        assert_eq!(cooldown_lines.len(), 1, "{cooldown_lines:?}");
+        assert!(
+            cooldown_lines[0].contains("outcome=\"cooldown\""),
+            "{}",
+            cooldown_lines[0]
+        );
+        assert!(
+            cooldown_lines[0].contains("retry_after_secs="),
+            "{}",
+            cooldown_lines[0]
+        );
+        assert!(
+            cooldown_lines[0].contains("notification_type=Comment"),
+            "{}",
+            cooldown_lines[0]
+        );
+
+        // Exhaust absence allowance (with min_interval_secs = 0) and verify allowance_exhausted.
+        let mut allowance_state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(MockFcmSender::new())),
+        );
+        allowance_state.settings.service.delivery.min_interval_secs = 0;
+        allowance_state.settings.service.delivery.absence_cap = 1;
+        let third_comment = EventBuilder::new(Kind::Custom(1111), "third")
+            .tag(Tag::event(test_event_id(21_006)))
+            .tag(Tag::public_key(sum_owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        send_notification_to_user(
+            &allowance_state,
+            &third_comment,
+            &sum_owner,
+            NotificationType::Comment,
+            &LazyEventData::for_targets(&[]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let allowance_lines: Vec<String> = logs
+            .lines_with("Suppressing push notification")
+            .into_iter()
+            .filter(|l| l.contains(&third_comment.id.to_hex()))
+            .collect();
+        assert_eq!(allowance_lines.len(), 1, "{allowance_lines:?}");
+        assert!(
+            allowance_lines[0].contains("outcome=\"allowance_exhausted\""),
+            "{}",
+            allowance_lines[0]
+        );
+        assert!(
+            allowance_lines[0].contains("stage=\"budget_preflight\""),
+            "{}",
+            allowance_lines[0]
+        );
+
+        redis_store::remove_token(&pool, &active_owner, &active_token)
+            .await
+            .unwrap();
+        redis_store::remove_token(&pool, &capped_owner, &capped_token)
+            .await
+            .unwrap();
+        redis_store::remove_token(&pool, &sum_owner, &sum_token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_budget_reserve_and_contact_reserve_log_suppression_outcomes() {
+        let pool = test_redis_pool().await.expect("Redis required");
+
+        // Final `reserve_budget_for_class` path (when copy is already resolved,
+        // bypassing `check_budget_for_class` preflight).
+        let owner = Keys::generate().public_key();
+        let token = format!("suppress-log-reserve-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        crate::activity::record_activity(
+            &pool,
+            &owner,
+            &crate::activity::ActivityUpdate {
+                session_id: uuid::Uuid::new_v4(),
+                sequence: 1,
+                visit: 1,
+                state: crate::activity::ActivityState::Foreground,
+            },
+        )
+        .await
+        .unwrap();
+        let mock = MockFcmSender::new();
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        let resolved_copy = LazyEventData::resolved(EventScopedCopy {
+            sender_name: "Alice".to_string(),
+            formatted_content: None,
+        });
+        let event = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(test_event_id(21_010)))
+            .tag(Tag::public_key(owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+
+        let logs = CapturedLogs::default();
+        let _guard = logs.capture();
+        send_notification_to_user(
+            &state,
+            &event,
+            &owner,
+            NotificationType::Like,
+            &resolved_copy,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let reserve_lines: Vec<String> = logs
+            .lines_with("Suppressing push notification")
+            .into_iter()
+            .filter(|l| l.contains(&event.id.to_hex()))
+            .collect();
+        assert_eq!(reserve_lines.len(), 1, "{reserve_lines:?}");
+        assert!(
+            reserve_lines[0].contains("outcome=\"active\""),
+            "{}",
+            reserve_lines[0]
+        );
+        assert!(
+            reserve_lines[0].contains("stage=\"reserve_budget\""),
+            "{}",
+            reserve_lines[0]
+        );
+        assert!(
+            reserve_lines[0].contains(&owner.to_bech32().unwrap()),
+            "{}",
+            reserve_lines[0]
+        );
+        assert!(
+            reserve_lines[0].contains("notification_type=Like"),
+            "{}",
+            reserve_lines[0]
+        );
+        assert!(mock.get_sent_messages().is_empty());
+
+        // Final `reserve_contact_message` path: active foreground refusal must
+        // log outcome="active", stage="reserve_contact", notification_type=DirectMessage,
+        // and never expose the ticket or hash.
+        let dm_event_id = test_event_id(21_011);
+        let dm_token = format!("suppress-log-dm-{}", owner.to_hex());
+        let dm_owner = Keys::generate();
+        let dm_pubkey = dm_owner.public_key();
+        let raw_ticket = "cd".repeat(32);
+        let parsed_ticket = crate::dm_ticket::PushTicket::parse(&raw_ticket).unwrap();
+        let ticket_hash = parsed_ticket.hash().encoded();
+        let mut dm_settings = crate::config::Settings::new().unwrap();
+        dm_settings.dm.contact_enabled = true;
+        dm_settings.dm.collapse_secret =
+            Some("synthetic-collapse-secret-for-logging-test-0123".to_string());
+        let dm_mock = MockFcmSender::new();
+        let dm_fcm = FcmClient::new_with_impl(Box::new(dm_mock.clone()));
+        let dm_state = test_app_state(dm_settings, pool.clone(), dm_fcm);
+        register_dm_test_device(&pool, &dm_owner, &dm_token, Some(awake_test_offset()))
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.unwrap();
+        redis::cmd("SADD")
+            .arg(preferences::build_dm_ticket_hashes_key(&dm_pubkey.to_hex()))
+            .arg(&ticket_hash)
+            .query_async::<()>(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        preferences::set_user_preferences(
+            &pool,
+            &dm_pubkey.to_hex(),
+            &UserPreferences {
+                kinds: vec![1059],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::activity::record_activity(
+            &pool,
+            &dm_pubkey,
+            &crate::activity::ActivityUpdate {
+                session_id: uuid::Uuid::new_v4(),
+                sequence: 1,
+                visit: 1,
+                state: crate::activity::ActivityState::Foreground,
+            },
+        )
+        .await
+        .unwrap();
+
+        send_direct_message_notification(
+            &dm_state,
+            dm_event_id,
+            &dm_pubkey,
+            DirectMessageKind::Contact(parsed_ticket),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let dm_lines: Vec<String> = logs
+            .lines_with("Suppressing push notification")
+            .into_iter()
+            .filter(|l| l.contains(&dm_event_id.to_hex()))
+            .collect();
+        assert_eq!(dm_lines.len(), 1, "{dm_lines:?}");
+        assert!(
+            dm_lines[0].contains("outcome=\"active\""),
+            "{}",
+            dm_lines[0]
+        );
+        assert!(
+            dm_lines[0].contains("stage=\"reserve_contact\""),
+            "{}",
+            dm_lines[0]
+        );
+        assert!(
+            dm_lines[0].contains("notification_type=DirectMessage"),
+            "{}",
+            dm_lines[0]
+        );
+        assert!(
+            dm_lines[0].contains(&dm_pubkey.to_bech32().unwrap()),
+            "{}",
+            dm_lines[0]
+        );
+        assert!(!dm_lines[0].contains(&raw_ticket[..16]), "{}", dm_lines[0]);
+        assert!(!dm_lines[0].contains(&ticket_hash[..12]), "{}", dm_lines[0]);
+        assert!(dm_mock.get_sent_messages().is_empty());
+
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+        redis_store::remove_token(&pool, &dm_pubkey, &dm_token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleted_target_suppression_logs_exact_outcome_and_context() {
+        use nostr_relay_builder::prelude::{
+            LocalRelay, MemoryDatabase, MemoryDatabaseOptions, RelayBuilder,
+        };
+
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner_keys = Keys::generate();
+        let owner = owner_keys.public_key();
+        let token = format!("suppress-log-deleted-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+
+        let video = EventBuilder::new(Kind::Custom(34236), "")
+            .tag(Tag::identifier("clip"))
+            .sign_with_keys(&owner_keys)
+            .unwrap();
+        let deletion = EventBuilder::new(Kind::EventDeletion, "")
+            .tag(Tag::event(video.id))
+            .sign_with_keys(&owner_keys)
+            .unwrap();
+        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            ..Default::default()
+        });
+        db.save_event(&deletion).await.unwrap();
+        let relay = LocalRelay::new(RelayBuilder::default().database(db));
+        relay.run().await.expect("mock relay starts");
+        let client = Client::default();
+        client
+            .add_relay(relay.url().await)
+            .await
+            .expect("add mock relay");
+        client.connect().await;
+        client
+            .wait_for_connection(std::time::Duration::from_secs(10))
+            .await;
+
+        let mock = MockFcmSender::new();
+        let mut state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        state.profile_client = Arc::new(client);
+        state.settings.nostr.relay_url = relay.url().await.to_string();
+
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(video.id))
+            .tag(Tag::public_key(owner))
+            .tag(Tag::parse(["k", "34236"]).unwrap())
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+
+        let logs = CapturedLogs::default();
+        let _guard = logs.capture();
+        send_notification_to_user(
+            &state,
+            &like,
+            &owner,
+            NotificationType::Like,
+            &LazyEventData::for_targets(&[NotificationTarget {
+                recipient: owner,
+                notification_type: NotificationType::Like,
+            }]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let deleted_lines: Vec<String> = logs
+            .lines_with("Suppressing push notification")
+            .into_iter()
+            .filter(|l| l.contains(&like.id.to_hex()))
+            .collect();
+        assert_eq!(deleted_lines.len(), 1, "{deleted_lines:?}");
+        assert!(
+            deleted_lines[0].contains("outcome=\"deleted_target\""),
+            "{}",
+            deleted_lines[0]
+        );
+        assert!(
+            deleted_lines[0].contains("stage=\"deleted_target\""),
+            "{}",
+            deleted_lines[0]
+        );
+        assert!(
+            deleted_lines[0].contains(&owner.to_bech32().unwrap()),
+            "{}",
+            deleted_lines[0]
+        );
+        assert!(
+            deleted_lines[0].contains("notification_type=Like"),
+            "{}",
+            deleted_lines[0]
+        );
+        assert!(mock.get_sent_messages().is_empty());
 
         redis_store::remove_token(&pool, &owner, &token)
             .await

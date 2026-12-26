@@ -20,7 +20,18 @@ pub(crate) const SESSIONS_INDEX_PREFIX: &str = "notification_activity_sessions:"
 /// Visit generation a notification was first attempted under, per account and
 /// work identity: `{prefix}{pubkey}:{identity-hash}`.
 const WORK_GENERATION_PREFIX: &str = "notification_work_generation:";
-pub const PRESENCE_TTL_SECS: u64 = 180;
+/// Default foreground presence lease duration in seconds.
+///
+/// Coupled to the mobile client's foreground heartbeat interval
+/// (`NotificationActivitySessionCoordinator.heartbeatInterval = 90s` in
+/// `divine-mobile`, with retry backoff `5s / 15s / 30s / 60s` and up to 15s
+/// silent Keycast signing). `120s` leaves 30s of signing/network/retry headroom
+/// past the 90s heartbeat while reducing the push blackout when iOS suspends
+/// an app before its `background` activity POST completes (from 180s to 120s).
+/// Overridable at runtime via `service.delivery.presence_ttl_secs`
+/// (`NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`); do not lower below
+/// ~105-120s until deployed mobile clients ship a shorter heartbeat interval.
+pub const PRESENCE_TTL_SECS: u64 = 120;
 const SESSION_TTL_SECS: u64 = 604800;
 /// Bound retained sessions while allowing multiple devices and process restarts.
 pub const MAX_SESSIONS_PER_ACCOUNT: u64 = 128;
@@ -50,7 +61,8 @@ impl ActivityUpdate {
     }
 }
 
-/// Apply a sequence once. A heartbeat renews presence without granting quota.
+/// Apply a sequence once using the default [`PRESENCE_TTL_SECS`] lease.
+/// A heartbeat renews presence without granting quota.
 /// Background and foreground messages from the same process are ordered even
 /// if a network retry arrives after a later lifecycle transition.
 pub async fn record_activity(
@@ -58,9 +70,21 @@ pub async fn record_activity(
     recipient: &PublicKey,
     update: &ActivityUpdate,
 ) -> Result<()> {
+    record_activity_with_ttl(pool, recipient, update, PRESENCE_TTL_SECS).await
+}
+
+/// Apply a sequence once with an explicit foreground presence TTL in seconds
+/// (clamped to a minimum of 1 second).
+pub async fn record_activity_with_ttl(
+    pool: &RedisPool,
+    recipient: &PublicKey,
+    update: &ActivityUpdate,
+    presence_ttl_secs: u64,
+) -> Result<()> {
     if !update.is_valid() {
         return Err(ServiceError::Internal("Invalid activity sequence".into()));
     }
+    let presence_ttl_secs = presence_ttl_secs.max(1);
     let owner = recipient.to_hex();
     let mut conn = pool
         .get()
@@ -125,7 +149,7 @@ pub async fn record_activity(
         ActivityState::Foreground => "foreground",
         ActivityState::Background => "background",
     })
-    .arg(PRESENCE_TTL_SECS)
+    .arg(presence_ttl_secs)
     .arg(SESSION_TTL_SECS)
     .arg(update.visit)
     .arg(STATE_TTL_SECS)

@@ -914,7 +914,12 @@ impl Settings {
                 "service.delivery requires quiet hours covering 21:00-07:00, a six-hour minimum gap, and an absence cap of 1 or 2".into(),
             ));
         }
-        let must_be_positive: [(&str, u64, &str); 27] = [
+        let must_be_positive: [(&str, u64, &str); 28] = [
+            (
+                "service.delivery.presence_ttl_secs",
+                self.service.delivery.presence_ttl_secs,
+                "foreground presence expires immediately and never suppresses pushes while the app is open",
+            ),
             (
                 "nostr.event_silence_timeout_secs",
                 self.nostr.event_silence_timeout_secs,
@@ -1058,6 +1063,13 @@ impl Settings {
                     "{name} must be greater than zero: at 0, {consequence}"
                 )));
             }
+        }
+
+        if delivery.presence_ttl_secs < 105 {
+            tracing::warn!(
+                presence_ttl_secs = delivery.presence_ttl_secs,
+                "service.delivery.presence_ttl_secs is below 105s; deployed mobile clients heartbeat every 90s and may lose foreground suppression between heartbeats"
+            );
         }
 
         // Checked arithmetic: these values are environment-overridable, so a
@@ -1273,7 +1285,10 @@ mod tests {
 
         // One case per field, because a loop over the same setter would pass
         // just as well against a `validate` that only checks the first.
-        let cases: [ZeroCase; 27] = [
+        let cases: [ZeroCase; 28] = [
+            ("service.delivery.presence_ttl_secs", |s| {
+                s.service.delivery.presence_ttl_secs = 0
+            }),
             ("nostr.event_silence_timeout_secs", |s| {
                 s.nostr.event_silence_timeout_secs = 0
             }),
@@ -1693,5 +1708,34 @@ mod tests {
             ..Default::default()
         };
         assert!(la.validate().is_err());
+    }
+
+    #[test]
+    fn presence_ttl_is_shipped_with_safe_default_and_env_override() {
+        for filename in ["settings.yaml", "settings.development.yaml"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("config")
+                .join(filename);
+            let raw = std::fs::read_to_string(&path).expect("shipped config is readable");
+            assert!(
+                raw.contains("presence_ttl_secs:"),
+                "{filename} must carry presence_ttl_secs"
+            );
+            let settings = load_runtime_settings(filename);
+            assert_eq!(
+                settings.service.delivery.presence_ttl_secs,
+                crate::activity::PRESENCE_TTL_SECS
+            );
+            assert!(
+                settings.service.delivery.presence_ttl_secs >= 105,
+                "{filename} default must stay safely above deployed clients' 90s heartbeat interval"
+            );
+        }
+
+        const NAME: &str = "NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS";
+        let _guard = EnvVarGuard(NAME);
+        std::env::set_var(NAME, "135");
+        let settings = Settings::new().unwrap();
+        assert_eq!(settings.service.delivery.presence_ttl_secs, 135);
     }
 }

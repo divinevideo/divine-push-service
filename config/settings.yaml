@@ -28,6 +28,11 @@ service:
     quiet_end_hour: 7
     min_interval_secs: 21600
     absence_cap: 2
+    # Foreground presence lease (NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS).
+    # Deployed mobile clients heartbeat every 90s (with 5/15/30/60s retries and up
+    # to 15s silent Keycast signing), so keep >= 105-120s until clients shorten
+    # heartbeatInterval; lowering below 90s breaks active foreground suppression.
+    presence_ttl_secs: 120
   # Service's own keypair for NIP-42 auth and NIP-44 encryption
   # Load from env: NOSTR_PUSH__SERVICE__PRIVATE_KEY_HEX
   process_window_days: 7
