@@ -1266,3 +1266,45 @@ async fn dm_provider_preflight_cannot_reenter_a_full_hour() {
         .unwrap());
     }
 }
+
+#[tokio::test]
+async fn presence_ttl_defaults_to_constant_and_honors_custom_override() {
+    let (pool, owner) = setup().await;
+    let session = Uuid::new_v4();
+    update(&pool, &owner, session, 1, 1, ActivityState::Foreground).await;
+    let mut conn = pool.get().await.unwrap();
+    let default_ttl: i64 = redis::cmd("TTL")
+        .arg(format!("{}{}", activity::ACTIVE_PREFIX, owner.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        ((activity::PRESENCE_TTL_SECS as i64 - 5)..=(activity::PRESENCE_TTL_SECS as i64))
+            .contains(&default_ttl),
+        "default record_activity must use PRESENCE_TTL_SECS ({}), got {default_ttl}",
+        activity::PRESENCE_TTL_SECS
+    );
+
+    activity::record_activity_with_ttl(
+        &pool,
+        &owner,
+        &ActivityUpdate {
+            session_id: session,
+            sequence: 2,
+            visit: 1,
+            state: ActivityState::Foreground,
+        },
+        150,
+    )
+    .await
+    .unwrap();
+    let custom_ttl: i64 = redis::cmd("TTL")
+        .arg(format!("{}{}", activity::ACTIVE_PREFIX, owner.to_hex()))
+        .query_async(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        (145..=150).contains(&custom_ttl),
+        "record_activity_with_ttl must apply the explicit TTL, got {custom_ttl}"
+    );
+}

@@ -30,8 +30,12 @@ daily bounds and foreground suppression apply to their social pushes:
 - Direct messages bypass both the absence/rolling two-push allowance and the
   six-hour gap. They neither spend nonurgent allowance nor advance its cooldown.
 - No push while any of the account's devices is in the foreground. Presence
-  lapses 180 seconds after a session's last foreground report, so a crashed
-  app cannot suppress pushes indefinitely.
+  lapses `presence_ttl_secs` (120 seconds by default) after a session's last
+  foreground report, so a crashed or OS-suspended app cannot suppress pushes
+  indefinitely. Deployed mobile clients heartbeat every 90 seconds (with
+  5/15/30/60-second retry backoff and up to 15-second silent Keycast signing),
+  so keep `presence_ttl_secs` at least 105–120 seconds until clients ship a
+  shorter `heartbeatInterval`.
 - Social pushes, digests and campaigns share rolling bounds of five per hour
   and twenty per day. Moderation notices and report outcomes have their own
   five-per-hour, twenty-per-day bounds, counted separately: in Instant mode
@@ -59,10 +63,11 @@ when the allowance is exhausted.
 
 `service.delivery` accepts `quiet_start_hour` (21), `quiet_end_hour` (7),
 `hourly_cap` (5), `daily_cap` (20), `max_event_age_secs` (3600),
-`min_interval_secs` (21600), and `absence_cap` (2). Startup rejects settings
-that weaken the visit policy: quiet hours must wrap midnight and cover
-21:00–06:59, the gap must be at least six hours, and the absence cap must be 1
-or 2.
+`min_interval_secs` (21600), `absence_cap` (2), and `presence_ttl_secs` (120,
+overridable via `NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`). Startup
+rejects settings that weaken the visit policy: quiet hours must wrap midnight
+and cover 21:00–06:59, the gap must be at least six hours, the absence cap must
+be 1 or 2, and `presence_ttl_secs` must be greater than zero.
 
 Quiet hours use each device's local time. For a recipient in Summarized mode,
 social notifications and summaries suppressed at night are not queued for
