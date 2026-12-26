@@ -186,6 +186,19 @@ recipients who would have been held for quiet hours or had no eligible device at
 send time. Once the sender lookup has run, and for coalesced likes, the order is
 unchanged.
 
+To find out why one recipient's push was stopped, search the `info` logs for
+`Suppressing push notification`. Each line carries `event_id`, `target_pubkey`,
+`notification_type`, `outcome`, `stage`, and, for a cooldown,
+`retry_after_secs`. `outcome` uses the metric labels above and the contact
+refusals in the developer guide, plus two that only the log has:
+`no_eligible_tokens` (no device was still eligible at the final recheck) and
+`reservation_invalidated` (the last check before the send found the reservation
+no longer valid, for example because the app had just come to the foreground).
+Contact devices refused at dispatch are counted as `suppressed_count` in
+`FCM notification send summary`. Some stops do not produce this line: mute skips
+are never logged, expired events are only counted, and a digest refused by the
+delivery budget is logged only at `debug`.
+
 The additional Redis state is:
 
 - `delivery_budget:{pubkey}`: nonurgent reserved identities, scored by their
