@@ -2,6 +2,9 @@
 
 set -euo pipefail
 
+# Cases set AUTO_DEPLOY_PRODUCTION themselves; ignore any value from the caller.
+unset AUTO_DEPLOY_PRODUCTION
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 builder="$script_dir/build-deploy-payload.sh"
 sha="0123456789abcdef0123456789abcdef01234567"
@@ -17,7 +20,8 @@ assert_payload() {
   local expected_auto_promote="$7"
   local payload
 
-  payload="$($builder "$event_name" "$ref" "$include_production_input" "$sha" "$repository" "$ref_name")"
+  payload="$(AUTO_DEPLOY_PRODUCTION="${AUTO_DEPLOY_PRODUCTION:-}" \
+    $builder "$event_name" "$ref" "$include_production_input" "$sha" "$repository" "$ref_name")"
 
   jq -e \
     --argjson expected_environments "$expected_environments" \
@@ -46,6 +50,26 @@ assert_payload() {
 assert_payload \
   "push to main excludes production" \
   "push" "refs/heads/main" "false" "main" \
+  '["poc","staging"]' "false"
+
+AUTO_DEPLOY_PRODUCTION=true assert_payload \
+  "push to main deploys production when auto-deploy is on" \
+  "push" "refs/heads/main" "false" "main" \
+  '["poc","staging","production"]' "true"
+
+AUTO_DEPLOY_PRODUCTION=false assert_payload \
+  "push to main excludes production when auto-deploy is off" \
+  "push" "refs/heads/main" "false" "main" \
+  '["poc","staging"]' "false"
+
+AUTO_DEPLOY_PRODUCTION=true assert_payload \
+  "auto-deploy does not cover pushes to other branches" \
+  "push" "refs/heads/feature" "false" "feature" \
+  '["poc","staging"]' "false"
+
+AUTO_DEPLOY_PRODUCTION=true assert_payload \
+  "auto-deploy does not cover manual runs without opt-in" \
+  "workflow_dispatch" "refs/heads/main" "false" "main" \
   '["poc","staging"]' "false"
 
 assert_payload \
