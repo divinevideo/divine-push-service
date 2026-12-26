@@ -1,8 +1,8 @@
 # Builds once, pushes to GCP Artifact Registry via docker-push-gcp, and dispatches
 # the matching environments to the IAC repo. A push to main also publishes the
-# image to the production registry, so the tag deployed to staging can be promoted
-# later, but deploys only POC and Staging. Version tags and opted-in manual runs
-# deploy production as an intentional automatic promotion.
+# image to the production registry. It deploys POC and Staging, and production
+# too while the repository variable AUTO_DEPLOY_PRODUCTION is "true". Version
+# tags and opted-in manual runs always deploy production.
 #
 # Required GitHub Variables (repo-level):
 #   Per environment: WORKLOAD_IDENTITY_PROVIDER_{ENV}, SERVICE_ACCOUNT_{ENV}, GCP_PROJECT_ID_{ENV}
@@ -122,6 +122,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INCLUDE_PRODUCTION_INPUT: ${{ inputs.include_production }}
+          AUTO_DEPLOY_PRODUCTION: ${{ vars.AUTO_DEPLOY_PRODUCTION }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
         run: |
