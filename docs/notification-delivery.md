@@ -38,7 +38,8 @@ daily bounds and foreground suppression apply to their social pushes:
   which has its own 15-second timeout. A timed-out POST, first retry delay, and
   two 15-second signatures leave 10 seconds for the retry POST to arrive. Three
   immediate failures use 50 seconds of backoff, leaving 10 seconds for the
-  next attempt.
+  next attempt to sign and send. A slower retry can arrive after the lease
+  expires, when an eligible push can reach an app that is still in the foreground.
 - Social pushes, digests and campaigns share rolling bounds of five per hour
   and twenty per day. Moderation notices and report outcomes have their own
   five-per-hour, twenty-per-day bounds, counted separately: in Instant mode

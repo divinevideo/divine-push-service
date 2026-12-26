@@ -1736,25 +1736,26 @@ mod tests {
     }
 
     #[test]
-    fn default_presence_lease_covers_mobile_heartbeat_retry_scenarios() {
+    fn default_presence_lease_leaves_mobile_heartbeat_retry_headroom() {
         let ttl = crate::notification_delivery::DeliverySettings::default().presence_ttl_secs;
         let heartbeat = 90;
         let signing = 15;
         let post_timeout = 15;
         let retry_backoff = [5, 15, 30];
-        let successful_post = 5;
+        let retry_headroom = 10;
 
-        let after_lost_post =
-            heartbeat + signing + post_timeout + retry_backoff[0] + signing + successful_post;
+        // The first attempt and the retry both sign. Leave time for the retry POST.
+        let retry_signed_at = heartbeat + signing + post_timeout + retry_backoff[0] + signing;
         assert!(
-            ttl > after_lost_post,
-            "presence must outlast a timed-out POST followed by a re-signed retry at {after_lost_post}s"
+            ttl >= retry_signed_at + retry_headroom,
+            "presence must leave {retry_headroom}s for the retry POST after signing at {retry_signed_at}s"
         );
 
-        let after_quick_failures = heartbeat + retry_backoff.iter().sum::<u64>() + successful_post;
+        // After three immediate failures the remaining time includes both signing and the POST.
+        let retry_starts_at = heartbeat + retry_backoff.iter().sum::<u64>();
         assert!(
-            ttl > after_quick_failures,
-            "presence must outlast three quick failures followed by renewal at {after_quick_failures}s"
+            ttl >= retry_starts_at + retry_headroom,
+            "presence must leave {retry_headroom}s to sign and send the retry starting at {retry_starts_at}s"
         );
     }
 }
