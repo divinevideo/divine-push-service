@@ -2551,13 +2551,17 @@ async fn delivery_tokens(
     }
 }
 
-/// Emit a structured `info!` line whenever an eligible push notification is
-/// suppressed by delivery policy, presence, budget, or deleted-target checks.
+/// Emit a structured `info!` line when presence, budget, visit, or
+/// deleted-target checks stop one recipient's individually sent push.
 ///
 /// Matches `"Found FCM tokens for recipient"` / `"No eligible FCM tokens for
 /// recipient"` at `INFO` level so operators can distinguish foreground-presence
-/// drops from cap, cooldown, or deleted-target drops directly in logs. Never
-/// receives or emits tokens, DM tickets/hashes/pseudonyms, or mute-list data.
+/// drops from cap, cooldown, or deleted-target drops directly in logs. The
+/// exception is `reservation_invalidated`: the final recheck reports only that
+/// the reservation no longer holds, not why. Mute skips are deliberately not
+/// logged, and devices refused at dispatch appear as `suppressed_count` in the
+/// send summary. Never receives or emits tokens, DM tickets/hashes/pseudonyms,
+/// or mute-list data.
 fn log_delivery_suppressed(
     event_id: &EventId,
     target_pubkey: &PublicKey,
@@ -3309,6 +3313,9 @@ async fn send_notification_trigger_to_user(
     // FCM 5xx, a timeout — still summarised as `failed_count=0`, which reads as
     // "nothing went wrong" in exactly the logs an operator checks first.
     let mut failed_count = 0;
+    // Devices the per-device check refused. Without it a refused contact push
+    // summarised as zero successes and zero failures, with no reason given.
+    let mut suppressed_count = 0;
     let mut retryable_failure = None;
 
     for (fcm_token, result) in results {
@@ -3324,6 +3331,7 @@ async fn send_notification_trigger_to_user(
             // the provider, so count it here or it leaves no trace at all.
             SendOutcome::Suppressed => {
                 crate::notification_delivery::outcome("dm_dispatch_suppressed");
+                suppressed_count += 1;
             }
             // The guard already logged the Redis error. Not an FCM failure,
             // so it is neither logged nor summarized as one; it is retried
@@ -3370,6 +3378,7 @@ async fn send_notification_trigger_to_user(
         target_pubkey = %target_pubkey.to_bech32().unwrap_or_else(|_| "unknown".to_string()),
         success_count,
         failed_count,
+        suppressed_count,
         pruned_count = tokens_to_remove.len(),
         "FCM notification send summary"
     );
@@ -16951,6 +16960,51 @@ mod tests {
             deleted_lines[0]
         );
         assert!(mock.get_sent_messages().is_empty());
+
+        redis_store::remove_token(&pool, &owner, &token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_refusals_are_counted_in_the_send_summary() {
+        let pool = test_redis_pool().await.expect("Redis required");
+        let owner = Keys::generate().public_key();
+        let token = format!("suppress-log-dispatch-{}", owner.to_hex());
+        add_awake_test_token(&pool, &owner, &token).await.unwrap();
+        let mock = MockFcmSender::new();
+        mock.set_error_for_token(&token, crate::fcm_sender::FcmError::Suppressed);
+        let state = test_app_state(
+            crate::config::Settings::new().unwrap(),
+            pool.clone(),
+            FcmClient::new_with_impl(Box::new(mock.clone())),
+        );
+        let like = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(test_event_id(21_020)))
+            .tag(Tag::public_key(owner))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+
+        let logs = CapturedLogs::default();
+        let _guard = logs.capture();
+        send_notification_to_user(
+            &state,
+            &like,
+            &owner,
+            NotificationType::Like,
+            &LazyEventData::resolved(EventScopedCopy {
+                sender_name: "Alice".to_string(),
+                formatted_content: None,
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let summaries = logs.lines_with("FCM notification send summary");
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        for field in ["success_count=0", "failed_count=0", "suppressed_count=1"] {
+            assert!(summaries[0].contains(field), "{}", summaries[0]);
+        }
 
         redis_store::remove_token(&pool, &owner, &token)
             .await
