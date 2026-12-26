@@ -28,6 +28,8 @@ const WORK_GENERATION_PREFIX: &str = "notification_work_generation:";
 /// Override via `service.delivery.presence_ttl_secs` or
 /// `NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`.
 pub const PRESENCE_TTL_SECS: u64 = 150;
+/// Longest supported lease, matching the previous fixed three-minute lease.
+pub const MAX_PRESENCE_TTL_SECS: u64 = 180;
 const SESSION_TTL_SECS: u64 = 604800;
 /// Bound retained sessions while allowing multiple devices and process restarts.
 pub const MAX_SESSIONS_PER_ACCOUNT: u64 = 128;
@@ -70,7 +72,7 @@ pub async fn record_activity(
 }
 
 /// Apply a sequence once with an explicit foreground presence TTL in seconds
-/// (clamped to a minimum of 1 second).
+/// (clamped to 1 through [`MAX_PRESENCE_TTL_SECS`] seconds).
 pub async fn record_activity_with_ttl(
     pool: &RedisPool,
     recipient: &PublicKey,
@@ -80,7 +82,7 @@ pub async fn record_activity_with_ttl(
     if !update.is_valid() {
         return Err(ServiceError::Internal("Invalid activity sequence".into()));
     }
-    let presence_ttl_secs = presence_ttl_secs.max(1);
+    let presence_ttl_secs = presence_ttl_secs.clamp(1, MAX_PRESENCE_TTL_SECS);
     let owner = recipient.to_hex();
     let mut conn = pool
         .get()

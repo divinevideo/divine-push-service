@@ -1065,6 +1065,12 @@ impl Settings {
             }
         }
 
+        let max_presence_ttl_secs = crate::activity::MAX_PRESENCE_TTL_SECS;
+        if delivery.presence_ttl_secs > max_presence_ttl_secs {
+            return Err(ConfigError::Message(format!(
+                "service.delivery.presence_ttl_secs must be at most {max_presence_ttl_secs} seconds"
+            )));
+        }
         if delivery.presence_ttl_secs < 105 {
             tracing::warn!(
                 presence_ttl_secs = delivery.presence_ttl_secs,
@@ -1712,6 +1718,10 @@ mod tests {
 
     #[test]
     fn presence_ttl_is_shipped_with_safe_default_and_env_override() {
+        assert_eq!(
+            crate::notification_delivery::DeliverySettings::default().presence_ttl_secs,
+            150
+        );
         for filename in ["settings.yaml", "settings.development.yaml"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("config")
@@ -1757,5 +1767,18 @@ mod tests {
             ttl >= retry_starts_at + retry_headroom,
             "presence must leave {retry_headroom}s to sign and send the retry starting at {retry_starts_at}s"
         );
+    }
+
+    #[test]
+    fn presence_ttl_rejects_values_above_the_previous_fixed_lease() {
+        let mut settings = load_runtime_settings("settings.yaml");
+        settings.service.delivery.presence_ttl_secs = 180;
+        assert!(settings.validate().is_ok());
+
+        for ttl in [181, u64::MAX] {
+            settings.service.delivery.presence_ttl_secs = ttl;
+            let error = settings.validate().unwrap_err().to_string();
+            assert!(error.contains("service.delivery.presence_ttl_secs must be at most 180"));
+        }
     }
 }

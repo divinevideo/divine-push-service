@@ -1268,13 +1268,14 @@ async fn dm_provider_preflight_cannot_reenter_a_full_hour() {
 }
 
 #[tokio::test]
-async fn presence_ttl_defaults_to_constant_and_honors_custom_override() {
+async fn presence_ttl_defaults_to_constant_and_bounds_custom_overrides() {
     let (pool, owner) = setup().await;
     let session = Uuid::new_v4();
     update(&pool, &owner, session, 1, 1, ActivityState::Foreground).await;
     let mut conn = pool.get().await.unwrap();
+    let active_key = format!("{}{}", activity::ACTIVE_PREFIX, owner.to_hex());
     let default_ttl: i64 = redis::cmd("TTL")
-        .arg(format!("{}{}", activity::ACTIVE_PREFIX, owner.to_hex()))
+        .arg(&active_key)
         .query_async(&mut *conn)
         .await
         .unwrap();
@@ -1285,26 +1286,41 @@ async fn presence_ttl_defaults_to_constant_and_honors_custom_override() {
         activity::PRESENCE_TTL_SECS
     );
 
-    activity::record_activity_with_ttl(
-        &pool,
-        &owner,
-        &ActivityUpdate {
-            session_id: session,
-            sequence: 2,
-            visit: 1,
-            state: ActivityState::Foreground,
-        },
-        135,
-    )
-    .await
-    .unwrap();
-    let custom_ttl: i64 = redis::cmd("TTL")
-        .arg(format!("{}{}", activity::ACTIVE_PREFIX, owner.to_hex()))
-        .query_async(&mut *conn)
+    for (sequence, requested_ttl, expected_ttl) in [
+        (2, 135, 135),
+        (3, u64::MAX, activity::MAX_PRESENCE_TTL_SECS as i64),
+    ] {
+        activity::record_activity_with_ttl(
+            &pool,
+            &owner,
+            &ActivityUpdate {
+                session_id: session,
+                sequence,
+                visit: 1,
+                state: ActivityState::Foreground,
+            },
+            requested_ttl,
+        )
         .await
         .unwrap();
-    assert!(
-        (130..=135).contains(&custom_ttl),
-        "record_activity_with_ttl must apply the explicit TTL, got {custom_ttl}"
-    );
+        let (ttl, score, (now, _)): (i64, i64, (i64, i64)) = redis::pipe()
+            .cmd("TTL")
+            .arg(&active_key)
+            .cmd("ZSCORE")
+            .arg(&active_key)
+            .arg(session.to_string())
+            .cmd("TIME")
+            .query_async(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            (expected_ttl - 5..=expected_ttl).contains(&ttl),
+            "TTL {requested_ttl} must yield a key expiry near {expected_ttl}s, got {ttl}s"
+        );
+        assert!(
+            (expected_ttl - 5..=expected_ttl).contains(&(score - now)),
+            "TTL {requested_ttl} must yield a session expiry near {expected_ttl}s, got {}s",
+            score - now
+        );
+    }
 }

@@ -71,9 +71,9 @@ when the allowance is exhausted.
 overridable via `NOSTR_PUSH__SERVICE__DELIVERY__PRESENCE_TTL_SECS`). Startup
 rejects settings that weaken the visit policy: quiet hours must wrap midnight
 and cover 21:00–06:59, the gap must be at least six hours, the absence cap must
-be 1 or 2, and `presence_ttl_secs` must be greater than zero. Values below 105
-seconds log a startup warning. Values below the default leave less time for a
-failed heartbeat to recover.
+be 1 or 2, and `presence_ttl_secs` must be between 1 and 180 seconds. Values
+below 105 seconds log a startup warning. Values below the default leave less
+time for a failed heartbeat to recover.
 
 Quiet hours use each device's local time. For a recipient in Summarized mode,
 social notifications and summaries suppressed at night are not queued for
