@@ -364,6 +364,46 @@ fn campaign_payload(delivery: &PendingDelivery, recipient: &PublicKey) -> FcmPay
     }
 }
 
+// First likes and comments already use the instant/social delivery path.
+// This additional milestone is opt-in and always respects quiet hours.
+fn milestone_delivery(recipient: PublicKey, posted_at: i64) -> PendingDelivery {
+    let key = recipient.to_hex();
+    PendingDelivery {
+        idempotency_key: format!("first-ten:{}", blake3::hash(key.as_bytes())),
+        lease_id: String::new(),
+        campaign_revision_id: "first-ten-v1".into(),
+        recipient_pubkey: key.clone(),
+        category: "engagement".into(),
+        title: "Your first video hit 10 viewers".into(),
+        body: "See how your video is doing.".into(),
+        tap_target: TapTarget {
+            target_type: "creator_profile".into(),
+            value: key,
+        },
+        expires_at: chrono::DateTime::from_timestamp(posted_at + 86400, 0)
+            .map(|at| at.to_rfc3339()),
+        release_eligibility: None,
+    }
+}
+
+pub(crate) async fn first_post(
+    state: &AppState,
+    recipient: PublicKey,
+    posted_at: i64,
+    now: i64,
+) -> bool {
+    let settings = &state.settings.campaign_delivery;
+    if !settings.enabled || settings.allow_unverified_consent || settings.dedup_ttl_secs < 86400 {
+        return false;
+    }
+    let delivery = milestone_delivery(recipient, posted_at);
+    let result = deliver(state, &delivery, now, 120).await;
+    matches!(
+        result.status,
+        DeliveryStatus::Delivered | DeliveryStatus::Suppressed | DeliveryStatus::PermanentFailure
+    )
+}
+
 /// Delivers one campaign notification, or explains why it will not.
 ///
 /// Order matters. Consent is refused before anything is looked up, so an
@@ -1809,6 +1849,19 @@ mod tests {
         ] {
             assert!(!target.is_supported());
         }
+    }
+
+    #[test]
+    fn milestone_deduplicates_across_post_edits_and_expires() {
+        let owner = nostr_sdk::Keys::generate().public_key();
+        let first = milestone_delivery(owner, 1000);
+        assert_eq!(
+            first.idempotency_key,
+            milestone_delivery(owner, 2000).idempotency_key
+        );
+        assert!(!first.idempotency_key.contains(&owner.to_hex()));
+        assert!(first.tap_target.is_supported());
+        assert!(is_expired(first.expires_at.as_deref(), 87400));
     }
 
     #[test]
