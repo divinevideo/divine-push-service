@@ -14,9 +14,15 @@ sha="$4"
 repository="$5"
 ref_name="$6"
 
+# A push to main deploys production too while the repository variable
+# AUTO_DEPLOY_PRODUCTION is "true". Set it to anything else to stop automatic
+# production deploys without editing this file.
+auto_deploy_production="${AUTO_DEPLOY_PRODUCTION:-false}"
+
 include_production=false
 if [[ "$ref" == refs/tags/v* ]] ||
-  [[ "$event_name" == "workflow_dispatch" && "$include_production_input" == "true" ]]; then
+  [[ "$event_name" == "workflow_dispatch" && "$include_production_input" == "true" ]] ||
+  [[ "$event_name" == "push" && "$ref" == "refs/heads/main" && "$auto_deploy_production" == "true" ]]; then
   include_production=true
 fi
 
