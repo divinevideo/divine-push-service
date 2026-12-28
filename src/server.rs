@@ -69,6 +69,7 @@ pub struct ServerState {
     internal_api_token: Option<String>,
     relay_notify_token: Option<String>,
     direct_message_delivery: Arc<dyn DirectMessageDelivery>,
+    milestones: Option<Arc<AppState>>,
     activity_pool: Option<crate::redis_store::RedisPool>,
     presence_ttl_secs: u64,
 }
@@ -86,6 +87,7 @@ impl ServerState {
             metrics,
             internal_api_token: app_state.settings.server.internal_api_token.clone(),
             relay_notify_token: app_state.settings.server.relay_notify_token.clone(),
+            milestones: Some(app_state.clone()),
             activity_pool: Some(app_state.redis_pool.clone()),
             presence_ttl_secs: app_state.settings.service.delivery.presence_ttl_secs,
             direct_message_delivery: Arc::new(AppDirectMessageDelivery { app_state, token }),
@@ -419,10 +421,48 @@ fn error_response(status: StatusCode, message: &'static str) -> Response {
     (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FirstPostMilestone {
+    recipient_pubkey: String,
+    posted_at: i64,
+}
+
+async fn first_post_milestone(
+    State(state): State<ServerState>,
+    Json(body): Json<FirstPostMilestone>,
+) -> StatusCode {
+    let Some(app) = state.milestones else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let Ok(key) = PublicKey::from_hex(&body.recipient_pubkey) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let now = chrono::Utc::now().timestamp();
+    if !(now - 86400..=now).contains(&body.posted_at) {
+        return StatusCode::BAD_REQUEST;
+    }
+    if crate::campaign_delivery::first_post(&app, key, body.posted_at, now).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 pub fn router(state: ServerState) -> Router {
     Router::new()
         .route("/health", get(health_check))
         .route("/metrics", get(metrics))
+        .route(
+            "/internal/v1/first-post-milestone",
+            post(first_post_milestone)
+                .layer(DefaultBodyLimit::max(512))
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    require_activity_token,
+                ))
+                .layer(middleware::from_fn(activity_no_store)),
+        )
         .route(
             "/internal/v1/activity",
             post(activity)
@@ -557,10 +597,27 @@ mod tests {
             metrics,
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
+            milestones: None,
             activity_pool: None,
             presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(MockDelivery::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn milestone_requires_the_activity_credential_before_body_parsing() {
+        let response = router(server_state(Arc::new(TaskHealth::new())))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/v1/first-post-milestone")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
 
     #[tokio::test]
@@ -875,6 +932,7 @@ mod tests {
             metrics: handle,
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
+            milestones: None,
             activity_pool: None,
             presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(MockDelivery::default()),
@@ -990,6 +1048,7 @@ mod tests {
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
+            milestones: None,
             activity_pool: None,
             presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: delivery.clone(),
@@ -1019,6 +1078,7 @@ mod tests {
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
+            milestones: None,
             activity_pool: None,
             presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: delivery,
@@ -1310,6 +1370,7 @@ mod tests {
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
+            milestones: None,
             activity_pool: None,
             presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(FailingDelivery(ServiceError::Internal(
@@ -1340,6 +1401,7 @@ mod tests {
             metrics: PrometheusBuilder::new().build_recorder().handle(),
             internal_api_token: Some("test-token".to_string()),
             relay_notify_token: None,
+            milestones: None,
             activity_pool: None,
             presence_ttl_secs: crate::activity::PRESENCE_TTL_SECS,
             direct_message_delivery: Arc::new(FailingDelivery(ServiceError::Cancelled)),
